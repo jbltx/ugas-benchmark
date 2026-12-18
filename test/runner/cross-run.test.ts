@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, rmdirSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, renameSync, symlinkSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -99,7 +99,8 @@ describe('removeAnchored', () => {
     const work = join(base, 'work');
     mkdirSync(work);
     const a = anchorWorkdir(work);
-    rmdirSync(work);
+    // Keep the original alive under another name, so the new directory cannot reuse its inode.
+    renameSync(work, join(base, 'old'));
     mkdirSync(work);
     expect(() => removeAnchored(a)).toThrow(/no longer the directory/);
     expect(existsSync(work)).toBe(true);
@@ -120,7 +121,7 @@ describe('a work directory that cannot be deleted', () => {
           run: async (req) => {
             const info = await d.run(req);
             // Replace the first work directory with another one, so its anchor no longer matches.
-            if (n === 1) { rmSync(req.workdir, { recursive: true }); mkdirSync(req.workdir); }
+            if (n === 1) { renameSync(req.workdir, `${req.workdir}.old`); mkdirSync(req.workdir); }
             return info;
           },
         };
