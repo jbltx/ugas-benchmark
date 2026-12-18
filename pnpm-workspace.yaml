@@ -1,0 +1,10 @@
+catalog:
+  '@types/node': 24.4.0
+  '@ugas/spec': 1.0.0-draft.17
+  typescript: 7.0.2
+  vitest: 5.1.2
+  yaml: 2.9.1
+  ajv: 8.20.0
+
+minimumReleaseAgeExclude:
+  - '@ugas/spec@1.0.0-draft.17'
