@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,12 +43,21 @@ export class IsolationError extends Error {
   override name = 'IsolationError';
 }
 
-/** Throws unless `dir` is outside this repository and any git working tree, and empty. Creates it when missing. */
+/**
+ * Throws unless `dir` is outside this repository and any git working tree. Creates it with an
+ * exclusive create, so a directory that already exists (even empty, even created by a concurrent
+ * runner a moment ago) is refused: a work directory is always new and always this run's own.
+ */
 export function prepareWorkdir(dir: string): string {
   if (isInside(dir, REPO_ROOT)) throw new IsolationError(`${dir}: inside this repository`);
   const tree = gitWorkTree(dir);
   if (tree !== null) throw new IsolationError(`${dir}: inside the git working tree ${tree}`);
-  mkdirSync(dir, { recursive: true });
-  if (readdirSync(dir).length > 0) throw new IsolationError(`${dir}: not empty`);
+  mkdirSync(dirname(dir), { recursive: true });
+  try {
+    mkdirSync(dir);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new IsolationError(`${dir}: already exists; a work directory must be new`);
+    throw e;
+  }
   return realish(dir);
 }

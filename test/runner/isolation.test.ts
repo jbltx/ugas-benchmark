@@ -17,10 +17,11 @@ describe('work directory isolation', () => {
     expect(gitWorkTree(join(repo, 'a'))).toBe(repo);
   });
 
-  it('refuses a non-empty directory', () => {
+  it('refuses a directory that already exists, empty or not', () => {
     const dir = tmp();
+    expect(() => prepareWorkdir(dir)).toThrow(/already exists/);
     writeFileSync(join(dir, 'x'), '');
-    expect(() => prepareWorkdir(dir)).toThrow(/not empty/);
+    expect(() => prepareWorkdir(dir)).toThrow(/already exists/);
   });
 
   it('accepts and creates an empty directory outside any checkout', () => {

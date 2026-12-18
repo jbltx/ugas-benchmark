@@ -3,13 +3,15 @@
 // pnpm bench preflight [--skills-dir <dir>]
 // Exit status: see isRunnerFailure in run.ts and the README. 0 when every run started and was recorded
 // (whatever the grades), 1 when a run failed to run or threw, 2 on usage or guard refusal.
-import { existsSync, mkdirSync, writeFileSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, writeSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { loadUgasJsPlayer } from '../players/ugas-js.ts';
 import { stableStringify } from '../result.ts';
 import { listTasks, type LoadedTask } from '../task.ts';
 import { ClaudeCodeDriver } from './claude-code.ts';
 import { FakeDriver } from './fake.ts';
+import { BatchExistsError, reserveBatchDir, writeAtomic } from './files.ts';
 import { ALLOW_FLAG, spendGuard } from './guard.ts';
 import { preflight } from './preflight.ts';
 import { isRunnerFailure, runBatch } from './run.ts';
@@ -99,9 +101,12 @@ if (driverName === 'fake') {
   makeDriver = () => new ClaudeCodeDriver({ bin });
 }
 
-const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-');
-const runId = single['--run-id'] ?? `${stamp}-${driverName}`;
-if (!/^[\w.-]+$/.test(runId)) usage('--run-id may hold letters, digits, dot, dash and underscore only');
+// A default id has a random suffix, so runners started in the same second do not collide; the
+// batch directory is still reserved by exclusive create below, with a fresh id on a collision.
+const newId = (): string => `${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-')}-${driverName}-${randomBytes(3).toString('hex')}`;
+const givenId = single['--run-id'] ?? null;
+if (givenId !== null && !/^[\w.-]+$/.test(givenId)) usage('--run-id may hold letters, digits, dot, dash and underscore only');
+let runId = givenId ?? newId();
 const runsRoot = resolve(single['--runs-dir'] ?? defaultRunsRoot());
 const outRoot = resolve(single['--out'] ?? join(REPO_ROOT, 'results'));
 
@@ -122,8 +127,12 @@ if (refusal) {
   process.exit(2);
 }
 
-if (existsSync(join(outRoot, runId))) {
-  say(2, `runner error: ${join(outRoot, runId)} already exists; use another --run-id or --out`);
+// Reserve the batch directory before any agent starts, by exclusive create, so two runners never share it.
+try {
+  runId = reserveBatchDir(outRoot, givenId, newId);
+} catch (e) {
+  if (e instanceof BatchExistsError) usage(e.message);
+  say(2, `runner error: ${(e as Error).message}`);
   process.exit(1);
 }
 
@@ -150,8 +159,7 @@ try {
     failed += 1;
     say(2, `runner error: ${task.task.id} ${model} #${n}: ${(e as Error)?.message ?? String(e)}`);
   });
-  mkdirSync(join(outRoot, runId), { recursive: true });
-  writeFileSync(join(outRoot, runId, 'summary.json'), stableStringify(summarize(runId, records)), { flag: 'wx' });
+  writeAtomic(join(outRoot, runId, 'summary.json'), stableStringify(summarize(runId, records)));
   say(1, `results in ${join(outRoot, runId)}`);
   process.exitCode = failed === 0 ? 0 : 1;
 } catch (e) {
