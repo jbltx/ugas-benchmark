@@ -1,20 +1,13 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseAllDocuments } from 'yaml';
+import { decodeUtf8, kindOf, MAX_FILE_BYTES, walkTree } from './tree.ts';
 import type { LoadedDocument } from './types.ts';
 import { compareStrings, isMapping } from './util.ts';
 
 export interface FilesOutcome {
   documents: LoadedDocument[];
   failures: string[];
-}
-
-function isDirectory(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
 }
 
 function firstLine(error: unknown): string {
@@ -26,39 +19,52 @@ function firstLine(error: unknown): string {
  * Stage `files`: `<solutionRoot>/<pack>/entities/` exists, holds at least one `.yaml`
  * document, every `.yaml` file parses and every document in it is a mapping.
  * A `.yml` or `.json` file, a wrongly cased `.yaml`, or a sub-directory fails.
+ *
+ * The solution is untrusted. No symlink is followed: the root, the pack or `entities` being a
+ * link fails, and so does any link or special file (FIFO, socket, device) anywhere under the pack,
+ * since the behaviour stage reads the pack. A pack deeper or larger than the walk reads, a file over
+ * `MAX_FILE_BYTES` or a `.yaml` file that is not valid UTF-8 fails too. Nothing here throws on bad data.
  */
 export function loadDocuments(solutionRoot: string, pack: string): FilesOutcome {
   const relative = `${pack}/entities`;
   const entities = join(solutionRoot, pack, 'entities');
-  if (!isDirectory(entities)) {
-    return { documents: [], failures: [`no directory ${relative}/`] };
+  const chain: Array<[string, string]> = [['the solution root', solutionRoot], [`${pack}/`, join(solutionRoot, pack)], [`${relative}/`, entities]];
+  for (const [label, path] of chain) {
+    const k = kindOf(path);
+    if (k?.kind === 'symlink') return { documents: [], failures: [`${label}: is a symlink; links are not followed`] };
+    if (k?.kind !== 'dir') return { documents: [], failures: [`no directory ${relative}/`] };
   }
+  const packTree = walkTree(join(solutionRoot, pack));
+  const unsafe = [
+    ...packTree.problems.map((p) => `${pack}/${p}`),
+    ...packTree.entries.filter((e) => e.kind === 'symlink').map((e) => `${pack}/${e.rel}: is a symlink; links are not followed`),
+    ...packTree.entries.filter((e) => e.kind === 'other').map((e) => `${pack}/${e.rel}: not a regular file or directory`),
+    ...packTree.entries.filter((e) => e.kind === 'file' && e.size > MAX_FILE_BYTES).map((e) => `${pack}/${e.rel}: larger than ${MAX_FILE_BYTES} bytes`),
+  ];
+  if (unsafe.length > 0) return { documents: [], failures: unsafe };
   const documents: LoadedDocument[] = [];
   const failures: string[] = [];
-  let names: string[];
-  try {
-    names = readdirSync(entities).sort(compareStrings);
-  } catch (error) {
-    return { documents, failures: [`${relative}/: cannot be read: ${firstLine(error)}`] };
-  }
+  const inEntities = packTree.entries.filter((e) => e.rel.startsWith('entities/') && !e.rel.slice('entities/'.length).includes('/'));
+  const names = inEntities.map((e) => e.rel.slice('entities/'.length)).sort(compareStrings);
+  const isDirectory = (name: string) => inEntities.find((e) => e.rel === `entities/${name}`)?.kind === 'dir';
   const extension = (name: string) => {
     const dot = name.lastIndexOf('.');
     return dot > 0 ? name.slice(dot) : '';
   };
   for (const name of names) {
     const ext = extension(name);
-    if (isDirectory(join(entities, name))) {
+    if (isDirectory(name)) {
       failures.push(`${relative}/${name}/: entity files in a sub-directory are not read`);
     } else if (['.yml', '.json'].includes(ext.toLowerCase()) || (ext.toLowerCase() === '.yaml' && ext !== '.yaml')) {
       failures.push(`${relative}/${name}: entity files must be named *.yaml`);
     }
   }
   for (const name of names) {
-    if (extension(name) !== '.yaml' || isDirectory(join(entities, name))) continue;
+    if (extension(name) !== '.yaml' || isDirectory(name)) continue;
     const label = `${relative}/${name}`;
     let loaded: unknown[];
     try {
-      const text = readFileSync(join(entities, name), 'utf8');
+      const text = decodeUtf8(readFileSync(join(entities, name)));
       const parsed = parseAllDocuments(text);
       const docs = Array.isArray(parsed) ? parsed : [parsed];
       const error = docs.flatMap((doc) => doc.errors)[0];
