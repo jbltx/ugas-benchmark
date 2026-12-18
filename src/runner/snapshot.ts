@@ -79,13 +79,17 @@ export interface Snapshot {
 const message = (e: unknown): string => ((e instanceof Error ? e.message : String(e)).split('\n')[0] ?? '');
 const CHUNK = 64 * 1024;
 
-/** Copy one regular file through a checked descriptor. Returns a refusal reason, or null when copied. */
-function copyFile(src: string, dest: string, listed: { dev: number; ino: number }): string | null {
+/**
+ * Copy one regular file through a checked descriptor. Returns a refusal reason, or null when copied.
+ * The reason reaches `grade`, so it is fixed wording; the operating-system message goes to `detail`.
+ */
+function copyFile(src: string, dest: string, listed: { dev: number; ino: number }, detail: (d: string) => void): string | null {
   let fd: number;
   try {
     fd = openSync(src, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (e) {
-    return `cannot be read: ${message(e)}`;
+    detail(message(e));
+    return 'cannot be read';
   }
   try {
     const st = fstatSync(fd);
@@ -124,8 +128,10 @@ export function takeSnapshot(anchor: WorkdirAnchor, dest: string): Snapshot {
   let claudeIncomplete = false;
   let entries = 0;
   let full = false;
-  const refuse = (top: string, rel: string, reason: string) => {
-    notes.push(`snapshot: ${top}/${rel}: ${reason}`);
+  // `reason` is fixed wording and reaches `grade`; `detail` (an operating-system message, which holds
+  // an absolute path) goes only to the notes, that is to `run.error`.
+  const refuse = (top: string, rel: string, reason: string, detail?: string) => {
+    notes.push(`snapshot: ${top}/${rel}: ${reason}${detail === undefined ? '' : `: ${detail}`}`);
     if (top === 'ugas') ugasRefused.push(`${rel}: ${reason.replace(/, not copied$/, '')}`);
     else claudeIncomplete = true;
   };
@@ -137,7 +143,7 @@ export function takeSnapshot(anchor: WorkdirAnchor, dest: string): Snapshot {
     const out = join(dest, top);
     if (st.isSymbolicLink()) { symlinkSync(readlinkSync(src), out); continue; }
     if (st.isFile()) {
-      const why = copyFile(src, out, st);
+      const why = copyFile(src, out, st, () => {});
       if (why !== null) { notes.push(`snapshot: ${top}: ${why}`); if (top === '.claude') claudeIncomplete = true; }
       continue;
     }
@@ -153,7 +159,7 @@ export function takeSnapshot(anchor: WorkdirAnchor, dest: string): Snapshot {
         const again = lstatSync(abs);
         if (!again.isDirectory() || again.dev !== dir.dev || again.ino !== dir.ino) throw new Error('changed while it was listed');
       } catch (e) {
-        refuse(top, `${dir.rel}/`.replace(/^\//, ''), `cannot be read: ${message(e)}`);
+        refuse(top, `${dir.rel}/`.replace(/^\//, ''), 'cannot be read', message(e));
         continue;
       }
       for (const name of names) {
@@ -169,18 +175,19 @@ export function takeSnapshot(anchor: WorkdirAnchor, dest: string): Snapshot {
         const from = join(src, rel);
         const to = join(out, rel);
         let s;
-        try { s = lstatSync(from); } catch (e) { refuse(top, rel, `cannot be read: ${message(e)}`); continue; }
+        try { s = lstatSync(from); } catch (e) { refuse(top, rel, 'cannot be read', message(e)); continue; }
         try {
           if (s.isSymbolicLink()) symlinkSync(readlinkSync(from), to);
           else if (s.isDirectory()) {
             if (dir.depth + 1 >= MAX_DEPTH) { mkdirSync(to); refuse(top, `${rel}/`, `deeper than ${MAX_DEPTH} levels; not read`); }
             else { mkdirSync(to); queue.push({ rel, depth: dir.depth + 1, dev: s.dev, ino: s.ino }); }
           } else if (s.isFile()) {
-            const why = copyFile(from, to, s);
-            if (why !== null) refuse(top, rel, why === `larger than ${MAX_FILE_BYTES} bytes` ? `${why}, not copied` : why);
+            let detail: string | undefined;
+            const why = copyFile(from, to, s, (d) => { detail = d; });
+            if (why !== null) refuse(top, rel, why === `larger than ${MAX_FILE_BYTES} bytes` ? `${why}, not copied` : why, detail);
           } else refuse(top, rel, 'special file, not copied');
         } catch (e) {
-          refuse(top, rel, `cannot be copied: ${message(e)}`);
+          refuse(top, rel, 'cannot be copied', message(e));
         }
       }
     }

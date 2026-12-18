@@ -63,8 +63,17 @@ export function loadDocuments(solutionRoot: string, pack: string): FilesOutcome 
     if (extension(name) !== '.yaml' || isDirectory(name)) continue;
     const label = `${relative}/${name}`;
     let loaded: unknown[];
+    let bytes: Buffer;
     try {
-      const text = decodeUtf8(readFileSync(join(entities, name)));
+      bytes = readFileSync(join(entities, name));
+    } catch {
+      // Fixed wording: the operating-system message holds an absolute path and varies by platform.
+      failures.push(`${label}: cannot be read`);
+      continue;
+    }
+    try {
+      // yaml (pinned exact) is given text only, so its first line is a message with a line and column, never a path.
+      const text = decodeUtf8(bytes);
       const parsed = parseAllDocuments(text);
       const docs = Array.isArray(parsed) ? parsed : [parsed];
       const error = docs.flatMap((doc) => doc.errors)[0];

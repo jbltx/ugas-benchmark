@@ -27,8 +27,6 @@ export interface Tree {
   problems: string[];
 }
 
-const message = (e: unknown): string => ((e instanceof Error ? e.message : String(e)).split('\n')[0] ?? '');
-
 export function kindOf(path: string): { kind: EntryKind; size: number } | null {
   try {
     const st = lstatSync(path);
@@ -49,8 +47,9 @@ export function walkTree(root: string): Tree {
     let names: string[];
     try {
       names = readdirSync(rel ? join(root, rel) : root).sort(compareStrings);
-    } catch (e) {
-      problems.push(`${rel || '.'}/: cannot be read: ${message(e)}`);
+    } catch {
+      // Fixed wording: an operating-system message holds an absolute path and varies by platform.
+      problems.push(`${rel || '.'}/: cannot be read`);
       continue;
     }
     for (const name of names) {

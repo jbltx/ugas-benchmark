@@ -174,6 +174,75 @@ describe('hostile agent output', () => {
   });
 });
 
+describe('grade determinism across work directories', () => {
+  // The same hostile output, written under two differently named and differently long directories,
+  // must give byte-identical grades: no absolute path or operating-system message may reach `grade`.
+  const cases: Array<[string, (w: string) => void, boolean]> = [
+    ['an unreadable file and directory', (w) => {
+      reference(w);
+      const ents = join(w, 'ugas', pack, 'entities');
+      const f = join(ents, readdirSync(ents).sort()[0]!);
+      chmodSync(f, 0o000);
+      mkdirSync(join(w, 'ugas', pack, 'locked'));
+      chmodSync(join(w, 'ugas', pack, 'locked'), 0o000);
+      restore.push(f, join(w, 'ugas', pack, 'locked'));
+    }, isRoot],
+    ['a dangling symlink', (w) => { reference(w); symlinkSync(join(w, 'nowhere'), join(w, 'ugas', pack, 'entities', 'x.yaml')); }, false],
+    ['a symlink to the work directory', (w) => { reference(w); symlinkSync(w, join(w, 'ugas', pack, 'notes')); }, false],
+    ['a directory deeper than the walk reads', (w) => { reference(w); mkdirSync(join(w, 'ugas', pack, ...Array.from({ length: MAX_DEPTH + 2 }, () => 'd')), { recursive: true }); }, false],
+    ['a YAML file that is not UTF-8', (w) => { reference(w); writeFileSync(join(w, 'ugas', pack, 'entities', 'bad.yaml'), Buffer.from([0x4e, 0xff, 0x0a])); }, false],
+    ['malformed YAML', (w) => { reference(w); writeFileSync(join(w, 'ugas', pack, 'entities', 'bad.yaml'), 'a: [1,\n  b: {\n'); }, false],
+    ['a huge file', (w) => { reference(w); const fd = openSync(join(w, 'ugas', pack, 'entities', 'huge.yaml'), 'w'); ftruncateSync(fd, MAX_FILE_BYTES + 1); closeSync(fd); }, false],
+    ['a FIFO', (w) => { reference(w); execFileSync('mkfifo', [join(w, 'ugas', pack, 'entities', 'pipe.yaml')]); }, process.platform === 'win32'],
+  ];
+
+  async function gradeIn(prefix: string, workName: string, write: (w: string) => void): Promise<string> {
+    const base = tmp(prefix);
+    const record = await runOne({ task, driver: driver(write), solution: 'agent', model: null, effort: null, skillsDir: null, workdir: join(base, workName), runDir: join(base, 'results', 'r', task.task.id, '1'), runId: 'r', player, timeoutMs: 1000, keepWorkdir: true });
+    const grade = stableStringify(record.grade);
+    expect(grade).not.toContain(base);
+    return grade;
+  }
+
+  for (const [name, write, skip] of cases) {
+    it.skipIf(skip)(name, async () => {
+      const a = await gradeIn('ugas-a-', 'w', write);
+      const b = await gradeIn('ugas-bench-other-longer-prefix-', 'a-much-longer-work-directory-name', write);
+      expect(a).toBe(b);
+      expect(JSON.parse(a).pass).toBe(false);
+    });
+  }
+
+  it.skipIf(isRoot)('words an unreadable file in the snapshot as pnpm grade words it', async () => {
+    const { record, base } = await run(driver((w) => {
+      reference(w);
+      const ents = join(w, 'ugas', pack, 'entities');
+      const f = join(ents, readdirSync(ents).sort()[0]!);
+      chmodSync(f, 0o000);
+      restore.push(f);
+    }));
+    expect(stableStringify(gradeSolution({ task, solutionRoot: join(base, 'work', 'ugas'), solution: 'agent', player }).grade)).toBe(stableStringify(record.grade));
+    expect(record.run.error).toMatch(/cannot be read: /);
+  });
+});
+
+describe('the grade guard', () => {
+  it('replaces a grade that holds a path of this run with a runner failure', async () => {
+    const leaky: typeof player = {
+      info: () => player.info(),
+      play: (dataDir, scenario) => ({ scenario: String((scenario as { name?: unknown }).name ?? 's'), status: 'error', pass: false, checks: [], error: { code: 'data-invalid', message: `cannot open ${dataDir}` } }),
+    };
+    const base = tmp();
+    const runDir = join(base, 'out', 'r', task.task.id, '1');
+    const record = await runOne({ task, driver: driver(reference), solution: 'agent', model: null, effort: null, skillsDir: null, workdir: join(base, 'work'), runDir, runId: 'r', player: leaky, timeoutMs: 1000 });
+    expect(record.grade.stages.files.failures).toEqual(['runner error: the grade held a machine-dependent path; see run.error']);
+    expect(record.grade.scenarios).toEqual([]);
+    expect(isRunnerFailure(record)).toBe(true);
+    expect(record.run.error).toMatch(/grade held a path of this machine/);
+    expect(readFileSync(join(runDir, 'record.json'), 'utf8')).not.toContain(join(base, 'out'));
+  });
+});
+
 describe('runMatrix', () => {
   it('goes on after a run that throws', async () => {
     const errors: number[] = [];
