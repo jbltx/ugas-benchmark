@@ -1,0 +1,34 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { defaultRunsRoot, gitWorkTree, IsolationError, isInside, prepareWorkdir, REPO_ROOT } from '../../src/runner/workdir.ts';
+import { tmp } from './helpers.ts';
+
+describe('work directory isolation', () => {
+  it('refuses a directory inside this repository', () => {
+    expect(() => prepareWorkdir(join(REPO_ROOT, 'results', 'nope'))).toThrow(IsolationError);
+    expect(() => prepareWorkdir(join(REPO_ROOT, 'results', 'nope'))).toThrow(/inside this repository/);
+  });
+
+  it('refuses a directory inside any git working tree', () => {
+    const repo = tmp();
+    mkdirSync(join(repo, '.git'));
+    expect(() => prepareWorkdir(join(repo, 'a', 'b'))).toThrow(/inside the git working tree/);
+    expect(gitWorkTree(join(repo, 'a'))).toBe(repo);
+  });
+
+  it('refuses a non-empty directory', () => {
+    const dir = tmp();
+    writeFileSync(join(dir, 'x'), '');
+    expect(() => prepareWorkdir(dir)).toThrow(/not empty/);
+  });
+
+  it('accepts and creates an empty directory outside any checkout', () => {
+    const dir = join(tmp(), 'new');
+    expect(prepareWorkdir(dir)).toBe(dir);
+  });
+
+  it('defaults the runs root outside this repository', () => {
+    expect(isInside(defaultRunsRoot(), REPO_ROOT)).toBe(false);
+  });
+});
