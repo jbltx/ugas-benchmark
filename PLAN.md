@@ -241,6 +241,10 @@ Reported to the spec repo, not worked around.
 ## Open questions
 
 - The runtime reports an invented task name and a real but unimplemented extension task the same way, as `not-implemented`. The benchmark records both as `unsupported`, not `fail`. How the leaderboard counts `unsupported` runs is the owner's decision.
+  - [jbltx/ugas#183](https://github.com/jbltx/ugas/pull/183) is open, not merged. It settles that a refused grant refuses that ability only. The controller is still created, and the result reports the refusal.
+  - The same PR exports `CORE_TASK_TYPES`, `PRESENTATION_TASK_TYPES` and `taskClass(type)` from `@ugas/spec`. Once that is released, the benchmark can decide statically. A task type that is neither core nor presentation, in a task whose brief allows no extension, is an invented name and becomes a `fail` in a static stage. `unsupported` then stays for what the spec defines but the runtime lacks: Executions, CustomCalculation, curves.
+  - Until that release, nothing changes here. No local list of task types is kept, and the `invented-task-type` break keeps expecting `unsupported`.
+  - How the leaderboard counts `unsupported` runs is still the owner's decision.
 
 ## Status
 
