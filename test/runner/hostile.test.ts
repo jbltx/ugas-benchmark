@@ -409,4 +409,16 @@ describe('the archive', () => {
     expect(isRunnerFailure(record)).toBe(true);
   });
 
+  it.skipIf(isRoot)('records delete_failed when the work directory cannot be removed', async () => {
+    const { record, base } = await runFresh(driver((w) => {
+      reference(w);
+      mkdirSync(join(w, 'other', 'locked'), { recursive: true });
+      writeFileSync(join(w, 'other', 'locked', 'f'), 'x');
+      chmodSync(join(w, 'other', 'locked'), 0o555);
+    }));
+    for (const name of readdirSync(base)) if (name.startsWith('.deleting-') || name === 'work') restore.push(join(base, name, 'other', 'locked'));
+    expect(record.run.archive?.status).toBe('complete');
+    expect(record.run.workdir).toBe('delete_failed');
+    expect(record.run.error).toMatch(/delete work directory/);
+  });
 });
