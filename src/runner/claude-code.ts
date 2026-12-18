@@ -30,7 +30,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, openSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
+import { strictlyContains } from '../paths.ts';
 import { isInside } from './workdir.ts';
 import type { TokenUsage } from '../result.ts';
 import type { AgentDriver, AgentRunInfo, AgentRunRequest } from './types.ts';
@@ -115,10 +116,6 @@ function expandHome(p: string, home = homedir()): string {
   return p === '~' || p.startsWith('~/') ? home + p.slice(1) : p;
 }
 
-function strictlyInside(path: string, dir: string): boolean {
-  const rel = relative(dir, path);
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
-}
 
 /**
  * The paths a shell command reaches, and whether that list is complete. A command is checkable
@@ -135,7 +132,7 @@ export function commandAccess(command: string, workdir: string | null): { paths:
   const [cmd, script, ...args] = words;
   if (cmd !== 'python3' || !script || script.startsWith('-') || !PATH_WORD.test(script)) return unknown;
   const claudeDir = join(workdir, '.claude');
-  if (!strictlyInside(resolve(workdir, script), join(claudeDir, 'skills'))) return unknown;
+  if (!strictlyContains(join(claudeDir, 'skills'), resolve(workdir, script))) return unknown;
   const paths = [script];
   for (const arg of args) {
     if (arg.startsWith('-')) {
@@ -156,6 +153,7 @@ function globRoot(base: string, pattern: string): string | null {
   const segs = pattern.split('/');
   const first = segs.findIndex((s) => GLOB_CHARS.test(s));
   if (first === -1) return isAbsolute(pattern) ? pattern : `${base}/${pattern}`;
+  // Broader than a `..` segment on purpose: a brace or class pattern can spell one. Too broad only makes the run unknown.
   if (segs.slice(first).some((s) => s.includes('..'))) return null;
   const prefix = segs.slice(0, first).join('/');
   if (isAbsolute(pattern)) return prefix || '/';

@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { contains } from '../paths.ts';
 
 export const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -10,7 +11,7 @@ export function defaultRunsRoot(): string {
   return join(tmpdir(), 'ugas-benchmark-runs');
 }
 
-/** Resolve symlinks of the longest existing ancestor (macOS /var is /private/var). */
+/** Resolve symlinks and case of the longest existing ancestor (macOS /var is /private/var, /USERS is /Users). */
 export function realish(path: string): string {
   let p = resolve(path);
   const tail: string[] = [];
@@ -20,12 +21,11 @@ export function realish(path: string): string {
     tail.unshift(p.slice(parent.length).replace(/^[\\/]/, ''));
     p = parent;
   }
-  return join(realpathSync(p), ...tail);
+  return join(realpathSync.native(p), ...tail);
 }
 
 export function isInside(child: string, parent: string): boolean {
-  const rel = relative(realish(parent), realish(child));
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return contains(realish(parent), realish(child));
 }
 
 /** The nearest ancestor (or the path itself) that holds `.git`, or null. */
