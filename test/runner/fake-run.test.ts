@@ -60,7 +60,7 @@ describe('fake driver over every task', () => {
     const base = tmp();
     const silent: AgentDriver = {
       name: 'silent', callsModel: false, permissions: null, version: async () => '1',
-      run: async () => ({ model: 'm', effort: null, tokens: null, cost_usd: null, wall_time_s: 0, turns: null, exit: 'timeout', error: 'timed out', transcript: null, touchedPaths: [] }),
+      run: async () => ({ model: 'm', effort: null, tokens: null, cost_usd: null, wall_time_s: 0, turns: null, exit: 'timeout', error: 'timed out', transcript: null, touchedPaths: [], unverifiedAccess: [] }),
     };
     const record = await runOne({ task: t, driver: silent, solution: 'agent', model: null, effort: null, skillsDir: null, workdir: join(base, 'w'), runDir: join(base, 'o'), runId: 'r', player, timeoutMs: 1000 });
     expect(record.grade.stages.files.status).toBe('fail');
@@ -70,6 +70,25 @@ describe('fake driver over every task', () => {
     expect(existsSync(join(base, 'o', 'record.json'))).toBe(true);
     expect(existsSync(join(base, 'o', 'ugas'))).toBe(false);
   });
+
+  for (const c of [
+    { name: 'a relative read of a protected file is contaminated', paths: ['../../ck/tasks/x/reference/a.yaml'], unverified: [], want: true },
+    { name: 'an unverifiable command makes the run unknown, never clean', paths: [], unverified: ['python3 helper.py'], want: null },
+    { name: 'a leak wins over an unverifiable command', paths: ['../../ck/x'], unverified: ['python3 helper.py'], want: true },
+    { name: 'checked accesses outside protected roots are clean', paths: ['ugas/p/a.yaml'], unverified: [], want: false },
+  ]) {
+    it(c.name, async () => {
+      const t = tasks[0]!;
+      const base = tmp();
+      const driver: AgentDriver = {
+        name: 'scripted', callsModel: false, permissions: null, version: async () => '1',
+        run: async () => ({ model: 'm', effort: null, tokens: null, cost_usd: null, wall_time_s: 0, turns: null, exit: 'ok', error: null, transcript: null, touchedPaths: c.paths, unverifiedAccess: c.unverified }),
+      };
+      const record = await runOne({ task: t, driver, solution: 'agent', model: null, effort: null, skillsDir: null, workdir: join(base, 'a', 'w'), runDir: join(base, 'o'), runId: 'r', player, timeoutMs: 1000, protectedRoots: [join(base, 'ck')] });
+      expect(record.run.contaminated).toBe(c.want);
+      expect(record.run.contamination).toEqual(c.want ? [join(base, 'ck', c.paths[0]!.replace('../../ck/', ''))] : []);
+    });
+  }
 
   it('refuses a result directory that already exists, before the agent starts', async () => {
     const t = tasks[0]!;
