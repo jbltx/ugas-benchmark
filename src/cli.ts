@@ -67,7 +67,7 @@ const text = stableStringify(record);
 let replays: Output[] = [];
 try {
   if (replayDir !== undefined) replays = replayOutputs(resolve(replayDir), record.grade.scenarios);
-  writeOutputs(out === undefined ? replays : [...replays, { path: resolve(out), text }]);
+  writeOutputs(out === undefined ? replays : [...replays, { path: resolve(out), text }], replayDir === undefined ? [] : [resolve(replayDir)]);
 } catch (e) {
   usage((e as Error).message);
 }

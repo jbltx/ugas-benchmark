@@ -86,3 +86,21 @@ describe('cli', () => {
     }
   });
 });
+
+describe('cli output conflicts', () => {
+  it('refuses --out that differs from a replay path only by case, writing nothing', () => {
+    const d = tmp();
+    const r = grade('poison-dot', ref, '--replay-dir', join(d, 'replays'), '--out', join(d, 'replays', 'g01-one-poison.json'));
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('same file');
+    expect(existsSync(join(d, 'replays'))).toBe(false);
+  });
+
+  it('refuses --out equal to the replay directory, writing nothing', () => {
+    const d = tmp();
+    const r = grade('poison-dot', ref, '--replay-dir', join(d, 'replays'), '--out', join(d, 'replays'));
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('inside');
+    expect(existsSync(join(d, 'replays'))).toBe(false);
+  });
+});
