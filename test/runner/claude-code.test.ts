@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { claudeArgs, ClaudeCodeDriver } from '../../src/runner/claude-code.ts';
+import { agentEnv, claudeArgs, ClaudeCodeDriver, ENV_PASS, ENV_SET, initContext } from '../../src/runner/claude-code.ts';
 import { stubExecutable, tmp } from './helpers.ts';
 
 const init = { type: 'system', subtype: 'init', model: 'claude-test-1', cwd: '.', session_id: 's' };
@@ -19,7 +19,7 @@ function stub(lines: unknown[], { code = 0, sleepMs = 0, raw = '' } = {}): strin
 const fs = require('node:fs');
 if (process.argv[2] === '--version') { console.log('9.9.9 (Claude Code)'); process.exit(0); }
 {
-  fs.writeFileSync('stub-call.json', JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), pyc: process.env.PYTHONDONTWRITEBYTECODE }));
+  fs.writeFileSync('stub-call.json', JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), pyc: process.env.PYTHONDONTWRITEBYTECODE, env: Object.keys(process.env).sort() }));
   fs.mkdirSync('ugas/p/entities', { recursive: true });
   fs.writeFileSync('ugas/p/entities/a.yaml', 'Name: A\\n');
   process.stdout.write(${JSON.stringify(out)} + ${JSON.stringify(raw)} + '\\n');
@@ -37,6 +37,40 @@ function dirs() {
 }
 
 const req = (d: { workdir: string; runDir: string }, timeoutMs = 20_000) => ({ ...d, prompt: 'Write the YAML under `ugas/p/entities/`.', model: 'opus', effort: 'high', timeoutMs });
+
+describe('agent context', () => {
+  it('starts the agent with the allow-listed environment only and records names, not values', async () => {
+    const d = dirs();
+    mkdirSync(join(d.workdir, '.claude', 'skills', 'ugas-author'), { recursive: true });
+    const saved = { ...process.env };
+    Object.assign(process.env, { ANTHROPIC_API_KEY: 'sk-secret-value', ANTHROPIC_BASE_URL: 'http://proxy', CLAUDE_CONFIG_DIR: '/x', ANTHROPIC_MODEL: 'other' });
+    try {
+      const info = await new ClaudeCodeDriver({ bin: stub([{ ...init, skills: ['ugas-author'], plugins: [], mcp_servers: [] }, result]) }).run(req(d));
+      const call = JSON.parse(readFileSync(join(d.workdir, 'stub-call.json'), 'utf8'));
+      const allowed = new Set([...ENV_PASS, ...Object.keys(ENV_SET)]);
+      // The OS may add a few variables of its own on exec (macOS adds __CF_USER_TEXT_ENCODING); none of the caller's others pass.
+      for (const k of ['ANTHROPIC_BASE_URL', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_MODEL']) expect(call.env).not.toContain(k);
+      expect(call.env).toEqual(expect.arrayContaining(['ANTHROPIC_API_KEY', 'CLAUDE_CODE_DISABLE_CLAUDE_MDS', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'PATH']));
+      expect(info.context!.env.every((k) => allowed.has(k))).toBe(true);
+      expect(info.context!.env).toContain('ANTHROPIC_API_KEY');
+      expect(JSON.stringify(info.context)).not.toContain('sk-secret-value');
+      expect(info.context).toMatchObject({ installed_skills: ['ugas-author'], loaded: { skills: ['ugas-author'], plugins: [], mcp_servers: [] }, unexpected: [] });
+    } finally {
+      process.env = saved;
+    }
+  });
+
+  it('passes only allow-listed names', () => {
+    expect(agentEnv({ PATH: '/bin', FOO: 'x', CLAUDE_CODE_USE_BEDROCK: '1' }).names).toEqual(['CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'CLAUDE_CODE_DISABLE_CLAUDE_MDS', 'PATH', 'PYTHONDONTWRITEBYTECODE']);
+  });
+
+  it('flags anything the init message lists beyond the installed skills, and tolerates absent fields', () => {
+    expect(initContext(null, ['a'])).toEqual({ loaded: null, unexpected: [] });
+    expect(initContext({ type: 'system' }, ['a'])).toEqual({ loaded: {}, unexpected: [] });
+    const r = initContext({ skills: ['a', { name: 'user-skill' }], plugins: [{ name: 'p', path: '/x' }], mcp_servers: [{ name: 'm', status: 'connected' }], output_style: 'Explanatory' }, ['a']);
+    expect(r.unexpected).toEqual(['skill not installed by the runner: user-skill', 'plugin: p', 'MCP server: m', 'output style: Explanatory']);
+  });
+});
 
 describe('ClaudeCodeDriver against a stub executable', () => {
   it('parses a successful run', async () => {

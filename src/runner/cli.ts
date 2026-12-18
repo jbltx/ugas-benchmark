@@ -1,6 +1,6 @@
 // pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...]
 // pnpm bench run --driver claude-code --model <id>... [--effort <level>] [--repeat <n>] [--task <id>...] --skills-dir <dir> --allow-model-runs
-// pnpm bench preflight [--skills-dir <dir>]
+// pnpm bench preflight [--skills-dir <dir>] [--runs-dir <dir>]
 // Exit status: see isRunnerFailure in run.ts and the README. 0 when every run started and was recorded
 // (whatever the grades), 1 when a run failed to run or threw, 2 on usage or guard refusal.
 import { randomBytes } from 'node:crypto';
@@ -18,7 +18,7 @@ import { isRunnerFailure, runBatch } from './run.ts';
 import { listSkills } from './skills.ts';
 import { summarize } from './summary.ts';
 import type { AgentDriver } from './types.ts';
-import { defaultRunsRoot, REPO_ROOT } from './workdir.ts';
+import { ancestorContext, defaultRunsRoot, REPO_ROOT } from './workdir.ts';
 
 const USAGE = `usage:
   pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...] [options]
@@ -55,7 +55,7 @@ for (let i = 0; i < rest.length; i += 1) {
 }
 
 if (command === 'preflight') {
-  const items = await preflight({ claudeBin: single['--claude-bin'], skillsDir: single['--skills-dir'] ?? null });
+  const items = await preflight({ claudeBin: single['--claude-bin'], skillsDir: single['--skills-dir'] ?? null, runsDir: resolve(single['--runs-dir'] ?? defaultRunsRoot()) });
   for (const it of items) say(1, `${it.ok ? 'PASS' : 'FAIL'} ${it.name}: ${it.detail}`);
   const failed = items.filter((it) => !it.ok).length;
   say(1, failed === 0 ? 'preflight: ready for a real run' : `preflight: ${failed} item(s) failed`);
@@ -133,6 +133,10 @@ if (refusal) {
   say(2, refusal);
   process.exit(2);
 }
+
+// Claude Code reads instruction, settings and MCP files from every directory above its start directory: refuse such a runs root.
+const inherited = ancestorContext(runsRoot);
+if (inherited !== null) usage(`refusing to start: the runs directory ${runsRoot} is below ${inherited}, which Claude Code would load as context the record does not declare`);
 
 // Reserve the batch directory before any agent starts, by exclusive create, so two runners never share it.
 try {

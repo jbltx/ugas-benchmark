@@ -27,6 +27,20 @@ export interface AgentRunInfo {
   touchedPaths: string[] | null;
   /** Tool calls whose file accesses could not be read from the transcript, such as a script the agent wrote. */
   unverifiedAccess: string[];
+  /**
+   * What the agent was started with beyond the prompt, and what it reported loading: requested
+   * exclusions, environment variable names, installed skills, the init message's lists, and
+   * `unexpected`, anything beyond the installed skills. A non-empty `unexpected` is a runner failure.
+   */
+  context?: AgentContext | null;
+}
+
+export interface AgentContext {
+  requested: Record<string, unknown>;
+  env: string[];
+  installed_skills: string[];
+  loaded: Record<string, unknown> | null;
+  unexpected: string[];
 }
 
 export interface AgentDriver {
