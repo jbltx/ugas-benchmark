@@ -11,12 +11,15 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:acceptance": "UGAS_REQUIRE_RUNTIME=1 vitest run test/acceptance.test.ts",
-    "changeset": "changeset"
+    "changeset": "changeset",
+    "runtime:setup": "node scripts/runtime-setup.ts",
+    "grade": "node src/cli.ts"
   },
   "dependencies": {
     "@ugas/spec": "catalog:",
     "ajv": "catalog:",
-    "yaml": "catalog:"
+    "yaml": "catalog:",
+    "@ugas/runtime": "link:.ugas-js/packages/runtime"
   },
   "devDependencies": {
     "@types/node": "catalog:",

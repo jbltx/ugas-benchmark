@@ -32,6 +32,9 @@ importers:
 
   .:
     dependencies:
+      '@ugas/runtime':
+        specifier: link:.ugas-js/packages/runtime
+        version: link:.ugas-js/packages/runtime
       '@ugas/spec':
         specifier: 'catalog:'
         version: 1.0.0-draft.17
