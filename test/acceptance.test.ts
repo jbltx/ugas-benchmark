@@ -6,11 +6,13 @@ import { loadUgasJsPlayer } from '../src/players/ugas-js.ts';
 import { stableStringify, type ScenarioResult } from '../src/result.ts';
 import { listTasks } from '../src/task.ts';
 
-/** `states` and `events` are provisional; results will carry `trace` once the spec defines it. */
+/** `trace` is the spec's run trace; `states` and `events` are provisional and not checked. */
 function expectReplayable(s: ScenarioResult): void {
   if (s.status !== 'graded') return;
   expect(s.replay, s.scenario).toBeDefined();
-  expect(s.trace !== undefined || s.states !== undefined, `${s.scenario}: has trace or states`).toBe(true);
+  expect(s.trace, `${s.scenario}: has trace`).toBeDefined();
+  expect(s.trace!.scenario, s.scenario).toBe(s.scenario);
+  expect(Array.isArray(s.trace!.events), `${s.scenario}: trace.events is an array`).toBe(true);
 }
 
 const tasks = listTasks(fileURLToPath(new URL('../tasks/', import.meta.url)));
