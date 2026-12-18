@@ -4,10 +4,12 @@ import { closeSync, cpSync, existsSync, ftruncateSync, linkSync, mkdirSync, open
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { MAX_FILE_BYTES } from '../../src/grader/tree.ts';
+import { loadDocuments } from '../../src/grader/files.ts';
+import { MAX_FILE_BYTES, tooMany, walkTree } from '../../src/grader/tree.ts';
 import { loadUgasJsPlayer } from '../../src/players/ugas-js.ts';
 import { validateResult, type ResultRecord } from '../../src/result.ts';
 import { isRunnerFailure, runOne } from '../../src/runner/run.ts';
+import { anchorWorkdir, packRefusals, takeSnapshot } from '../../src/runner/snapshot.ts';
 import { summarize } from '../../src/runner/summary.ts';
 import type { AgentDriver, AgentRunInfo } from '../../src/runner/types.ts';
 import { listTasks } from '../../src/task.ts';
@@ -168,5 +170,42 @@ describe('requested model', () => {
   it('records the reported model beside the requested one', async () => {
     const { record } = await run(driver((w) => cpSync(task.reference, join(w, 'ugas'), { recursive: true })));
     expect(record.run).toMatchObject({ model: 'req-model', effort: 'req-effort', reported_model: 'm', reported_effort: null });
+  });
+});
+
+describe('bounded directory reads', () => {
+  // A small budget keeps these cheap; the code path is the one MAX_ENTRIES uses.
+  const LIMIT = 20;
+  const wide = (root: string, n: number) => { mkdirSync(root, { recursive: true }); for (let i = 0; i < n; i++) writeFileSync(join(root, `f${i}`), ''); };
+
+  it('walkTree stops at a directory over the budget and names no entry', () => {
+    const root = tmp();
+    wide(join(root, 'many'), LIMIT + 1);
+    expect(walkTree(root, LIMIT)).toEqual({ entries: [], problems: [tooMany(LIMIT)], truncated: true });
+    expect(walkTree(root, LIMIT + 2).truncated).toBe(false);
+  });
+
+  it('the files stage fails with one fixed line over the budget', () => {
+    const root = tmp();
+    cpSync(task.reference, root, { recursive: true });
+    symlinkSync('nowhere', join(root, pack, 'a-link'));
+    wide(join(root, pack, 'many'), LIMIT + 1);
+    expect(loadDocuments(root, pack, LIMIT)).toEqual({ documents: [], failures: [`${pack}/: ${tooMany(LIMIT)}`] });
+  });
+
+  it('the snapshot keeps only the fixed line in the pack refusals over the budget', () => {
+    const base = tmp();
+    const work = join(base, 'w');
+    mkdirSync(work);
+    cpSync(task.reference, join(work, 'ugas'), { recursive: true });
+    symlinkSync('nowhere', join(work, 'ugas', pack, 'entities', 'x.yaml'));
+    mkdirSync(join(work, 'ugas', pack, 'locked'));
+    wide(join(work, 'ugas', pack, 'zz-many'), LIMIT + 1);
+    const dest = join(base, 's');
+    mkdirSync(dest);
+    const snap = takeSnapshot(anchorWorkdir(work), dest, LIMIT);
+    expect(packRefusals(snap, pack)).toEqual([tooMany(LIMIT)]);
+    expect(snap.claudeIncomplete).toBe(true);
+    expect(snap.notes).toContain(`snapshot: ${tooMany(LIMIT)}`);
   });
 });

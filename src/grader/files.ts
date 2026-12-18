@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseAllDocuments } from 'yaml';
-import { decodeUtf8, kindOf, MAX_FILE_BYTES, walkTree } from './tree.ts';
+import { decodeUtf8, kindOf, MAX_ENTRIES, MAX_FILE_BYTES, walkTree } from './tree.ts';
 import type { LoadedDocument } from './types.ts';
 import { compareStrings, isMapping } from './util.ts';
 
@@ -25,7 +25,7 @@ function firstLine(error: unknown): string {
  * since the behaviour stage reads the pack. A pack deeper or larger than the walk reads, a file over
  * `MAX_FILE_BYTES` or a `.yaml` file that is not valid UTF-8 fails too. Nothing here throws on bad data.
  */
-export function loadDocuments(solutionRoot: string, pack: string): FilesOutcome {
+export function loadDocuments(solutionRoot: string, pack: string, maxEntries: number = MAX_ENTRIES): FilesOutcome {
   const relative = `${pack}/entities`;
   const entities = join(solutionRoot, pack, 'entities');
   const chain: Array<[string, string]> = [['the solution root', solutionRoot], [`${pack}/`, join(solutionRoot, pack)], [`${relative}/`, entities]];
@@ -34,7 +34,9 @@ export function loadDocuments(solutionRoot: string, pack: string): FilesOutcome 
     if (k?.kind === 'symlink') return { documents: [], failures: [`${label}: is a symlink; links are not followed`] };
     if (k?.kind !== 'dir') return { documents: [], failures: [`no directory ${relative}/`] };
   }
-  const packTree = walkTree(join(solutionRoot, pack));
+  const packTree = walkTree(join(solutionRoot, pack), maxEntries);
+  // Over the budget, only the fixed problem counts: what was seen first depends on the filesystem.
+  if (packTree.truncated) return { documents: [], failures: packTree.problems.map((p) => `${pack}/: ${p}`) };
   const unsafe = [
     ...packTree.problems.map((p) => `${pack}/${p}`),
     ...packTree.entries.filter((e) => e.kind === 'symlink').map((e) => `${pack}/${e.rel}: is a symlink; links are not followed`),
