@@ -100,7 +100,37 @@ describe('cli output conflicts', () => {
     const d = tmp();
     const r = grade('poison-dot', ref, '--replay-dir', join(d, 'replays'), '--out', join(d, 'replays'));
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain('inside');
+    expect(r.stderr).toContain('replay directory');
+    expect(existsSync(join(d, 'replays'))).toBe(false);
+  });
+
+  it('refuses --out equal to the replay directory before grading, also when grading fails statically', () => {
+    const d = tmp();
+    mkdirSync(join(d, 'empty'));
+    for (const solution of [ref, join(d, 'empty')]) {
+      const r = grade('poison-dot', solution, '--replay-dir', join(d, 'p'), '--out', join(d, 'p'));
+      expect(r.status, `${solution}: ${r.stderr}`).toBe(2);
+      expect(r.stderr).toContain('replay directory');
+      expect(readdirSync(d)).toEqual(['empty']);
+    }
+  });
+
+  it('refuses a --replay-dir that is an existing file, whatever the grade', () => {
+    const d = tmp();
+    writeFileSync(join(d, 'f'), 'old');
+    const r = grade('poison-dot', ref, '--replay-dir', join(d, 'f'));
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('not a directory');
+    expect(readFileSync(join(d, 'f'), 'utf8')).toBe('old');
+  });
+
+  it('on a static failure, writes the record, does not create the replay directory and says so', () => {
+    const d = tmp();
+    mkdirSync(join(d, 'empty'));
+    const r = grade('poison-dot', join(d, 'empty'), '--out', join(d, 'record.json'), '--replay-dir', join(d, 'replays'));
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('no scenario results');
+    expect(existsSync(join(d, 'record.json'))).toBe(true);
     expect(existsSync(join(d, 'replays'))).toBe(false);
   });
 });

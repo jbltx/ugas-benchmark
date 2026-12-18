@@ -1,8 +1,8 @@
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, unlinkSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkOutputs, publishOutputs, writeOutputs } from '../src/outputs.ts';
+import { checkFlagPaths, checkOutputs, publishOutputs, writeOutputs } from '../src/outputs.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -75,5 +75,32 @@ describe('publishOutputs', () => {
     expect(() => publishOutputs([{ path: join(d, 'g01.json'), text: 'new' }])).toThrow(/EEXIST/);
     expect(readdirSync(d)).toEqual(['G01.json']);
     expect(readFileSync(join(d, 'G01.json'), 'utf8')).toBe('old');
+  });
+
+  it('refuses an output equal to a required directory, with no other output', () => {
+    const d = tmp();
+    expect(() => checkOutputs([{ path: join(d, 'p'), text: '' }], [join(d, 'p')])).toThrow(/required directory/);
+    expect(() => checkFlagPaths(join(d, 'p'), join(d, 'P'))).toThrow(/replay directory/);
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it('removes the parents it created when creating a deeper directory fails', () => {
+    const d = tmp();
+    const path = join(d, 'new', 'x'.repeat(256), 'record.json');
+    expect(() => publishOutputs([{ path, text: 'x' }])).toThrow();
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it('removes the temporary file when linking fails, and reports what rollback could not remove', () => {
+    const d = tmp();
+    const outputs = [{ path: join(d, 'n', 'a.json'), text: 'a' }, { path: join(d, 'n', 'b.json'), text: 'b' }];
+    let calls = 0;
+    const link = (from: string, to: string) => { calls += 1; if (calls === 2) throw new Error('disk full'); linkSync(from, to); };
+    expect(() => publishOutputs(outputs, { link })).toThrow(/disk full/);
+    expect(readdirSync(d)).toEqual([]);
+    calls = 0;
+    const unlink = (p: string) => { if (p.endsWith('a.json')) throw new Error('EPERM'); unlinkSync(p); };
+    expect(() => publishOutputs(outputs, { link, unlink })).toThrow(/disk full; rollback could not remove .*a\.json/);
+    expect(readdirSync(join(d, 'n'))).toEqual(['a.json']);
   });
 });

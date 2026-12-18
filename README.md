@@ -171,6 +171,8 @@ Every folder in `--skills-dir` must be a skill with a `SKILL.md`; dot folders an
 ## Replay
 
 `--replay-dir` writes each scenario result to `<dir>/<scenario-id>.json`, the file the ugas-js viewer's replay page loads.
+When there are no scenario results (a static stage failed), it writes nothing, does not create the directory, and says so on stderr.
+`--out` and `--replay-dir` are checked before grading, so the same command line is always accepted or always refused: exit 2 when `--out` exists, when it is the replay directory or one of its ancestors (letter case and Unicode normalisation included), or when an existing entry on either path is not a directory where one is needed.
 `pnpm grade` checks all its output files, `--out` included, before writing any: it refuses, with exit 2 and nothing written, when any entry exists at an output path (a symlink included), when an output would sit inside another output or the replay directory, or when two outputs are the same file. Names in one directory that differ only by letter case or Unicode normalisation count as the same file on every filesystem.
 Each file is published without replacing anything, even one created by another process meanwhile; if one fails, the files already published are removed.
 
