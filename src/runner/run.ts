@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { gradeSolution } from '../grade.ts';
 import type { ScenarioPlayer } from '../player.ts';
 import { emptyRunInfo, RESULT_FORMAT, stableStringify, validateResult, type ResultRecord, type RunInfo, type TokenUsage } from '../result.ts';
@@ -151,6 +151,7 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
   let record: ResultRecord;
   let versions: string[] | null = null;
   let contamination: string[] | null = null;
+  let archive: RunInfo['archive'] = null;
   const staging = mkdtempSync(join(dirname(input.runDir), '.snapshot-'));
   try {
     const snap: Snapshot | null = step('snapshot', () => takeSnapshot(anchor, staging), null);
@@ -171,14 +172,22 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
       const after = snap.claudeIncomplete ? null : step('.claude hash', () => hashTree(join(snap.root, '.claude')), null);
       if (after !== installed) unverified.push(after === null ? '.claude could not be read whole after the run' : '.claude changed during the run');
       versions = schemaVersions(solutionRoot, notes);
-      notes.push(...copyOutput(solutionRoot, join(input.runDir, 'ugas')));
+      const copy = copyOutput(solutionRoot, join(input.runDir, 'ugas'));
+      notes.push(...copy.notes, ...copy.failed);
+      archive = copy.failed.length === 0
+        ? { status: 'complete', files: copy.files, bytes: copy.bytes, snapshot: null }
+        : { status: 'failed', files: null, bytes: null, snapshot: relative(input.runDir, staging).split(sep).join('/') };
     }
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    // The snapshot is the recoverable copy until the archive is complete and verified.
+    if (archive?.status === 'complete') rmSync(staging, { recursive: true, force: true });
+    else if (archive === null) step('remove snapshot', () => rmSync(staging, { recursive: true, force: true }), undefined);
   }
-  // The output is archived: remove the work directory so no earlier solution sits beside a later run.
+  if (archive?.status === 'failed') notes.push(`archive incomplete: the snapshot is kept at ${archive.snapshot} (relative to the run directory) and the work directory is kept`);
+  // Only once the output is archived and verified: remove the work directory so no earlier solution sits beside a later run.
+  // If the work directory could not be read, or the archive failed, it is kept: it is the only copy.
   let workdirState: RunInfo['workdir'] = 'kept';
-  if (!input.keepWorkdir) {
+  if (!input.keepWorkdir && archive?.status === 'complete') {
     workdirState = step('delete work directory', () => { removeAnchored(anchor); return 'deleted' as const; }, 'delete_failed' as const);
   }
   record.run = {
@@ -208,6 +217,7 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
     schema_versions: versions,
     workdir: workdirState,
     context: info.context ?? null,
+    archive,
   };
   const machine = [workdir, staging, input.runDir, dirname(input.runDir), REPO_ROOT, homedir(), ...(input.protectedRoots ?? [])];
   record = guardGrade(record, machine, task, input.solution, notes);
@@ -245,7 +255,7 @@ export function guardGrade(record: ResultRecord, paths: string[], task: LoadedTa
 /** `run` fields the schema allows to be null, so a value that does not fit can be dropped and the grade kept. */
 const NULLABLE: ReadonlySet<keyof RunInfo> = new Set<keyof RunInfo>([
   'driver', 'model', 'effort', 'reported_model', 'reported_effort', 'tokens', 'cost_usd', 'wall_time_s', 'turns',
-  'skills', 'permissions', 'started_at', 'run_id', 'transcript', 'protocol', 'brief_sha256', 'prompt_suffix', 'prompt_sha256', 'schema_versions', 'workdir', 'context',
+  'skills', 'permissions', 'started_at', 'run_id', 'transcript', 'protocol', 'brief_sha256', 'prompt_suffix', 'prompt_sha256', 'schema_versions', 'workdir', 'context', 'archive',
 ]);
 
 /** Each `run` field that fails the schema and may be null becomes null, with a note. */
@@ -301,6 +311,8 @@ function refusedGrade(refused: string[], grade: ResultRecord['grade']): ResultRe
 export function isRunnerFailure(record: ResultRecord): boolean {
   // Context beyond the prompt and the installed skills reached the agent: the result does not measure the declared inputs.
   if ((record.run.context?.unexpected.length ?? 0) > 0) return true;
+  // The output could not be archived whole: the published result would not hold what was graded.
+  if (record.run.archive?.status === 'failed') return true;
   return record.run.exit === 'error' || record.grade.stages.files.failures.some((f) => f.startsWith(RUNNER_ERROR));
 }
 

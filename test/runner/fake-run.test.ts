@@ -154,3 +154,47 @@ describe('context beyond the declared inputs', () => {
     expect(isRunnerFailure(record)).toBe(true);
   });
 });
+
+describe('archive failure', () => {
+  const t = tasks.find((x) => x.task.id === 'fireball')!;
+  // The driver blocks the archive before it is written: a file where the archive folder goes, or a
+  // folder where one of the output files goes. Both fail on any platform without special permissions.
+  const blockers: Array<[string, (runDir: string) => void]> = [
+    ['the archive folder cannot be created', (runDir) => writeFileSync(join(runDir, 'ugas'), 'x')],
+    ['one file cannot be copied', (runDir) => mkdirSync(join(runDir, 'ugas', files(t.reference).find((f) => f !== 'break.json')!), { recursive: true })],
+  ];
+  for (const [name, block] of blockers) {
+    it(`when ${name}, is a runner failure and keeps the snapshot and the work directory`, async () => {
+      const base = tmp();
+      const workdir = join(base, 'work');
+      const runDir = join(base, 'out', '1');
+      const fake = new FakeDriver(t.reference);
+      const driver: AgentDriver = {
+        name: 'blocker', callsModel: false, permissions: null, version: async () => '1',
+        run: async (req) => { const info = await fake.run(req); block(req.runDir); return info; },
+      };
+      const record = await runOne({ task: t, driver, solution: 'agent', model: null, effort: null, skillsDir, workdir, runDir, runId: 'r', player, timeoutMs: 1000 });
+      expect(validateResult(record), JSON.stringify(validateResult.errors)).toBe(true);
+      expect(record.run.exit).toBe('ok');
+      expect(record.run.archive).toMatchObject({ status: 'failed', files: null, snapshot: expect.stringMatching(/^\.\.\/\.snapshot-/) });
+      expect(isRunnerFailure(record)).toBe(true);
+      expect(record.run.error).toMatch(/archive incomplete/);
+      expect(record.run.workdir).toBe('kept');
+      expect(existsSync(join(workdir, 'ugas'))).toBe(true);
+      const kept = join(runDir, record.run.archive!.snapshot!, 'ugas');
+      expect(files(kept)).toEqual(files(join(workdir, 'ugas')));
+    });
+  }
+
+  it('records a complete, verified archive and deletes the work directory after it', async () => {
+    const base = tmp();
+    const workdir = join(base, 'work');
+    const runDir = join(base, 'out', '1');
+    const record = await runOne({ task: t, driver: new FakeDriver(t.reference), solution: 'reference', model: null, effort: null, skillsDir, workdir, runDir, runId: 'r', player, timeoutMs: 1000 });
+    const want = files(t.reference).filter((f) => f !== 'break.json');
+    expect(record.run.archive).toMatchObject({ status: 'complete', files: want.length, snapshot: null });
+    expect(record.run.workdir).toBe('deleted');
+    expect(isRunnerFailure(record)).toBe(false);
+    expect(readdirSync(join(base, 'out')).filter((n) => n.startsWith('.snapshot-'))).toEqual([]);
+  });
+});

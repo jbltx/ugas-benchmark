@@ -127,8 +127,10 @@ describe('a work directory that cannot be deleted', () => {
         };
       },
     }, () => {}, (_, e) => { throw e; });
-    expect(records[0]!.run.workdir).toBe('delete_failed');
-    expect(records[0]!.run.error).toMatch(/delete work directory/);
+    // The swapped directory cannot be snapshotted safely, so nothing is archived and it is kept, not deleted.
+    expect(records[0]!.run.workdir).toBe('kept');
+    expect(records[0]!.run.archive).toBeNull();
+    expect(records[0]!.run.error).toMatch(/snapshot/);
     expect(existsSync(join(runsRoot, 'r', 'fireball', '1'))).toBe(true);
     expect(records[1]!.run.contaminated).toBe(true);
   });
