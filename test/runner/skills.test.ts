@@ -1,7 +1,7 @@
-import { readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { hashSkill, installSkills, listSkills } from '../../src/runner/skills.ts';
+import { hashSkill, installSkills, listSkills, skillProblems } from '../../src/runner/skills.ts';
 import { fakeSkills, tmp } from './helpers.ts';
 
 describe('skills copy', () => {
@@ -31,4 +31,30 @@ describe('skills copy', () => {
   it('refuses a directory with no skill', () => {
     expect(() => installSkills(tmp(), tmp())).toThrow(/holds no skill/);
   });
+
+  const cases: Array<[string, (skill: string, dir: string) => void, RegExp]> = [
+    ['a symlinked SKILL.md', (s) => { writeFileSync(join(s, 'real.md'), 'x\n'); symlinkSync(join(s, 'real.md'), join(s, 'SKILL.md.tmp')); }, /SKILL.md: symlink/],
+    ['a symlink inside the skill', (s) => symlinkSync(join(s, 'scripts', 'validate.py'), join(s, 'scripts', 'link.py')), /scripts\/link.py: symlink/],
+    ['a SKILL.md that is a folder', (s) => mkdirSync(join(s, 'SKILL.md.tmp')), /SKILL.md: not a regular file/],
+    ['an empty SKILL.md', (s) => writeFileSync(join(s, 'SKILL.md.tmp'), ''), /SKILL.md: empty/],
+    ['a symlinked skill folder', (s, d) => symlinkSync(s, join(d, 'other')), /other: symlink/],
+  ];
+  for (const [name, make, why] of cases) {
+    it(`refuses ${name} before copying anything`, () => {
+      const src = fakeSkills();
+      const skill = join(src, 'ugas-author');
+      make(skill, src);
+      // Replace SKILL.md by the prepared entry, if the case made one.
+      if (readdirSync(skill).includes('SKILL.md.tmp')) renameReplace(skill);
+      expect(skillProblems(src).join('; ')).toMatch(why);
+      const work = tmp();
+      expect(() => installSkills(src, work)).toThrow(why);
+      expect(readdirSync(work)).toEqual([]);
+    });
+  }
 });
+
+function renameReplace(skill: string): void {
+  rmSync(join(skill, 'SKILL.md'));
+  renameSync(join(skill, 'SKILL.md.tmp'), join(skill, 'SKILL.md'));
+}

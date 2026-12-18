@@ -15,6 +15,7 @@ import { BatchExistsError, reserveBatchDir, writeAll, writeAtomic } from './file
 import { ALLOW_FLAG, spendGuard } from './guard.ts';
 import { preflight } from './preflight.ts';
 import { isRunnerFailure, runBatch } from './run.ts';
+import { listSkills } from './skills.ts';
 import { summarize } from './summary.ts';
 import type { AgentDriver } from './types.ts';
 import { defaultRunsRoot, REPO_ROOT } from './workdir.ts';
@@ -79,6 +80,12 @@ let solution: string;
 let makeDriver: (task: LoadedTask) => AgentDriver;
 const skillsDir = single['--skills-dir'] ? resolve(single['--skills-dir']) : null;
 if (skillsDir && !existsSync(skillsDir)) usage(`no such skills dir ${skillsDir}`);
+// Skills are installed exactly or not at all: refuse before any run starts.
+if (skillsDir) {
+  let names: string[] = [];
+  try { names = listSkills(skillsDir); } catch (e) { usage((e as Error).message); }
+  if (names.length === 0) usage(`${skillsDir}: holds no skill folder with a SKILL.md`);
+}
 if (driverName === 'fake') {
   solution = single['--solution'] ?? usage('--driver fake needs --solution reference or broken/<id>');
   if (multi['--model']) usage('--driver fake takes no --model');
