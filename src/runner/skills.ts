@@ -17,7 +17,8 @@ export class SkillError extends Error {
  * Every problem that would make the installed skills differ from the source: a symlink or special
  * file anywhere that is copied (top-level entries included), or a skill whose `SKILL.md` is a
  * symlink, not a regular file, or empty. Uses `lstat` throughout, so nothing is followed.
- * A top-level folder with no `SKILL.md` entry at all is not a skill and is skipped.
+ * A top-level folder with no `SKILL.md` at all is refused too, unless it is never copied: a dot
+ * folder or one named `tests`, `evals`, `__pycache__` or `node_modules`. Top-level files are not skills and are skipped.
  */
 export function skillProblems(skillsDir: string): string[] {
   const problems: string[] = [];
@@ -27,7 +28,7 @@ export function skillProblems(skillsDir: string): string[] {
     if (!e.isDirectory()) continue;
     const dir = join(skillsDir, e.name);
     let entry;
-    try { entry = lstatSync(join(dir, 'SKILL.md')); } catch { continue; }
+    try { entry = lstatSync(join(dir, 'SKILL.md')); } catch { problems.push(`${e.name}: no SKILL.md`); continue; }
     if (entry.isSymbolicLink()) problems.push(`${e.name}/SKILL.md: symlink`);
     else if (!entry.isFile()) problems.push(`${e.name}/SKILL.md: not a regular file`);
     else if (entry.size === 0) problems.push(`${e.name}/SKILL.md: empty`);

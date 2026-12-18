@@ -20,7 +20,8 @@ export function fakeSkills(): string {
   writeFileSync(join(s, 'node_modules', 'm.js'), 'x');
   writeFileSync(join(s, '.hidden', 'h'), 'x');
   writeFileSync(join(s, '.DS_Store'), 'x');
-  mkdirSync(join(dir, 'not-a-skill'));
+  mkdirSync(join(dir, '.git'));
+  mkdirSync(join(dir, 'tests'));
   return dir;
 }
 
