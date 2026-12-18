@@ -9,7 +9,7 @@ import { gradeSolution } from '../../src/grade.ts';
 import { MAX_DEPTH, MAX_FILE_BYTES } from '../../src/grader/tree.ts';
 import { loadUgasJsPlayer } from '../../src/players/ugas-js.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../../src/result.ts';
-import { runMatrix, runOne } from '../../src/runner/run.ts';
+import { isRunnerFailure, runMatrix, runOne } from '../../src/runner/run.ts';
 import type { AgentDriver, AgentRunInfo } from '../../src/runner/types.ts';
 import { listTasks } from '../../src/task.ts';
 import { tmp } from './helpers.ts';
@@ -181,5 +181,78 @@ describe('runMatrix', () => {
     const records = await runMatrix([1, 2, 3], async (n) => { if (n === 2) throw new Error('x'); return fake; }, (n) => errors.push(n));
     expect(records).toHaveLength(2);
     expect(errors).toEqual([2]);
+  });
+});
+
+describe('malformed driver metadata', () => {
+  // Every shape the driver boundary might see for each numeric or typed field. A written record must always validate.
+  const bad: Array<[string, Record<string, unknown>]> = [
+    ['fractional input tokens', { tokens: { input: 1.5, output: 2 } }],
+    ['negative output tokens', { tokens: { input: 1, output: -1 } }],
+    ['string tokens', { tokens: { input: '1', output: 2 } }],
+    ['NaN tokens', { tokens: { input: Number.NaN, output: 2 } }],
+    ['huge tokens', { tokens: { input: 2 ** 60, output: 2 } }],
+    ['extra token field', { tokens: { input: 1, output: 2, secret: 3 } }],
+    ['fractional cache tokens', { tokens: { input: 1, output: 2, cache_read: 0.5 } }],
+    ['tokens as an array', { tokens: [1, 2] }],
+    ['tokens as a number', { tokens: 3 }],
+    ['fractional turns', { turns: 1.5 }],
+    ['negative turns', { turns: -2 }],
+    ['string turns', { turns: '3' }],
+    ['infinite cost', { cost_usd: Number.POSITIVE_INFINITY }],
+    ['negative cost', { cost_usd: -0.01 }],
+    ['NaN wall time', { wall_time_s: Number.NaN }],
+    ['string wall time', { wall_time_s: '1' }],
+    ['numeric model', { model: 42 }],
+    ['object effort', { effort: { x: 1 } }],
+    ['absolute transcript', { transcript: '/etc/passwd' }],
+    ['empty transcript', { transcript: '' }],
+    ['numeric error', { error: 7 }],
+  ];
+
+  it.each(bad)('drops %s to null, keeps the grade and writes a valid record', async (_name, patch) => {
+    const { record } = await run(driver(reference, () => ({ ...okInfo(), ...patch })));
+    expect(record.grade.pass).toBe(true);
+    for (const f of ['tokens', 'turns', 'cost_usd', 'reported_model', 'reported_effort', 'transcript'] as const) {
+      const key = f === 'reported_model' ? 'model' : f === 'reported_effort' ? 'effort' : f;
+      if (key in patch) expect(record.run[f]).toBeNull();
+    }
+    if ('tokens' in patch || 'turns' in patch || 'cost_usd' in patch || 'wall_time_s' in patch) expect(record.run.error).toMatch(/malformed/);
+  });
+
+  it('survives seeded random metadata, every record valid', async () => {
+    let seed = 12345;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+    const values = [null, undefined, -1, 0, 1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 60, '1', 'x', '', '/abs', [], [1], {}, { input: 1 }, { input: 1, output: 2 }, true];
+    const pick = () => values[Math.floor(rnd() * values.length)];
+    for (let n = 0; n < 12; n++) {
+      const info = { ...okInfo(), model: pick(), effort: pick(), tokens: pick(), cost_usd: pick(), wall_time_s: pick(), turns: pick(), transcript: pick(), error: pick() };
+      await run(driver(reference, () => info));
+    }
+  });
+
+  it('drops permissions that are not an object', async () => {
+    const d = { ...driver(reference), permissions: ['bypass'] as unknown as Record<string, unknown> };
+    const { record } = await run(d);
+    expect(record.run.permissions).toBeNull();
+    expect(record.run.error).toMatch(/run\.permissions did not fit/);
+  });
+
+  it('drops a driver name the schema refuses and keeps the grade', async () => {
+    const { record } = await run({ ...driver(reference), name: '' });
+    expect(record.run.driver).toBeNull();
+    expect(record.grade.pass).toBe(true);
+    expect(isRunnerFailure(record)).toBe(false);
+  });
+
+  it('writes a minimal valid runner-failure record when a required field cannot be dropped', async () => {
+    const base = tmp();
+    const runDir = join(base, 'o');
+    const record = await runOne({ task, driver: driver(reference), solution: '/abs', model: null, effort: null, skillsDir: null, workdir: join(base, 'w'), runDir, runId: 'r', player, timeoutMs: 1000 });
+    const written = JSON.parse(readFileSync(join(runDir, 'record.json'), 'utf8')) as unknown;
+    expect(validateResult(written), JSON.stringify(validateResult.errors)).toBe(true);
+    expect(record.grade.pass).toBe(false);
+    expect(record.run.error).toMatch(/did not fit the result schema/);
+    expect(isRunnerFailure(record)).toBe(true);
   });
 });
