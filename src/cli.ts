@@ -1,12 +1,13 @@
 // pnpm grade <task-id> <solution-root> [--out <file> | --json] [--replay-dir <dir>]
 // Exit 0 on pass, 1 on fail or unsupported, 2 on usage error.
-import { existsSync, writeFileSync, writeSync } from 'node:fs';
+import { existsSync, writeSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gradeSolution } from './grade.ts';
 import { contains } from './paths.ts';
 import { loadUgasJsPlayer } from './players/ugas-js.ts';
-import { writeReplays } from './replay.ts';
+import { writeOutputs, type Output } from './outputs.ts';
+import { replayOutputs } from './replay.ts';
 import { stableStringify } from './result.ts';
 import { loadTask } from './task.ts';
 
@@ -61,16 +62,16 @@ for (const s of record.grade.scenarios) {
   if (failing.length > 0) log(`  ${s.scenario}: failing checks ${failing.join(', ')}`);
 }
 
-if (replayDir !== undefined) {
-  try {
-    for (const path of writeReplays(resolve(replayDir), record.grade.scenarios)) log(`  replay ${path}`);
-  } catch (e) {
-    usage((e as Error).message);
-  }
-}
-
+// Every output is resolved and checked before any is written; a refusal writes nothing.
 const text = stableStringify(record);
-if (out !== undefined) writeFileSync(out, text);
-else if (json) process.stdout.write(text);
+let replays: Output[] = [];
+try {
+  if (replayDir !== undefined) replays = replayOutputs(resolve(replayDir), record.grade.scenarios);
+  writeOutputs(out === undefined ? replays : [...replays, { path: resolve(out), text }]);
+} catch (e) {
+  usage((e as Error).message);
+}
+for (const r of replays) log(`  replay ${r.path}`);
+if (out === undefined && json) process.stdout.write(text);
 // No process.exit here: it would cut a piped stdout write that has not flushed yet.
 process.exitCode = record.grade.pass ? 0 : 1;
