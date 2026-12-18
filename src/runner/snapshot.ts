@@ -17,8 +17,8 @@
 // This is defence in depth on one host, not a sandbox: a process that outlived the agent's process
 // group could still swap a directory in the middle of the walk. Operating-system isolation is the
 // planned protection before results are published.
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, symlinkSync, writeSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, writeSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { MAX_DEPTH, MAX_ENTRIES, MAX_FILE_BYTES } from '../grader/tree.ts';
 import { compareStrings } from '../grader/util.ts';
 
@@ -47,6 +47,22 @@ export function verifyAnchor(a: WorkdirAnchor): void {
   const st = lstatSync(a.path);
   if (!st.isDirectory() || st.dev !== a.dev || st.ino !== a.ino) throw new Error(`work directory ${a.path} is no longer the directory the runner created`);
   if (realpathSync(a.path) !== a.path) throw new Error(`work directory ${a.path} now resolves elsewhere`);
+}
+
+/**
+ * Delete the anchored work directory once its output has been snapshotted and archived.
+ * The anchor is checked first (same device and inode, no symlink on the path), then the directory
+ * is renamed to a fresh name beside it, the renamed entry is checked again against the anchor, and
+ * only then removed. Removal never follows a symlink: `rmSync` unlinks links, it does not descend
+ * into them. Throws when any check or step fails; the caller records it and keeps the path protected.
+ */
+export function removeAnchored(a: WorkdirAnchor): void {
+  verifyAnchor(a);
+  const doomed = join(dirname(a.path), `.deleting-${process.pid}-${a.ino}-${Date.now()}`);
+  renameSync(a.path, doomed);
+  const st = lstatSync(doomed);
+  if (!st.isDirectory() || st.dev !== a.dev || st.ino !== a.ino) throw new Error(`work directory ${a.path} changed while it was being deleted; left at ${doomed}`);
+  rmSync(doomed, { recursive: true, force: false });
 }
 
 export interface Snapshot {
