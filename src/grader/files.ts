@@ -8,6 +8,18 @@ import { compareStrings, isMapping } from './util.ts';
 export interface FilesOutcome {
   documents: LoadedDocument[];
   failures: string[];
+  /** True when the walk refused entries (links, special or large files, unreadable or deep folders): then only those count. */
+  refused?: boolean;
+}
+
+/**
+ * The one construction of the files stage failure list, used by `pnpm grade` and by the runner:
+ * entries the walk refuses stop the stage, so when there are any only they count; otherwise the
+ * other failures count. Either list is deduplicated and sorted, so the same files give the same bytes
+ * whichever path saw a problem first.
+ */
+export function filesFailures(refused: string[], other: string[]): string[] {
+  return [...new Set(refused.length > 0 ? refused : other)].sort(compareStrings);
 }
 
 function firstLine(error: unknown): string {
@@ -43,7 +55,7 @@ export function loadDocuments(solutionRoot: string, pack: string, maxEntries: nu
     ...packTree.entries.filter((e) => e.kind === 'other').map((e) => `${pack}/${e.rel}: not a regular file or directory`),
     ...packTree.entries.filter((e) => e.kind === 'file' && e.size > MAX_FILE_BYTES).map((e) => `${pack}/${e.rel}: larger than ${MAX_FILE_BYTES} bytes`),
   ];
-  if (unsafe.length > 0) return { documents: [], failures: unsafe };
+  if (unsafe.length > 0) return { documents: [], failures: filesFailures(unsafe, []), refused: true };
   const documents: LoadedDocument[] = [];
   const failures: string[] = [];
   const inEntities = packTree.entries.filter((e) => e.rel.startsWith('entities/') && !e.rel.slice('entities/'.length).includes('/'));
@@ -95,5 +107,5 @@ export function loadDocuments(solutionRoot: string, pack: string, maxEntries: nu
   if (documents.length === 0 && failures.length === 0) {
     failures.push(`${relative}/ holds no .yaml document`);
   }
-  return { documents, failures };
+  return { documents, failures: filesFailures([], failures) };
 }

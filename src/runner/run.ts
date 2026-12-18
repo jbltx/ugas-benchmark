@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { gradeSolution } from '../grade.ts';
+import { filesFailures, loadDocuments } from '../grader/files.ts';
 import type { ScenarioPlayer } from '../player.ts';
 import { emptyRunInfo, RESULT_FORMAT, stableStringify, validateResult, type ResultRecord, type RunInfo, type TokenUsage } from '../result.ts';
 import { VERSION } from '@ugas/spec';
@@ -162,8 +163,8 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
       notes.push(...snap.notes);
       const solutionRoot = join(snap.root, 'ugas');
       record = step('grading', () => gradeSolution({ task, solutionRoot, solution: input.solution, player: input.player }), runnerFailed(task, input.solution, 'grader error'));
-      const refused = packRefusals(snap, task.task.pack);
-      if (refused.length > 0) record.grade = refusedGrade(refused, record.grade);
+      const refused = countedRefusals(packRefusals(snap, task.task.pack), task.task.pack);
+      if (refused.length > 0) record.grade = refusedGrade(refused, solutionRoot, task.task.pack);
       const roots = [REPO_ROOT, ...(input.protectedRoots ?? [])];
       const access = step('leak check', () => checkAccess(info.touchedPaths ?? [], workdir, roots), null);
       contamination = access?.leaks ?? null;
@@ -294,11 +295,36 @@ function runnerFailed(task: LoadedTask, solution: string, reason: string): Resul
   };
 }
 
-/** Pack entries the snapshot refused fail the files stage, as the grader fails them when it sees them. */
-function refusedGrade(refused: string[], grade: ResultRecord['grade']): ResultRecord['grade'] {
+/** A file of `<pack>/entities/` the snapshot could not read: the grader would fail it when reading it, not when walking. */
+const unreadEntity = (r: string, pack: string): boolean => r.startsWith(`${pack}/entities/`) && r.endsWith('.yaml: cannot be read') && !r.slice(`${pack}/entities/`.length).includes('/');
+
+/**
+ * The snapshot refusals the grader would also have reported: every refusal in the pack, except an
+ * unreadable file the grader never reads (anything but a `.yaml` directly in `entities/`).
+ */
+function countedRefusals(refused: string[], pack: string): string[] {
+  return refused.filter((r) => isTooMany(r) || !/: cannot be read$/.test(r) || r.endsWith('/: cannot be read') || unreadEntity(r, pack));
+}
+
+/**
+ * Pack entries the snapshot refused fail the files stage, built with the grader's own rule
+ * (`filesFailures`) over the snapshot's refusals and the grader's view of the snapshot, so the bytes
+ * match `pnpm grade` on the same files. An unreadable entity file counts as a read failure, as in the
+ * grader; every other refusal counts as an entry the walk refuses.
+ */
+function refusedGrade(refused: string[], solutionRoot: string, pack: string): ResultRecord['grade'] {
   // Over the entry budget, the grade of the partial snapshot is not kept: only the fixed line counts.
-  const own = refused.some(isTooMany) ? [] : grade.stages.files.status === 'fail' ? grade.stages.files.failures : [];
-  return { pass: false, stages: { files: { status: 'fail', failures: [...refused, ...own] }, schema: notRun, references: notRun, entities: notRun, behaviour: notRun }, scenarios: [] };
+  let failures: string[];
+  if (refused.some(isTooMany)) failures = refused.filter(isTooMany);
+  else {
+    const reads = refused.filter((r) => unreadEntity(r, pack));
+    const walk = refused.filter((r) => !unreadEntity(r, pack));
+    const own = loadDocuments(solutionRoot, pack);
+    // With a refused entity file missing from the snapshot, an otherwise empty entities is not "no document".
+    const other = [...reads, ...own.failures.filter((f) => !(reads.length > 0 && f === `${pack}/entities/ holds no .yaml document`))];
+    failures = filesFailures([...walk, ...(own.refused ? own.failures : [])], own.refused ? [] : other);
+  }
+  return { pass: false, stages: { files: { status: 'fail', failures }, schema: notRun, references: notRun, entities: notRun, behaviour: notRun }, scenarios: [] };
 }
 
 /**
