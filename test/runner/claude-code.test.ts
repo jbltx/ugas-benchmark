@@ -124,6 +124,21 @@ setTimeout(() => process.exit(0), 100);`);
     expect(() => process.kill(pid, 0)).toThrow();
   }, 15_000);
 
+  it('resolves a relative executable path from the invoking directory, not the work directory', async () => {
+    const bin = stub([init, result]);
+    const cwd = process.cwd();
+    process.chdir(join(bin, '..'));
+    let driver: ClaudeCodeDriver;
+    try {
+      driver = new ClaudeCodeDriver({ bin: './claude' });
+    } finally {
+      process.chdir(cwd);
+    }
+    const info = await driver.run(req(dirs()));
+    expect(info.error).toBeNull();
+    expect(info.exit).toBe('ok');
+  });
+
   it('reports a missing binary as an error', async () => {
     const info = await new ClaudeCodeDriver({ bin: join(tmp(), 'no-such-claude') }).run(req(dirs()));
     expect(info.exit).toBe('error');

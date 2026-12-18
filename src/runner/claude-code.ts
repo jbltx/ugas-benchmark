@@ -174,7 +174,10 @@ export class ClaudeCodeDriver implements AgentDriver {
   private lastPermissions: Record<string, unknown> | null = null;
 
   constructor(options: ClaudeCodeOptions = {}) {
-    this.bin = options.bin ?? 'claude';
+    // A path with a separator is resolved now, against the invoking directory: `run()` starts the
+    // agent in the work directory, where a relative path would point elsewhere. A bare name keeps PATH lookup.
+    const bin = options.bin ?? 'claude';
+    this.bin = /[\\/]/.test(bin) ? resolve(bin) : bin;
     this.graceMs = options.graceMs ?? 5000;
   }
 
