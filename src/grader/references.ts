@@ -9,9 +9,8 @@ export function gradeReferences(documents: LoadedDocument[]): string[] {
       { scope: 'entities' },
     );
     return issues.map(formatIssue);
-  } catch (error) {
-    const name = error instanceof Error ? error.name : 'Error';
-    const message = error instanceof Error ? error.message : String(error);
-    return [`reference check could not run (${name}: ${message.split('\n')[0]})`];
+  } catch {
+    // Fixed wording: an exception message may depend on the machine or the Node version.
+    return ['reference check could not run'];
   }
 }
