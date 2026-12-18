@@ -1,5 +1,6 @@
 {
   "name": "ugas-benchmark",
+  "version": "0.0.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.24.0",
@@ -9,7 +10,8 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "test:acceptance": "UGAS_REQUIRE_RUNTIME=1 vitest run test/acceptance.test.ts"
+    "test:acceptance": "UGAS_REQUIRE_RUNTIME=1 vitest run test/acceptance.test.ts",
+    "changeset": "changeset"
   },
   "dependencies": {
     "@ugas/spec": "catalog:",
@@ -19,6 +21,7 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "catalog:",
+    "@changesets/cli": "catalog:"
   }
 }
