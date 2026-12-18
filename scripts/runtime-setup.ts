@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const pin = JSON.parse(readFileSync(resolve(root, 'ugas-js.pin.json'), 'utf8')) as { source: string; commit: string; dir: string };
-const source = resolve(root, pin.source);
+// A URL is used as given; anything else is a path relative to this repo.
+const source = /^[a-z][a-z0-9+.-]*:\/\//i.test(pin.source) ? pin.source : resolve(root, pin.source);
 const dir = resolve(root, pin.dir);
 
 function run(cmd: string, args: string[], cwd: string): void {

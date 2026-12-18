@@ -1,6 +1,6 @@
 {
-  "source": "../ugas-js",
-  "commit": "b18b190be0b0bf255c604eafdb2be293634d09b8",
+  "source": "https://github.com/jbltx/ugas-js.git",
+  "commit": "1aa806588a72945d905b9915d58596b5c998f3ad",
   "dir": ".ugas-js",
-  "note": "Pinned local clone of ugas-js (branch grade-api), made by pnpm runtime:setup. Replaced by a released @ugas/runtime package once ugas-js publishes one."
+  "note": "Pinned clone of ugas-js public main, made by pnpm runtime:setup. Replaced by the published @ugas/runtime package once ugas-js releases one."
 }
