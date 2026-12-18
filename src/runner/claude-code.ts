@@ -426,8 +426,10 @@ export class ClaudeCodeDriver implements AgentDriver {
     else if (r.is_error === true || r.subtype !== 'success') { exit = 'error'; error = `result ${String(r.subtype)}${r.is_error === true ? ' (is_error)' : ''}`; }
 
     return {
-      model: parsed.model ?? modelFromUsage(r?.modelUsage) ?? req.model,
-      effort: req.effort,
+      // Only what the output reported: the request is recorded separately, as run.model and run.effort.
+      model: parsed.model ?? modelFromUsage(r?.modelUsage),
+      // Claude Code's stream-json output does not report the effort it used.
+      effort: null,
       tokens: tokens(r?.usage),
       cost_usd: num(r?.total_cost_usd),
       wall_time_s: wall,

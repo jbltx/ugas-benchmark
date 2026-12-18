@@ -45,7 +45,7 @@ describe('ClaudeCodeDriver against a stub executable', () => {
     expect(await driver.version()).toBe('9.9.9');
     const info = await driver.run(req(d));
     expect(info).toMatchObject({
-      model: 'claude-test-1', effort: 'high', tokens: { input: 100, output: 50, cache_read: 7, cache_write: 3 },
+      model: 'claude-test-1', effort: null, tokens: { input: 100, output: 50, cache_read: 7, cache_write: 3 },
       cost_usd: 0.25, turns: 5, exit: 'ok', error: null, transcript: 'transcript.jsonl', touchedPaths: ['/elsewhere/x'],
     });
     const call = JSON.parse(readFileSync(join(d.workdir, 'stub-call.json'), 'utf8'));
@@ -76,7 +76,7 @@ describe('ClaudeCodeDriver against a stub executable', () => {
 
   it('reports malformed output as an error with null usage', async () => {
     const info = await new ClaudeCodeDriver({ bin: stub([], { raw: 'not json {' }) }).run(req(dirs()));
-    expect(info).toMatchObject({ exit: 'error', error: 'no result message in the output', tokens: null, cost_usd: null, turns: null, model: 'opus', touchedPaths: [] });
+    expect(info).toMatchObject({ exit: 'error', error: 'no result message in the output', tokens: null, cost_usd: null, turns: null, model: null, effort: null, touchedPaths: [] });
     expect(info.unverifiedAccess).toEqual(['transcript line 1: not JSON', 'transcript incomplete: no result message']);
   });
 
@@ -151,5 +151,6 @@ setTimeout(() => process.exit(0), 100);`);
     const info = await new ClaudeCodeDriver({ bin: join(tmp(), 'no-such-claude') }).run(req(dirs()));
     expect(info.exit).toBe('error');
     expect(info.error).toMatch(/^cannot start/);
+    expect(info).toMatchObject({ model: null, effort: null });
   });
 });

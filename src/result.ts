@@ -62,7 +62,7 @@ export interface RunInfo {
   /** The model and effort the run asked for: the matrix entry, known even when the driver reports nothing. */
   model: string | null;
   effort: string | null;
-  /** The model and effort the driver reported; may differ from the request, null when it reported none. */
+  /** The model and effort the driver reported; may differ from the request, null when it reported none. Never copied from the request. */
   reported_model: string | null;
   reported_effort: string | null;
   tokens: TokenUsage | null;
