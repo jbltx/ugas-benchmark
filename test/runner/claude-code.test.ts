@@ -85,6 +85,44 @@ describe('ClaudeCodeDriver against a stub executable', () => {
     expect(info.wall_time_s).toBeLessThan(10);
   }, 15_000);
 
+  it('kills the whole process tree on timeout, even a child that keeps stderr open', async () => {
+    const d = dirs();
+    const bin = stubExecutable(`
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+if (process.argv[2] === '--version') { console.log('9.9.9'); process.exit(0); }
+const kid = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: ['ignore', 'ignore', 'inherit'] });
+fs.writeFileSync('kid.pid', String(kid.pid));
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);`);
+    const start = Date.now();
+    const info = await new ClaudeCodeDriver({ bin, graceMs: 300 }).run(req(d, 500));
+    expect(info.exit).toBe('timeout');
+    expect(Date.now() - start).toBeLessThan(3000);
+    const pid = Number(readFileSync(join(d.workdir, 'kid.pid'), 'utf8'));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(() => process.kill(pid, 0)).toThrow();
+  }, 15_000);
+
+  it('reaps descendants left behind when the agent exits on its own', async () => {
+    const d = dirs();
+    const bin = stubExecutable(`
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+if (process.argv[2] === '--version') { console.log('9.9.9'); process.exit(0); }
+const kid = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'ignore', 'inherit'] });
+fs.writeFileSync('kid.pid', String(kid.pid));
+process.stdout.write(${JSON.stringify(JSON.stringify(init) + '\n' + JSON.stringify(result) + '\n')});
+setTimeout(() => process.exit(0), 100);`);
+    const start = Date.now();
+    const info = await new ClaudeCodeDriver({ bin, graceMs: 300 }).run(req(d, 20_000));
+    expect(info.exit).toBe('ok');
+    expect(Date.now() - start).toBeLessThan(5000);
+    const pid = Number(readFileSync(join(d.workdir, 'kid.pid'), 'utf8'));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(() => process.kill(pid, 0)).toThrow();
+  }, 15_000);
+
   it('reports a missing binary as an error', async () => {
     const info = await new ClaudeCodeDriver({ bin: join(tmp(), 'no-such-claude') }).run(req(dirs()));
     expect(info.exit).toBe('error');

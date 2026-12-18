@@ -36,6 +36,8 @@ export const TRANSCRIPT = 'transcript.jsonl';
 export interface ClaudeCodeOptions {
   /** Path to the `claude` executable. Tests pass a stub. */
   bin?: string;
+  /** Time between SIGTERM and SIGKILL, and the most the driver waits for pipes to close after that. Default 5000. */
+  graceMs?: number;
 }
 
 /** The permission settings for one work directory: write there, run Python, fetch the spec site, nothing else. */
@@ -129,10 +131,12 @@ export class ClaudeCodeDriver implements AgentDriver {
   readonly name = 'claude-code';
   readonly callsModel = true;
   private readonly bin: string;
+  private readonly graceMs: number;
   private lastPermissions: Record<string, unknown> | null = null;
 
   constructor(options: ClaudeCodeOptions = {}) {
     this.bin = options.bin ?? 'claude';
+    this.graceMs = options.graceMs ?? 5000;
   }
 
   get permissions(): Record<string, unknown> | null {
@@ -140,7 +144,7 @@ export class ClaudeCodeDriver implements AgentDriver {
   }
 
   async version(): Promise<string> {
-    const r = spawnSync(this.bin, ['--version'], { encoding: 'utf8' });
+    const r = spawnSync(this.bin, ['--version'], { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL' });
     if (r.status !== 0) throw new Error(`${this.bin} --version failed: ${r.error?.message ?? r.stderr.trim()}`);
     return r.stdout.trim().split(/\s+/)[0] ?? '';
   }
@@ -154,16 +158,41 @@ export class ClaudeCodeDriver implements AgentDriver {
     const start = performance.now();
     let stderr = '';
     const { code, timedOut, spawnError } = await new Promise<{ code: number | null; timedOut: boolean; spawnError: string | null }>((done) => {
-      const child = spawn(this.bin, claudeArgs(req), { cwd: req.workdir, stdio: ['ignore', out, 'pipe'] });
+      // Its own process group, so a timeout or exit can signal every descendant, not only the agent.
+      const child = spawn(this.bin, claudeArgs(req), { cwd: req.workdir, stdio: ['ignore', out, 'pipe'], detached: process.platform !== 'win32' });
+      const killTree = (signal: NodeJS.Signals) => {
+        if (child.pid === undefined) return;
+        try {
+          if (process.platform === 'win32') child.kill(signal);
+          else process.kill(-child.pid, signal);
+        } catch { /* already gone */ }
+      };
       let timedOut = false;
-      const timer = setTimeout(() => {
+      let finished = false;
+      const timers: NodeJS.Timeout[] = [];
+      const finish = (r: { code: number | null; spawnError: string | null }) => {
+        if (finished) return;
+        finished = true;
+        for (const t of timers) clearTimeout(t);
+        killTree('SIGKILL');
+        child.stderr?.destroy();
+        done({ ...r, timedOut });
+      };
+      timers.push(setTimeout(() => {
         timedOut = true;
-        child.kill('SIGTERM');
-        setTimeout(() => child.kill('SIGKILL'), 5000).unref();
-      }, req.timeoutMs);
+        killTree('SIGTERM');
+        timers.push(setTimeout(() => killTree('SIGKILL'), this.graceMs));
+        // A descendant that left the group can hold stderr open: stop waiting for it.
+        timers.push(setTimeout(() => finish({ code: child.exitCode, spawnError: null }), 2 * this.graceMs));
+      }, req.timeoutMs));
       child.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-4000); });
-      child.on('error', (e) => { clearTimeout(timer); done({ code: null, timedOut, spawnError: e.message }); });
-      child.on('close', (c) => { clearTimeout(timer); done({ code: c, timedOut, spawnError: null }); });
+      child.on('error', (e) => finish({ code: null, spawnError: e.message }));
+      child.on('exit', (c) => {
+        // The agent is done: reap what it left in its group, then wait briefly for the pipes.
+        killTree('SIGKILL');
+        timers.push(setTimeout(() => finish({ code: c, spawnError: null }), this.graceMs));
+      });
+      child.on('close', (c) => finish({ code: c, spawnError: null }));
     });
     closeSync(out);
     const wall = (performance.now() - start) / 1000;
