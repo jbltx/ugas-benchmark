@@ -380,3 +380,33 @@ describe('the same files give the same grade bytes through bench and grade', () 
     expect(record.grade.stages.files.failures).toEqual([`${pack}/entities/a-link.yaml: is a symlink; links are not followed`, `${pack}/entities/b-pipe.yaml: not a regular file or directory`]);
   });
 });
+
+describe('the archive', () => {
+  async function runFresh(d: AgentDriver): Promise<{ record: ResultRecord; runDir: string; base: string }> {
+    const base = tmp();
+    const runDir = join(base, 'out', 'r', task.task.id, '1');
+    const record = await runOne({ task, driver: d, solution: 'agent', model: null, effort: null, skillsDir: null, workdir: join(base, 'work'), runDir, runId: 'r', player, timeoutMs: 1000 });
+    expect(validateResult(record), JSON.stringify(validateResult.errors)).toBe(true);
+    return { record, runDir, base };
+  }
+
+  it('grades the same as the snapshot for a normal run', async () => {
+    const { record, runDir } = await runFresh(driver(reference));
+    expect(record.run.archive?.status).toBe('complete');
+    expect(record.run.workdir).toBe('deleted');
+    expect(record.grade.pass).toBe(true);
+    expect(stableStringify(gradeSolution({ task, solutionRoot: join(runDir, 'ugas'), solution: 'agent', player }).grade)).toBe(stableStringify(record.grade));
+  });
+
+  it('is refused when the driver already put something at its destination, and the work directory is kept', async () => {
+    const { record } = await runFresh({
+      ...driver(reference),
+      run: async ({ workdir, runDir }) => { reference(workdir); mkdirSync(join(runDir, 'ugas', pack, 'entities', 'extra'), { recursive: true }); return okInfo(); },
+    });
+    expect(record.run.archive?.status).toBe('failed');
+    expect(record.run.workdir).toBe('kept');
+    expect(record.run.error).toMatch(/cannot create the archive/);
+    expect(isRunnerFailure(record)).toBe(true);
+  });
+
+});
