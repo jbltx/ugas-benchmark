@@ -20,7 +20,7 @@ describe('bench cli', () => {
       expect(r.status, args.join(' ')).toBe(2);
       expect(r.stderr).toContain('usage:');
     }
-  });
+  }, 30_000); // eight CLI processes, one after another: slower than the default 5 s on a loaded CI runner
 
   it('refuses a model run without both opt-ins, with exit 2, and starts nothing', () => {
     const skills = fakeSkills();
