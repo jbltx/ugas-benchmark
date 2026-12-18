@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { Ajv } from 'ajv';
 import { parseAllDocuments } from 'yaml';
 import { VERSION, fileUrl } from '@ugas/spec';
-import { listTasks, validateBreakJson, validateTaskJson } from '../src/task.ts';
+import { expectsFailing, listTasks, validateBreakJson, validateTaskJson } from '../src/task.ts';
 
 const tasksDir = fileURLToPath(new URL('../tasks/', import.meta.url));
 const tasks = listTasks(tasksDir);
@@ -27,6 +27,24 @@ function solutionFiles(root: string, pack: string): Map<string, string> {
 const coreFormat = new Ajv({ allErrors: true, strict: false }).compile(
   JSON.parse(readFileSync(fileUrl('conformance/core/format.schema.json'), 'utf8')),
 );
+
+describe('break.json format', () => {
+  const base = { id: 'x', reason: 'r', change: 'c' };
+
+  it('accepts the failing-checks form', () => {
+    expect(validateBreakJson({ ...base, expect: { stage: 'behaviour', failing: [{ scenario: 'G01', checks: [0] }] } })).toBe(true);
+  });
+
+  it('accepts the status form', () => {
+    expect(validateBreakJson({ ...base, expect: { stage: 'behaviour', status: 'unsupported', code: 'not-implemented' } })).toBe(true);
+  });
+
+  it('rejects a mix of both forms, a status form without code, and another status', () => {
+    expect(validateBreakJson({ ...base, expect: { stage: 'behaviour', failing: [{ scenario: 'G01', checks: [0] }], status: 'unsupported', code: 'x' } })).toBe(false);
+    expect(validateBreakJson({ ...base, expect: { stage: 'behaviour', status: 'unsupported' } })).toBe(false);
+    expect(validateBreakJson({ ...base, expect: { stage: 'behaviour', status: 'pass', code: 'x' } })).toBe(false);
+  });
+});
 
 describe('tasks', () => {
   it('lists the ported tasks sorted by id', () => {
@@ -83,6 +101,7 @@ describe('tasks', () => {
 
           it('names existing scenarios and in-bounds check indexes', () => {
             const byId = new Map(t.scenarios.map((s) => [s.scenario.id, s.scenario]));
+            if (!expectsFailing(b.break.expect)) return;
             for (const f of b.break.expect.failing) {
               const scenario = byId.get(f.scenario);
               expect(scenario, f.scenario).toBeDefined();

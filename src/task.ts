@@ -23,11 +23,23 @@ export interface TaskJson {
 
 export interface FailingChecks { scenario: string; checks: number[] }
 
+/** The behaviour stage fails, with exactly these checks failing. */
+export interface ExpectFailing { stage: 'behaviour'; failing: FailingChecks[] }
+
+/** The runtime refuses every scenario with this status and error code. */
+export interface ExpectStatus { stage: 'behaviour'; status: 'unsupported'; code: string }
+
+export type BreakExpect = ExpectFailing | ExpectStatus;
+
 export interface BreakJson {
   id: string;
   reason: string;
   change: string;
-  expect: { stage: 'behaviour'; failing: FailingChecks[] };
+  expect: BreakExpect;
+}
+
+export function expectsFailing(expect: BreakExpect): expect is ExpectFailing {
+  return 'failing' in expect;
 }
 
 export interface Scenario {

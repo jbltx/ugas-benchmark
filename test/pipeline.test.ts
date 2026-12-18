@@ -5,7 +5,7 @@ import { compareToBreak, failingChecks } from '../src/expect.ts';
 import { gradeSolution } from '../src/grade.ts';
 import type { ScenarioPlayer } from '../src/player.ts';
 import { stableStringify, validateResult, type ScenarioResult } from '../src/result.ts';
-import { listTasks, type BreakJson, type Scenario } from '../src/task.ts';
+import { expectsFailing, listTasks, type BreakJson, type ExpectFailing, type Scenario } from '../src/task.ts';
 
 const tasks = listTasks(fileURLToPath(new URL('../tasks/', import.meta.url)));
 const STATIC = ['files', 'schema', 'references', 'entities'] as const;
@@ -64,6 +64,10 @@ describe('pipeline without a runtime', () => {
 describe('pipeline with a fake player', () => {
   const poison = tasks.find((t) => t.task.id === 'poison-dot')!;
   const brk = poison.breaks[0]!;
+  if (!expectsFailing(brk.break.expect)) throw new Error('poison-dot break must use the failing-checks form');
+  const brkExpect: ExpectFailing = brk.break.expect;
+  const statusBreak: BreakJson = { id: 'x', reason: 'r', change: 'c', expect: { stage: 'behaviour', status: 'unsupported', code: 'not-implemented' } };
+  const allUnsupported = () => Object.fromEntries(poison.scenarios.map((s) => [s.scenario.id, 'no such task']));
 
   it('assembles an all-pass record and plays scenarios in file order', () => {
     const player = fakePlayer();
@@ -79,13 +83,13 @@ describe('pipeline with a fake player', () => {
   });
 
   it('assembles a some-checks-fail record that matches its break', () => {
-    const failing = Object.fromEntries(brk.break.expect.failing.map((f) => [f.scenario, f.checks]));
+    const failing = Object.fromEntries(brkExpect.failing.map((f) => [f.scenario, f.checks]));
     const record = gradeSolution({ task: poison, solutionRoot: brk.root, solution: `broken/${brk.break.id}`, player: fakePlayer(failing) });
     expect(record.grade.pass).toBe(false);
     expect(record.grade.stages.behaviour.status).toBe('fail');
     const g01 = poison.scenarios.find((s) => s.scenario.id === 'G01-one-poison')!.scenario.expect.length;
     expect(record.grade.stages.behaviour.failures).toContain(`G01-one-poison: 4 of ${g01} checks failed`);
-    expect(failingChecks(record)).toEqual(brk.break.expect.failing);
+    expect(failingChecks(record)).toEqual(brkExpect.failing);
     expect(compareToBreak(record, brk.break)).toEqual([]);
     expect(validateResult(record)).toBe(true);
   });
@@ -126,6 +130,29 @@ describe('pipeline with a fake player', () => {
     expect(record.grade.pass).toBe(false);
     expect(record.grade.stages.behaviour.status).toBe('unsupported');
     expect(record.grade.stages.behaviour.failures).toEqual([`${a}: not-implemented: no curves`, `${b}: 1 of ${poison.scenarios[1]!.scenario.expect.length} checks failed`]);
+  });
+
+  it('matches a status break when every scenario is unsupported with its code', () => {
+    const record = gradeSolution({ task: poison, solutionRoot: poison.reference, solution: 'x', player: fakePlayer({}, {}, allUnsupported()) });
+    expect(compareToBreak(record, statusBreak)).toEqual([]);
+    expect(compareToBreak(record, brk.break)).toContain('stage behaviour: unsupported, expected fail');
+  });
+
+  it('names a scenario that does not match a status break', () => {
+    const [a, b] = poison.scenarios.map((s) => s.scenario.id);
+    const unsupported = allUnsupported();
+    delete unsupported[a!];
+    delete unsupported[b!];
+    const record = gradeSolution({ task: poison, solutionRoot: poison.reference, solution: 'x', player: fakePlayer({}, { [b!]: 'bad' }, unsupported) });
+    const diffs = compareToBreak(record, statusBreak);
+    expect(diffs).toContain(`${a}: status graded, expected unsupported`);
+    expect(diffs).toContain(`${b}: status error, expected unsupported`);
+    expect(diffs).toContain(`${b}: error code scenario-missing, expected not-implemented`);
+  });
+
+  it('a status break does not match a passing run', () => {
+    const record = gradeSolution({ task: poison, solutionRoot: poison.reference, solution: 'x', player: fakePlayer() });
+    expect(compareToBreak(record, statusBreak)).toContain('stage behaviour: pass, expected unsupported');
   });
 
   it('a static failure is not a behaviour break', () => {
