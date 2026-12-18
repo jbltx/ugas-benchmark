@@ -37,7 +37,7 @@ export interface Grade {
   scenarios: ScenarioResult[];
 }
 
-/** `commit` and `dirty` are null when the runtime checkout is not a readable git repository. */
+/** `commit` is the package's published `gitHead`, or null when absent. `dirty` is null for an installed package. */
 export interface RuntimeInfo { name: string; version: string; commit: string | null; dirty: boolean | null }
 
 /** Everything that varies between runs. */

@@ -4,5 +4,4 @@ out/
 results/
 *.log
 .DS_Store
-.ugas-js/
 PLAN.md

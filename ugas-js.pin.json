@@ -1,6 +1,0 @@
-{
-  "source": "https://github.com/jbltx/ugas-js.git",
-  "commit": "1aa806588a72945d905b9915d58596b5c998f3ad",
-  "dir": ".ugas-js",
-  "note": "Pinned clone of ugas-js public main, made by pnpm runtime:setup. Replaced by the published @ugas/runtime package once ugas-js releases one."
-}

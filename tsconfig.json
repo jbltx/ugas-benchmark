@@ -22,11 +22,9 @@
   "include": [
     "src",
     "test",
-    "vitest.config.ts",
-    "scripts"
+    "vitest.config.ts"
   ],
   "exclude": [
-    ".ugas-js",
     "node_modules"
   ]
 }
