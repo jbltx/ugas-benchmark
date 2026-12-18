@@ -1,6 +1,6 @@
 // The runner reads the work directory once, after the agent stopped, into a snapshot anchored on
 // the directory it created. A swapped path, a link or an oversized file never reaches the results.
-import { closeSync, cpSync, existsSync, ftruncateSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, ftruncateSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import { MAX_FILE_BYTES, tooMany, walkTree } from '../../src/grader/tree.ts';
 import { loadUgasJsPlayer } from '../../src/players/ugas-js.ts';
 import { validateResult, type ResultRecord } from '../../src/result.ts';
 import { isRunnerFailure, runOne } from '../../src/runner/run.ts';
+import type { WriteFn } from '../../src/runner/files.ts';
 import { anchorWorkdir, packRefusals, takeSnapshot } from '../../src/runner/snapshot.ts';
 import { summarize } from '../../src/runner/summary.ts';
 import type { AgentDriver, AgentRunInfo } from '../../src/runner/types.ts';
@@ -203,9 +204,34 @@ describe('bounded directory reads', () => {
     wide(join(work, 'ugas', pack, 'zz-many'), LIMIT + 1);
     const dest = join(base, 's');
     mkdirSync(dest);
-    const snap = takeSnapshot(anchorWorkdir(work), dest, LIMIT);
+    const snap = takeSnapshot(anchorWorkdir(work), dest, { maxEntries: LIMIT });
     expect(packRefusals(snap, pack)).toEqual([tooMany(LIMIT)]);
     expect(snap.claudeIncomplete).toBe(true);
     expect(snap.notes).toContain(`snapshot: ${tooMany(LIMIT)}`);
+  });
+});
+
+describe('snapshot writes', () => {
+  function work(): { base: string; work: string; dest: string } {
+    const base = tmp();
+    const w = join(base, 'w');
+    mkdirSync(join(w, 'ugas'), { recursive: true });
+    writeFileSync(join(w, 'ugas', 'big.yaml'), 'z'.repeat(200_000));
+    const dest = join(base, 's');
+    mkdirSync(dest);
+    return { base, work: w, dest };
+  }
+
+  it('copies every byte through a writer that returns short counts', () => {
+    const { work: w, dest } = work();
+    const capped: WriteFn = (fd, buffer, offset, length) => writeSync(fd, buffer, offset, Math.min(length, 1000));
+    takeSnapshot(anchorWorkdir(w), dest, { write: capped });
+    expect(readFileSync(join(dest, 'ugas', 'big.yaml'), 'utf8')).toBe('z'.repeat(200_000));
+  });
+
+  it('throws on a write that makes no progress and leaves no truncated copy', () => {
+    const { work: w, dest } = work();
+    expect(() => takeSnapshot(anchorWorkdir(w), dest, { write: () => 0 })).toThrow(/write stopped/);
+    expect(existsSync(join(dest, 'ugas', 'big.yaml'))).toBe(false);
   });
 });
