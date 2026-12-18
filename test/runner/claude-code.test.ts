@@ -1,0 +1,102 @@
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { claudeArgs, ClaudeCodeDriver, parseStream } from '../../src/runner/claude-code.ts';
+import { stubExecutable, tmp } from './helpers.ts';
+
+const init = { type: 'system', subtype: 'init', model: 'claude-test-1', cwd: '.', session_id: 's' };
+const result = {
+  type: 'result', subtype: 'success', is_error: false, duration_ms: 1234, num_turns: 5, result: 'done', session_id: 's',
+  total_cost_usd: 0.25, usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 7, cache_creation_input_tokens: 3 },
+  modelUsage: { 'claude-test-1': { outputTokens: 50 } },
+};
+const toolUse = (input: Record<string, unknown>) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input }] } });
+
+/** A stub `claude`: records its argv, cwd and stdin, writes a YAML file, prints the lines given. */
+function stub(lines: unknown[], { code = 0, sleepMs = 0, raw = '' } = {}): string {
+  const out = lines.map((l) => JSON.stringify(l)).join('\n');
+  return stubExecutable(`
+const fs = require('node:fs');
+if (process.argv[2] === '--version') { console.log('9.9.9 (Claude Code)'); process.exit(0); }
+let stdin = '';
+process.stdin.on('data', (d) => { stdin += d; });
+process.stdin.on('end', () => {
+  fs.writeFileSync('stub-call.json', JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), stdin }));
+  fs.mkdirSync('ugas/p/entities', { recursive: true });
+  fs.writeFileSync('ugas/p/entities/a.yaml', 'Name: A\\n');
+  process.stdout.write(${JSON.stringify(out)} + ${JSON.stringify(raw)} + '\\n');
+  setTimeout(() => process.exit(${code}), ${sleepMs});
+});`);
+}
+
+function dirs() {
+  const base = tmp();
+  const workdir = join(base, 'work');
+  const runDir = join(base, 'run');
+  mkdirSync(workdir);
+  mkdirSync(runDir);
+  return { workdir, runDir };
+}
+
+const req = (d: { workdir: string; runDir: string }, timeoutMs = 20_000) => ({ ...d, brief: 'Write the YAML under `ugas/p/entities/`.', model: 'opus', effort: 'high', timeoutMs });
+
+describe('ClaudeCodeDriver against a stub executable', () => {
+  it('parses a successful run', async () => {
+    const d = dirs();
+    const driver = new ClaudeCodeDriver({ bin: stub([init, toolUse({ file_path: '/elsewhere/x' }), result]) });
+    expect(await driver.version()).toBe('9.9.9');
+    const info = await driver.run(req(d));
+    expect(info).toMatchObject({
+      model: 'claude-test-1', effort: 'high', tokens: { input: 100, output: 50, cache_read: 7, cache_write: 3 },
+      cost_usd: 0.25, turns: 5, exit: 'ok', error: null, transcript: 'transcript.jsonl', touchedPaths: ['/elsewhere/x'],
+    });
+    const call = JSON.parse(readFileSync(join(d.workdir, 'stub-call.json'), 'utf8'));
+    expect(call.cwd).toBe(d.workdir);
+    expect(call.stdin).toBe('Write the YAML under `ugas/p/entities/`.');
+    expect(call.argv).toEqual(claudeArgs(req(d)));
+    expect(call.argv).toEqual(expect.arrayContaining(['-p', '--output-format', 'stream-json', '--verbose', '--model', 'opus', '--effort', 'high', '--permission-mode', 'dontAsk']));
+    expect(readFileSync(join(d.workdir, 'ugas/p/entities/a.yaml'), 'utf8')).toBe('Name: A\n');
+    expect(readFileSync(join(d.runDir, 'transcript.jsonl'), 'utf8')).toContain('"type":"result"');
+    expect(driver.permissions).toMatchObject({ mode: 'dontAsk', allowedTools: expect.arrayContaining(['Edit(//<workdir>/**)', 'Bash(python3 *)', 'WebFetch(domain:ugas.jbltx.com)']) });
+    expect(JSON.stringify(driver.permissions)).not.toContain(d.workdir);
+  });
+
+  it('reports a non-zero exit as an error and keeps what it parsed', async () => {
+    const d = dirs();
+    const info = await new ClaudeCodeDriver({ bin: stub([init, { ...result, subtype: 'error_during_execution', is_error: true }], { code: 3 }) }).run(req(d));
+    expect(info.exit).toBe('error');
+    expect(info.error).toMatch(/^exit code 3/);
+    expect(info.tokens).toEqual({ input: 100, output: 50, cache_read: 7, cache_write: 3 });
+  });
+
+  it('reports an error result with exit code 0 as an error', async () => {
+    const info = await new ClaudeCodeDriver({ bin: stub([init, { ...result, is_error: true }]) }).run(req(dirs()));
+    expect(info.exit).toBe('error');
+    expect(info.error).toBe('result success (is_error)');
+  });
+
+  it('reports malformed output as an error with null usage', async () => {
+    const info = await new ClaudeCodeDriver({ bin: stub([], { raw: 'not json {' }) }).run(req(dirs()));
+    expect(info).toMatchObject({ exit: 'error', error: 'no result message in the output', tokens: null, cost_usd: null, turns: null, model: 'opus' });
+  });
+
+  it('kills a run that outlives its timeout', async () => {
+    const info = await new ClaudeCodeDriver({ bin: stub([init], { sleepMs: 60_000 }) }).run(req(dirs(), 500));
+    expect(info.exit).toBe('timeout');
+    expect(info.error).toBe('timed out after 500 ms');
+    expect(info.wall_time_s).toBeLessThan(10);
+  }, 15_000);
+
+  it('reports a missing binary as an error', async () => {
+    const info = await new ClaudeCodeDriver({ bin: join(tmp(), 'no-such-claude') }).run(req(dirs()));
+    expect(info.exit).toBe('error');
+    expect(info.error).toMatch(/^cannot start/);
+  });
+});
+
+describe('parseStream', () => {
+  it('collects paths from tool inputs and absolute paths in commands, skipping bad lines', () => {
+    const text = ['garbage', '[1]', JSON.stringify(toolUse({ path: '/a' })), JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: "python3 /skills/v.py --dir='/x/y'" } }] } })].join('\n');
+    expect(parseStream(text)).toEqual({ model: null, result: null, touchedPaths: ['/a', '/skills/v.py', '/x/y'] });
+  });
+});
