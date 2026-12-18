@@ -15,6 +15,7 @@ interface GradeOptions { step?: number; relTol?: number; absTol?: number; trace?
 /** `not-implemented` always comes with `status: 'unsupported'`. */
 export type GradeErrorCode = 'data-invalid' | 'data-refused' | 'not-implemented' | 'scenario-invalid' | 'scenario-missing' | 'runtime-error';
 export interface GradeError { stage: 'data' | 'scenario' | 'runtime'; code: GradeErrorCode; message: string; issues?: { path: string; message: string }[] }
+export type { RefusedGrant } from '../result.ts';
 interface NodeModule { gradeScenarioDir(dataDir: string, scenario: unknown, options?: GradeOptions): ScenarioResult }
 interface RootModule { runtimeInfo(): { name: string; version: string; spec: string } }
 
