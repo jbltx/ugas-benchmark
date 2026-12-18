@@ -5,7 +5,7 @@
  *
  * Sources for flag and field names (checked 2026-12-18, Claude Code 2.1.352):
  * - Flags: `claude --help` and https://code.claude.com/docs/en/cli-reference.md
- *   (-p reading the prompt from stdin, --output-format stream-json, --verbose, --model, --effort, --permission-mode,
+ *   (-p with the prompt as its argument, --output-format stream-json, --verbose, --model, --effort, --permission-mode,
  *   --allowedTools, --setting-sources, --strict-mcp-config, --no-session-persistence).
  *   `stream-json` needs `--verbose`: https://code.claude.com/docs/en/headless.md
  * - Permission rule syntax (`Edit(//abs/**)`, `Bash(python3 *)`, `WebFetch(domain:...)`):
@@ -18,6 +18,12 @@
  * - Tool calls in assistant messages (content blocks of type "tool_use" with `name` and
  *   `input`) follow the Messages API; the input keys read by `touchedPaths` are a guess
  *   to verify on the first run.
+ *
+ * To check on the first approved run: the stream-json line shapes; the tool_use input keys;
+ * that `dontAsk` with this allow list lets the agent read its skills, write YAML, run the
+ * skills' scripts and fetch the spec site; and that `--setting-sources project` plus
+ * `--strict-mcp-config` keep user skills, plugins, MCP servers and the global CLAUDE.md out
+ * (read the init message's `skills`, `plugins`, `mcp_servers` and `tools`).
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, openSync, readFileSync } from 'node:fs';
@@ -44,13 +50,13 @@ export function claudePermissions(workdir: string): { mode: string; allowedTools
 }
 
 /**
- * The brief is not an argument: it goes to stdin, which `-p` reads as the prompt, so the
- * variadic `--allowedTools` cannot swallow it and a long brief does not hit argv limits.
+ * The documented form `claude -p "<prompt>" --allowedTools "A,B"` (headless.md): the brief
+ * is the prompt argument, verbatim, right after `-p`. Stdin is closed.
  */
-export function claudeArgs(req: Pick<AgentRunRequest, 'workdir' | 'model' | 'effort'>): string[] {
+export function claudeArgs(req: Pick<AgentRunRequest, 'workdir' | 'brief' | 'model' | 'effort'>): string[] {
   const p = claudePermissions(req.workdir);
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', p.mode,
-    `--allowedTools=${p.allowedTools.join(',')}`, '--setting-sources', p.settingSources, '--no-session-persistence'];
+  const args = ['-p', req.brief, '--output-format', 'stream-json', '--verbose', '--permission-mode', p.mode,
+    '--allowedTools', p.allowedTools.join(','), '--setting-sources', p.settingSources, '--no-session-persistence'];
   if (p.strictMcpConfig) args.push('--strict-mcp-config');
   if (req.model) args.push('--model', req.model);
   if (req.effort) args.push('--effort', req.effort);
@@ -148,9 +154,7 @@ export class ClaudeCodeDriver implements AgentDriver {
     const start = performance.now();
     let stderr = '';
     const { code, timedOut, spawnError } = await new Promise<{ code: number | null; timedOut: boolean; spawnError: string | null }>((done) => {
-      const child = spawn(this.bin, claudeArgs(req), { cwd: req.workdir, stdio: ['pipe', out, 'pipe'] });
-      child.stdin!.on('error', () => {});
-      child.stdin!.end(req.brief);
+      const child = spawn(this.bin, claudeArgs(req), { cwd: req.workdir, stdio: ['ignore', out, 'pipe'] });
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
@@ -184,7 +188,8 @@ export class ClaudeCodeDriver implements AgentDriver {
       exit,
       error,
       transcript: TRANSCRIPT,
-      touchedPaths: parsed.touchedPaths,
+      // Without a result message the transcript is not trusted as complete: not checked.
+      touchedPaths: r === null ? null : parsed.touchedPaths,
     };
   }
 }
