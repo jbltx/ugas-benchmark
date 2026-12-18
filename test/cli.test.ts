@@ -156,3 +156,25 @@ describe('cli output conflicts', () => {
     expect(existsSync(join(d, 'replays'))).toBe(false);
   });
 });
+
+describe('cli path forms', () => {
+  it('refuses --out ending with a separator or /. before grading, writing nothing, and accepts it for --replay-dir', () => {
+    const d = tmp();
+    for (const out of [`${d}/new-output/`, `${d}/new-output/.`, '']) {
+      const r = grade('poison-dot', ref, '--out', out);
+      expect(r.status, out).toBe(2);
+      expect(readdirSync(d), out).toEqual([]);
+    }
+    const r = grade('poison-dot', ref, '--replay-dir', `${d}/replays/`);
+    expect(r.status, r.stderr).toBe(0);
+    expect(readdirSync(join(d, 'replays')).length).toBeGreaterThan(0);
+  });
+
+  it('writes an --out whose name is near the file name length limit', () => {
+    const d = tmp();
+    const name = `${'r'.repeat(250)}.json`;
+    const r = grade('poison-dot', ref, '--out', join(d, name));
+    expect(r.status, r.stderr).toBe(0);
+    expect(readdirSync(d)).toEqual([name]);
+  });
+});

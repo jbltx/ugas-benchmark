@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -22,5 +22,25 @@ describe('writeReplays', () => {
     expect(JSON.parse(readFileSync(join(dir, 'G02-b.json'), 'utf8'))).toEqual(results[1]);
     expect(() => writeReplays(dir, results)).toThrow(/refusing to overwrite/);
     expect(readFileSync(join(dir, 'G01-a.json'), 'utf8')).toBe(stableStringify(results[0]));
+  });
+
+  it('resolves .. after a symlink in the directory before naming the files', () => {
+    const d = realpathSync(mkdtempSync(join(tmpdir(), 'replay-')));
+    dirs.push(d);
+    mkdirSync(join(d, 'real', 'nested'), { recursive: true });
+    symlinkSync(join(d, 'real', 'nested'), join(d, 'link'));
+    const results: ScenarioResult[] = [{ scenario: 'G01-a', status: 'error', pass: false, checks: [], error: { code: 'data-invalid' } }];
+    expect(writeReplays(`${d}/link/../replays`, results)).toEqual([join(d, 'real', 'replays', 'G01-a.json')]);
+    expect(readdirSync(join(d, 'real', 'replays'))).toEqual(['G01-a.json']);
+    expect(readdirSync(d).sort()).toEqual(['link', 'real']);
+  });
+
+  it('refuses a scenario id that is not one plain file name', () => {
+    const d = mkdtempSync(join(tmpdir(), 'replay-'));
+    dirs.push(d);
+    for (const id of ['', '.', '..', 'a/b', 'a\\b', 'a\0b', '.hidden']) {
+      expect(() => writeReplays(join(d, 'r'), [{ scenario: id, status: 'error', pass: false, checks: [] } as ScenarioResult]), id).toThrow(/cannot be a file name/);
+    }
+    expect(readdirSync(d)).toEqual([]);
   });
 });

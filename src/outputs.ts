@@ -9,12 +9,19 @@
 // created it after the preflight.
 import { randomBytes } from 'node:crypto';
 import { closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, sep } from 'node:path';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import { writeAll } from './runner/files.ts';
 
+/**
+ * A path that came out of `canonical` (or `child` of one): absolute, every existing component real.
+ * Every function here that checks, creates or publishes a path takes only this type, so a raw string
+ * from the user can never reach `join` or the filesystem without being resolved first.
+ */
+export type CanonicalPath = string & { readonly __canonical: unique symbol };
+
 export interface Output {
-  /** The destination; made canonical with `canonical` before any check or write. */
-  path: string;
+  /** The destination, from `canonical` through `fileTarget` or `child`. */
+  path: CanonicalPath;
   text: string;
   /** The path as the user typed it, for messages; defaults to `path`. */
   label?: string;
@@ -29,9 +36,11 @@ export interface Canonical {
   /** The path as given, for messages. */
   input: string;
   /** Absolute, every existing component resolved through symlinks, `..` applied to the real path reached so far. */
-  path: string;
+  path: CanonicalPath;
   /** What is at the final component. */
   kind: EntryKind;
+  /** The input ended with a separator, `.` or `..`: it can only name a directory. */
+  dirOnly: boolean;
 }
 
 const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
@@ -46,13 +55,18 @@ const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
  */
 export function canonical(input: string, cwd: string = process.cwd()): Canonical {
   if (input === '') throw new Error('empty path');
-  const parts = input.split(sep).filter((c) => c !== '');
+  if (input.includes('\0')) throw new Error(`${JSON.stringify(input)}: a path cannot contain a NUL byte`);
+  const all = input.split(sep);
+  const tail = all[all.length - 1];
+  const dirOnly = tail === '' || tail === '.' || tail === '..';
+  const parts = all.filter((c) => c !== '');
   let cur = isAbsolute(input) ? sep : realpathSync(cwd);
   let missing = false;
   for (let i = 0; i < parts.length; i += 1) {
     const c = parts[i];
     const last = i === parts.length - 1;
     if (missing) {
+      if (c === '.' && last) continue; // a trailing "." only marks the path as a directory (`dirOnly`)
       if (c === '.' || c === '..') throw new Error(`${input}: "${c}" after a missing directory has no meaning yet`);
       cur = join(cur, c);
       continue;
@@ -76,9 +90,22 @@ export function canonical(input: string, cwd: string = process.cwd()): Canonical
     } else cur = next;
     if (!last && !st.isDirectory()) throw new Error(`${input}: ${cur} is not a directory`);
   }
-  if (missing) return { input, path: cur, kind: 'missing' };
+  const path = cur as CanonicalPath;
+  if (missing) return { input, path, kind: 'missing', dirOnly };
   const st = statSync(cur);
-  return { input, path: cur, kind: st.isDirectory() ? 'directory' : st.isFile() ? 'file' : 'other' };
+  return { input, path, kind: st.isDirectory() ? 'directory' : st.isFile() ? 'file' : 'other', dirOnly };
+}
+
+/** The path of `c` as a file destination; refuses an input that can only name a directory. */
+export function fileTarget(c: Canonical): CanonicalPath {
+  if (c.dirOnly) throw new Error(`${c.input}: a file path cannot end with "${sep}", "." or ".."`);
+  return c.path;
+}
+
+/** `dir` joined with one plain file name; refuses a name that is empty, `.`, `..`, or holds a separator or a NUL. */
+export function child(dir: CanonicalPath, name: string): CanonicalPath {
+  if (name === '' || name === '.' || name === '..' || /[/\\\0]/.test(name)) throw new Error(`${JSON.stringify(name)} cannot be a file name`);
+  return join(dir, name) as CanonicalPath;
 }
 
 /** A comparison key that treats case and Unicode normalisation variants as one name. */
@@ -89,7 +116,7 @@ const fold = (p: string) => p.normalize('NFC').toLowerCase();
  * an ancestor of a required directory (`dirs`), or when any directory entry exists at an output path.
  * Writes nothing.
  */
-export function checkOutputs(outputs: Output[], dirs: string[] = []): void {
+export function checkOutputs(outputs: Output[], dirs: CanonicalPath[] = []): void {
   const seen = new Map<string, string>();
   const folded = outputs.map((o) => {
     const c = canonical(o.path);
@@ -121,9 +148,9 @@ export function checkOutputs(outputs: Output[], dirs: string[] = []): void {
  * each in `created` as soon as it exists. `lstatSync` only asks whether an entry exists: `canonical`
  * already resolved every existing component, so none of these names is a symlink.
  */
-function makeDirs(dir: string, created: string[], mkdir: (d: string) => void): void {
+function makeDirs(dir: CanonicalPath, created: string[], mkdir: (d: string) => void): void {
   const missing: string[] = [];
-  for (let d = dir; ; d = dirname(d)) {
+  for (let d: string = dir; ; d = dirname(d)) {
     try { lstatSync(d); break; } catch (e) { if (code(e) !== 'ENOENT') throw e; }
     missing.unshift(d);
     if (dirname(d) === d) break;
@@ -139,10 +166,14 @@ function makeDirs(dir: string, created: string[], mkdir: (d: string) => void): v
   }
 }
 
-/** Write `text` in full to a fresh temporary file in `dir`, flushed and size-checked; records its path in `temps` once created. */
-function writeTemp(dir: string, name: string, text: string, temps: Set<string>): string {
+/**
+ * Write `text` in full to a fresh temporary file in `dir`, flushed and size-checked; records its path in
+ * `temps` once created. The name is short and fixed in length, nothing taken from the destination, so a
+ * destination name near the filesystem's limit still publishes.
+ */
+function writeTemp(dir: CanonicalPath, text: string, temps: Set<string>): string {
   const bytes = Buffer.from(text, 'utf8');
-  const temp = join(dir, `.${name}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  const temp = join(dir, `.ugas-tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
   const fd = openSync(temp, 'wx');
   temps.add(temp);
   try {
@@ -182,8 +213,9 @@ export function publishOutputs(outputs: Output[], fs: PublishFs | LinkFn = {}): 
   try {
     for (const { path, text } of outputs) {
       const abs = canonical(path).path;
-      makeDirs(dirname(abs), createdDirs, mkdir);
-      const temp = writeTemp(dirname(abs), basename(abs), text, temps);
+      const dir = dirname(abs) as CanonicalPath;
+      makeDirs(dir, createdDirs, mkdir);
+      const temp = writeTemp(dir, text, temps);
       const { dev, ino } = lstatSync(temp);
       link(temp, abs);
       published.push({ path: abs, dev, ino });
@@ -215,6 +247,7 @@ export function publishOutputs(outputs: Output[], fs: PublishFs | LinkFn = {}): 
  * which already refused a dangling symlink or a non-directory on the way. Writes nothing.
  */
 export function checkFlagPaths(out: Canonical | undefined, replayDir: Canonical | undefined): void {
+  if (out !== undefined) fileTarget(out);
   if (out !== undefined && out.kind !== 'missing') throw new Error(`refusing to overwrite ${out.input}`);
   if (replayDir !== undefined && replayDir.kind !== 'missing' && replayDir.kind !== 'directory') throw new Error(`${replayDir.input} is not a directory`);
   if (out !== undefined && replayDir !== undefined) {
@@ -226,7 +259,7 @@ export function checkFlagPaths(out: Canonical | undefined, replayDir: Canonical 
 }
 
 /** Check all outputs, then publish them. `dirs` are directories the outputs require, such as the replay directory. */
-export function writeOutputs(outputs: Output[], dirs: string[] = [], fs: PublishFs | LinkFn = {}): void {
+export function writeOutputs(outputs: Output[], dirs: CanonicalPath[] = [], fs: PublishFs | LinkFn = {}): void {
   checkOutputs(outputs, dirs);
   publishOutputs(outputs, fs);
 }
