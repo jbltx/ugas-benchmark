@@ -15,7 +15,7 @@ export interface SummaryRow {
 
 const mean = (xs: number[]): number | null => (xs.length === 0 ? null : xs.reduce((a, b) => a + b, 0) / xs.length);
 
-/** One row per task and model, sorted by task then model. */
+/** One row per task and requested model (`run.model`), sorted by task then model. */
 export function summarize(runId: string, records: ResultRecord[]): { run_id: string; rows: SummaryRow[] } {
   const groups = new Map<string, ResultRecord[]>();
   for (const r of records) {
