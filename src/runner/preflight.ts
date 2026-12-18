@@ -1,6 +1,7 @@
 // Checks what a real run needs. Makes no model call: `claude --version` only.
 import { spawnSync } from 'node:child_process';
 import { VERSION } from '@ugas/spec';
+import { PINNED_VERSION } from './protocol.ts';
 import { listSkills } from './skills.ts';
 
 export interface PreflightItem { name: string; ok: boolean; detail: string }
@@ -26,13 +27,17 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
     items.push({ name: `python module ${mod}`, ok: r.ok, detail: r.ok ? 'importable' : (r.out.split('\n').pop() ?? 'not importable') });
   }
 
-  const pinned = `v${VERSION}`;
+  const pinned = PINNED_VERSION;
   try {
     const res = await (options.fetchImpl ?? fetch)(VERSIONS_URL, { signal: AbortSignal.timeout(15_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const body = (await res.json()) as { versions?: Array<{ version?: string }> };
+    const body = (await res.json()) as { latest?: unknown; versions?: Array<{ version?: string }> };
     const listed = (body.versions ?? []).some((v) => v.version === pinned || v.version === VERSION);
     items.push({ name: 'spec site', ok: listed, detail: listed ? `${VERSIONS_URL} lists ${pinned}` : `${VERSIONS_URL} does not list ${pinned}` });
+    // Information only: the prompt pins the version, so a newer `latest` does not change what the agent writes.
+    const latest = typeof body.latest === 'string' ? body.latest : null;
+    const same = latest === pinned || latest === VERSION;
+    items.push({ name: 'spec latest', ok: true, detail: latest === null ? `${VERSIONS_URL} names no latest; pinned ${pinned}` : `latest ${latest} ${same ? 'equals' : 'differs from'} pinned ${pinned}` });
   } catch (e) {
     items.push({ name: 'spec site', ok: false, detail: `${VERSIONS_URL} unreachable: ${(e as Error).message}` });
   }

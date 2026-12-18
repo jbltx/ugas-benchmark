@@ -54,12 +54,12 @@ export function claudePermissions(workdir: string): { mode: string; allowedTools
 }
 
 /**
- * The documented form `claude -p "<prompt>" --allowedTools "A,B"` (headless.md): the brief
- * is the prompt argument, verbatim, right after `-p`. Stdin is closed.
+ * The documented form `claude -p "<prompt>" --allowedTools "A,B"` (headless.md): the prompt
+ * (brief plus protocol suffix) is the argument right after `-p`. Stdin is closed.
  */
-export function claudeArgs(req: Pick<AgentRunRequest, 'workdir' | 'brief' | 'model' | 'effort'>): string[] {
+export function claudeArgs(req: Pick<AgentRunRequest, 'workdir' | 'prompt' | 'model' | 'effort'>): string[] {
   const p = claudePermissions(req.workdir);
-  const args = ['-p', req.brief, '--output-format', 'stream-json', '--verbose', '--permission-mode', p.mode,
+  const args = ['-p', req.prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', p.mode,
     '--allowedTools', p.allowedTools.join(','), '--setting-sources', p.settingSources, '--no-session-persistence'];
   if (p.strictMcpConfig) args.push('--strict-mcp-config');
   if (req.model) args.push('--model', req.model);

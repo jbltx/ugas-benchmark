@@ -36,7 +36,7 @@ function dirs() {
   return { workdir, runDir };
 }
 
-const req = (d: { workdir: string; runDir: string }, timeoutMs = 20_000) => ({ ...d, brief: 'Write the YAML under `ugas/p/entities/`.', model: 'opus', effort: 'high', timeoutMs });
+const req = (d: { workdir: string; runDir: string }, timeoutMs = 20_000) => ({ ...d, prompt: 'Write the YAML under `ugas/p/entities/`.', model: 'opus', effort: 'high', timeoutMs });
 
 describe('ClaudeCodeDriver against a stub executable', () => {
   it('parses a successful run', async () => {

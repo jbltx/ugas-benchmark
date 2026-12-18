@@ -3,8 +3,8 @@ import type { RunExit, TokenUsage } from '../result.ts';
 export interface AgentRunRequest {
   /** Empty work directory, skills already copied in. The agent writes `ugas/` here. */
   workdir: string;
-  /** The task's `brief.md`, given verbatim as the only message. */
-  brief: string;
+  /** The only message: the task's `brief.md` verbatim, then the protocol suffix (see `protocol.ts`). */
+  prompt: string;
   model: string | null;
   effort: string | null;
   timeoutMs: number;
