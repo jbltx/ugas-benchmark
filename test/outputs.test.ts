@@ -1,8 +1,9 @@
 import { existsSync, linkSync, mkdirSync, unlinkSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkFlagPaths, checkOutputs, publishOutputs, writeOutputs } from '../src/outputs.ts';
+import { canonical, checkFlagPaths, checkOutputs, publishOutputs, writeOutputs } from '../src/outputs.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -35,7 +36,7 @@ describe('checkOutputs', () => {
     mkdirSync(join(d, 'dir'));
     symlinkSync(join(d, 'missing'), join(d, 'link'));
     expect(() => checkOutputs([{ path: join(d, 'dir'), text: '' }])).toThrow(/refusing to overwrite/);
-    expect(() => checkOutputs([{ path: join(d, 'link'), text: '' }])).toThrow(/refusing to overwrite/);
+    expect(() => checkOutputs([{ path: join(d, 'link'), text: '' }])).toThrow(/dangling symlink/);
   });
 });
 
@@ -43,7 +44,7 @@ describe('publishOutputs', () => {
   it('never replaces a dangling symlink, even without the preflight', () => {
     const d = tmp();
     symlinkSync(join(d, 'missing'), join(d, 'link'));
-    expect(() => publishOutputs([{ path: join(d, 'link'), text: 'x' }])).toThrow(/EEXIST/);
+    expect(() => publishOutputs([{ path: join(d, 'link'), text: 'x' }])).toThrow(/dangling symlink/);
     expect(readdirSync(d)).toEqual(['link']);
     expect(existsSync(join(d, 'missing'))).toBe(false);
   });
@@ -80,7 +81,7 @@ describe('publishOutputs', () => {
   it('refuses an output equal to a required directory, with no other output', () => {
     const d = tmp();
     expect(() => checkOutputs([{ path: join(d, 'p'), text: '' }], [join(d, 'p')])).toThrow(/required directory/);
-    expect(() => checkFlagPaths(join(d, 'p'), join(d, 'P'))).toThrow(/replay directory/);
+    expect(() => checkFlagPaths(canonical(join(d, 'p')), canonical(join(d, 'P')))).toThrow(/replay directory/);
     expect(readdirSync(d)).toEqual([]);
   });
 
@@ -102,5 +103,41 @@ describe('publishOutputs', () => {
     const unlink = (p: string) => { if (p.endsWith('a.json')) throw new Error('EPERM'); unlinkSync(p); };
     expect(() => publishOutputs(outputs, { link, unlink })).toThrow(/disk full; rollback could not remove .*a\.json/);
     expect(readdirSync(join(d, 'n'))).toEqual(['a.json']);
+  });
+});
+
+describe('canonical', () => {
+  it('applies .. after following a symlink, as the filesystem does', () => {
+    const d = realpathSync(tmp());
+    mkdirSync(join(d, 'real', 'nested'), { recursive: true });
+    symlinkSync(join(d, 'real', 'nested'), join(d, 'link'));
+    expect(canonical(`${d}/link/../record.json`)).toEqual({ input: `${d}/link/../record.json`, path: join(d, 'real', 'record.json'), kind: 'missing' });
+  });
+
+  it('refuses a dangling symlink in the middle and at the end', () => {
+    const d = tmp();
+    symlinkSync(join(d, 'missing'), join(d, 'link'));
+    expect(() => canonical(join(d, 'link', 'a.json'))).toThrow(/dangling symlink/);
+    expect(() => canonical(join(d, 'link'))).toThrow(/dangling symlink/);
+  });
+
+  it('refuses a file in the middle', () => {
+    const d = tmp();
+    writeFileSync(join(d, 'f'), '');
+    expect(() => canonical(join(d, 'f', 'a.json'))).toThrow(/not a directory/);
+    expect(canonical(join(d, 'f')).kind).toBe('file');
+  });
+
+  it('refuses . or .. in the missing tail', () => {
+    const d = tmp();
+    expect(() => canonical(`${d}/no/../a.json`)).toThrow(/no meaning/);
+    expect(() => canonical(`${d}/no/./a.json`)).toThrow(/no meaning/);
+  });
+
+  it('resolves a relative path against the given cwd, and appends a missing nested path', () => {
+    const d = realpathSync(tmp());
+    mkdirSync(join(d, 'sub'));
+    expect(canonical('sub', d)).toEqual({ input: 'sub', path: join(d, 'sub'), kind: 'directory' });
+    expect(canonical('../x/y/z.json', join(d, 'sub'))).toEqual({ input: '../x/y/z.json', path: join(d, 'x', 'y', 'z.json'), kind: 'missing' });
   });
 });

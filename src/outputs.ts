@@ -8,44 +8,81 @@
 // (a file, a directory, a symlink, a dangling symlink or a case alias), also when another process
 // created it after the preflight.
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { writeAll } from './runner/files.ts';
 
 export interface Output {
+  /** The destination; made canonical with `canonical` before any check or write. */
   path: string;
   text: string;
+  /** The path as the user typed it, for messages; defaults to `path`. */
+  label?: string;
 }
 
 /** `linkSync`'s shape; a seam for tests. */
 export type LinkFn = (existing: string, path: string) => void;
 
-/** `path` with its parent resolved through `..` and symlinks, as far as the parent exists. */
-export function canonicalPath(path: string): string {
-  const abs = resolve(path);
-  let dir = dirname(abs);
-  const rest: string[] = [basename(abs)];
-  while (!existsSync(dir)) {
-    const up = dirname(dir);
-    if (up === dir) break;
-    rest.unshift(basename(dir));
-    dir = up;
+export type EntryKind = 'missing' | 'file' | 'directory' | 'other';
+
+export interface Canonical {
+  /** The path as given, for messages. */
+  input: string;
+  /** Absolute, every existing component resolved through symlinks, `..` applied to the real path reached so far. */
+  path: string;
+  /** What is at the final component. */
+  kind: EntryKind;
+}
+
+const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
+
+/**
+ * The one place a path given by the user becomes a filesystem path. Walks `input` one component at a
+ * time from the root, as the filesystem does: `..` is applied to the real path reached so far, never
+ * lexically; an existing symlink is followed. Refuses a dangling symlink at any component, an existing
+ * non-directory with components after it, and `.` or `..` after the first missing component (they have
+ * no meaning before the directories exist). Everything after the first missing component is appended
+ * as plain names.
+ */
+export function canonical(input: string, cwd: string = process.cwd()): Canonical {
+  if (input === '') throw new Error('empty path');
+  const parts = input.split(sep).filter((c) => c !== '');
+  let cur = isAbsolute(input) ? sep : realpathSync(cwd);
+  let missing = false;
+  for (let i = 0; i < parts.length; i += 1) {
+    const c = parts[i];
+    const last = i === parts.length - 1;
+    if (missing) {
+      if (c === '.' || c === '..') throw new Error(`${input}: "${c}" after a missing directory has no meaning yet`);
+      cur = join(cur, c);
+      continue;
+    }
+    if (c === '.') continue;
+    if (c === '..') { cur = dirname(cur); continue; }
+    const next = join(cur, c);
+    let st;
+    try { st = lstatSync(next); } catch (e) {
+      if (code(e) !== 'ENOENT') throw e;
+      missing = true;
+      cur = next;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      try { cur = realpathSync(next); } catch (e) {
+        if (code(e) === 'ENOENT') throw new Error(`${input}: ${next} is a dangling symlink`);
+        throw e;
+      }
+      st = statSync(cur);
+    } else cur = next;
+    if (!last && !st.isDirectory()) throw new Error(`${input}: ${cur} is not a directory`);
   }
-  return join(realpathSync(dir), ...rest);
+  if (missing) return { input, path: cur, kind: 'missing' };
+  const st = statSync(cur);
+  return { input, path: cur, kind: st.isDirectory() ? 'directory' : st.isFile() ? 'file' : 'other' };
 }
 
 /** A comparison key that treats case and Unicode normalisation variants as one name. */
 const fold = (p: string) => p.normalize('NFC').toLowerCase();
-
-function entryExists(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw e;
-  }
-}
 
 /**
  * Throw when two outputs may be the same file, when an output would sit inside another output or be
@@ -54,32 +91,40 @@ function entryExists(path: string): boolean {
  */
 export function checkOutputs(outputs: Output[], dirs: string[] = []): void {
   const seen = new Map<string, string>();
-  const folded = outputs.map(({ path }) => ({ path, key: fold(canonicalPath(path)) }));
+  const folded = outputs.map((o) => {
+    const c = canonical(o.path);
+    return { path: o.label ?? o.path, kind: c.kind, key: fold(c.path) };
+  });
   for (const { path, key } of folded) {
     const other = seen.get(key);
     if (other !== undefined) throw new Error(`${other} and ${path} are the same file, or may be on a case-insensitive filesystem`);
     seen.set(key, path);
   }
-  for (const d of dirs) {
-    const key = fold(canonicalPath(d));
+  const dirKeys = dirs.map((d) => ({ path: d, key: fold(canonical(d).path) }));
+  for (const { path: d, key } of dirKeys) {
     const same = folded.find((o) => o.key === key);
     if (same !== undefined) throw new Error(`${same.path} is the required directory ${d}`);
   }
-  const inner = [...folded, ...dirs.map((d) => ({ path: d, key: fold(canonicalPath(d)) }))];
+  const inner = [...folded, ...dirKeys];
   for (const outer of folded) {
     for (const o of inner) {
       if (o.key.startsWith(outer.key + sep)) throw new Error(`${o.path} would be inside the output file ${outer.path}`);
     }
   }
-  for (const { path } of outputs) {
-    if (entryExists(path)) throw new Error(`refusing to overwrite ${path}`);
+  for (const { path, kind } of folded) {
+    if (kind !== 'missing') throw new Error(`refusing to overwrite ${path}`);
   }
 }
 
-/** Create `dir` and its missing parents one by one, outermost first, recording each in `created` as soon as it exists. */
+/**
+ * Create the canonical directory `dir` and its missing parents one by one, outermost first, recording
+ * each in `created` as soon as it exists. `lstatSync` only asks whether an entry exists: `canonical`
+ * already resolved every existing component, so none of these names is a symlink.
+ */
 function makeDirs(dir: string, created: string[], mkdir: (d: string) => void): void {
   const missing: string[] = [];
-  for (let d = dir; !existsSync(d); d = dirname(d)) {
+  for (let d = dir; ; d = dirname(d)) {
+    try { lstatSync(d); break; } catch (e) { if (code(e) !== 'ENOENT') throw e; }
     missing.unshift(d);
     if (dirname(d) === d) break;
   }
@@ -136,7 +181,7 @@ export function publishOutputs(outputs: Output[], fs: PublishFs | LinkFn = {}): 
   };
   try {
     for (const { path, text } of outputs) {
-      const abs = resolve(path);
+      const abs = canonical(path).path;
       makeDirs(dirname(abs), createdDirs, mkdir);
       const temp = writeTemp(dirname(abs), basename(abs), text, temps);
       const { dev, ino } = lstatSync(temp);
@@ -166,31 +211,17 @@ export function publishOutputs(outputs: Output[], fs: PublishFs | LinkFn = {}): 
 /**
  * Throw when the paths given on the command line can never be published together, whatever the
  * grade: `out` equal to `replayDir` or one of its ancestors (also by case or normalisation), an
- * existing entry at `out`, or an existing non-directory at `replayDir` or at an ancestor of either.
- * Writes nothing.
+ * existing entry at `out`, or an existing non-directory at `replayDir`. Both come from `canonical`,
+ * which already refused a dangling symlink or a non-directory on the way. Writes nothing.
  */
-export function checkFlagPaths(out: string | undefined, replayDir: string | undefined): void {
-  const notDirAbove = (p: string, from: string) => {
-    for (let d = from; ; d = dirname(d)) {
-      let st;
-      try { st = statSync(d); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT' && (e as NodeJS.ErrnoException).code !== 'ENOTDIR') throw e; }
-      if (st !== undefined) {
-        if (!st.isDirectory()) throw new Error(`${d} is not a directory, needed for ${p}`);
-        return;
-      }
-      if (dirname(d) === d) return;
-    }
-  };
-  if (out !== undefined) {
-    if (entryExists(out)) throw new Error(`refusing to overwrite ${out}`);
-    notDirAbove(out, dirname(resolve(out)));
-  }
-  if (replayDir !== undefined) notDirAbove(replayDir, resolve(replayDir));
+export function checkFlagPaths(out: Canonical | undefined, replayDir: Canonical | undefined): void {
+  if (out !== undefined && out.kind !== 'missing') throw new Error(`refusing to overwrite ${out.input}`);
+  if (replayDir !== undefined && replayDir.kind !== 'missing' && replayDir.kind !== 'directory') throw new Error(`${replayDir.input} is not a directory`);
   if (out !== undefined && replayDir !== undefined) {
-    const o = fold(canonicalPath(out));
-    const r = fold(canonicalPath(replayDir));
-    if (o === r) throw new Error(`--out ${out} is the replay directory ${replayDir}`);
-    if (r.startsWith(o + sep)) throw new Error(`${replayDir} would be inside the output file ${out}`);
+    const o = fold(out.path);
+    const r = fold(replayDir.path);
+    if (o === r) throw new Error(`--out ${out.input} is the replay directory ${replayDir.input}`);
+    if (r.startsWith(o + sep)) throw new Error(`${replayDir.input} would be inside the output file ${out.input}`);
   }
 }
 

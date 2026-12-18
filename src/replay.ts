@@ -6,10 +6,10 @@ import { stableStringify, type ScenarioResult } from './result.ts';
  * The replay files for `scenarios`: `<dir>/<scenario-id>.json`, the file the ugas-js viewer's replay
  * page loads, holding the result object as graded. Throws when a scenario id cannot be a file name.
  */
-export function replayOutputs(dir: string, scenarios: ScenarioResult[]): Output[] {
+export function replayOutputs(dir: string, scenarios: ScenarioResult[], label: string = dir): Output[] {
   return scenarios.map((s) => {
     if (!/^[A-Za-z0-9._-]+$/.test(s.scenario) || s.scenario.startsWith('.')) throw new Error(`scenario id ${JSON.stringify(s.scenario)} cannot be a file name`);
-    return { path: join(dir, `${s.scenario}.json`), text: stableStringify(s) };
+    return { path: join(dir, `${s.scenario}.json`), label: join(label, `${s.scenario}.json`), text: stableStringify(s) };
   });
 }
 
