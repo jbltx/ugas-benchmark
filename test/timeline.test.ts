@@ -225,17 +225,58 @@ describe('a secret-named key keeps its name and loses its value', () => {
     for (const k of keep) expect(redactKeyed(k), k).toEqual({ text: k, redacted: 0 });
   });
 
-  it('ends a single-quoted value at its closing quote: a backslash there is literal', () => {
+  it('ends a single-quoted value at its closing quote only when it cannot mean anything else', () => {
     const A = ['first', 'fake', 'value'].join('-');
     const B = ['second', 'fake', 'value'].join('-');
-    for (const [text, want] of [
-      [`password: 'abc\\${A}\\'\ntoken: '${B}'`, `password: '[redacted]'\ntoken: '[redacted]'`],
-      [`password: 'it''s ${A}'\ntoken: '${B}'`, `password: '[redacted]'\ntoken: '[redacted]'`],
-      [`{password: '${A}\\', token: '${B}'}`, `{password: '[redacted]', token: '[redacted]'}`],
-    ]) {
-      expect(redactKeyed(text), text).toEqual({ text: want, redacted: 2 });
+    for (const [text, want, n] of [
+      // Clear: no backslash, the closing quote is not doubled.
+      [`password: '${A}'\ntoken: '${B}'`, `password: '[redacted]'\ntoken: '[redacted]'`, 2],
+      // Ambiguous (a backslash or a doubled quote): redacted to the end of the text.
+      [`password: 'abc\\${A}\\'\ntoken: '${B}'`, `password: '[redacted]`, 1],
+      [`password: 'it''s ${A}'\ntoken: '${B}'`, `password: '[redacted]`, 1],
+      [`{password: '${A}\\', token: '${B}'}`, `{password: '[redacted]`, 1],
+      // Python or JavaScript: the backslash escapes the quote, so the value runs on past it.
+      [`password = '${A}\\'${B}'`, `password = '[redacted]`, 1],
+    ] as Array<[string, string, number]>) {
+      expect(redactKeyed(text), text).toEqual({ text: want, redacted: n });
       const out = scrub(text, { workdir: [], forbidden: [], secrets: [] }).text ?? '';
       for (const v of [A, B]) expect(out.includes(v.slice(0, 8)) || out.includes(v.slice(-8)), out).toBe(false);
+    }
+  });
+
+  it('leaves no 6-character fragment of a secret in any spelling (fixed seed)', () => {
+    let seed = 0x2f6e2b1;
+    const rnd = (n: number) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return (seed >>> 8) % n;
+    };
+    const pick = <T>(a: T[]) => a[rnd(a.length)];
+    const keys = ['password', 'api_key', 'API_KEY', 'x-api-key', '"token"', "'secret'", 'client_secret', 'Authorization', '--token', '--api-key'];
+    const seps = [':', '=', ': ', ' = '];
+    const schemes = ['', 'Bearer ', 'Bearer  ', 'Basic   ', 'Token\t'];
+    const parts = ['fakeAlpha', 'fake beta', 'fa\\ke', "fa\\'ke", "fa''ke", 'fa\\"ke', 'gamma fake'];
+    // A bare value is its first word by design, so it gets bodies without blanks or quotes.
+    const bareParts = ['fakeAlpha', 'fa\\ke', 'gammaFake', 'deltaFake'];
+    const roots = { workdir: [], forbidden: [], secrets: [] };
+    for (let i = 0; i < 400; i += 1) {
+      const q = pick(['', "'", '"']);
+      const from = q === '' ? bareParts : parts;
+      const body = `${pick(from)}${pick(from)}${pick(from)}`;
+      const key = pick(keys);
+      const sep = key.startsWith('--') ? pick([' ', '=']) : pick(seps);
+      const body2 = `zz${pick(from)}${pick(from)}${pick(from)}`;
+      const other = `${pick(['other_token', 'password'])}${pick(seps)}${q}${body2}${q}`;
+      const text = `${key}${sep}${q}${pick(schemes)}${body}${q}${pick([' ', ', ', '\n'])}${other}`;
+      const secrets = [body, body2];
+      const outs = [redactKeyed(text).text, scrub(text, roots).text ?? ''];
+      for (const out of outs) {
+        for (const secret of secrets) {
+          for (let k = 0; k + 6 <= secret.length; k += 1) {
+            const frag = secret.slice(k, k + 6);
+            expect(out.includes(frag), `${JSON.stringify(text)} -> ${JSON.stringify(out)} holds ${JSON.stringify(frag)}`).toBe(false);
+          }
+        }
+      }
     }
   });
 
@@ -245,7 +286,8 @@ describe('a secret-named key keeps its name and loses its value', () => {
       'a_'.repeat(n), '-'.repeat(n), `${'x_'.repeat(30)}token`.repeat(n / 64), 'token:'.repeat(n / 6), `"api_key":"`.repeat(n / 11),
       'a://b:'.repeat(n / 6), `a://${'b'.repeat(255)}:`.repeat(n / 260), '--token '.repeat(n / 8), `password=${'x'.repeat(n)}`,
       // Quoted values: a quote that never closes, one that closes too soon each time, escapes only, and the other quote all along.
-      `token:"${'x'.repeat(n)}`, 'token:"x'.repeat(n / 8), `token:"${'\\'.repeat(n)}`, `token:'${'token:"'.repeat(n / 7)}`, `--token "${'Token '.repeat(n / 6)}`, `token:'${"''".repeat(n / 2)}`, `token:'${'\\'.repeat(n)}`, `token:"Bearer${' '.repeat(n)}`,
+      `token:"${'x'.repeat(n)}`, 'token:"x'.repeat(n / 8), `token:"${'\\'.repeat(n)}`, `token:'${'token:"'.repeat(n / 7)}`, `--token "${'Token '.repeat(n / 6)}`, `token:'${"''".repeat(n / 2)}`, `token:'${'\\'.repeat(n)}`, `token:"Bearer${' '.repeat(n)}`, `token:"Bearer${' '.repeat(n)}$TOKEN"`,
+      `token:'${"\\'".repeat(n / 2)}`, `token:"${'\\"'.repeat(n / 2)}`, `token:'${"'".repeat(n)}`, `token:"${'"'.repeat(n)}`, `${"token:'a\\\\".repeat(n / 10)}`,
     ]) {
       expect(typeof redactKeyed(bad).text).toBe('string');
     }

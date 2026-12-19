@@ -136,69 +136,113 @@ const CREDENTIAL = /sk-ant-[\w-]{8,}|\bsk-[A-Za-z0-9]{20,}|\bgh[pousr]_[A-Za-z0-
  * ways from each word start: linear in the input.
  */
 const SECRET_KEY = String.raw`(?:[\w-]{0,40}[_-])?(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?(?:access[_-]?)?key|private[_-]?key|client[_-]?secret|(?:auth|access|refresh|bearer|session|id)?[_-]?token|secret|password|passwd|credentials?|authorization)(?![\w-])`;
-/** An auth scheme before a value (`Authorization: Bearer ...`): kept, the value after it replaced. */
-const SCHEME = String.raw`(?:Bearer|Basic|Token)[ \t]+`;
+/** Auth scheme words before a value (`Authorization: Bearer ...`): kept, the value after them replaced. */
+const SCHEMES = ['bearer', 'basic', 'token'];
+/** Characters that end a bare value. */
+const BARE_STOP = new Set([...' \t\n\r\f\v"\'`,;&<>{}[]()']);
 /**
- * A bare value (no quote before it): 8 or more characters up to white space, a quote or a delimiter. It does
- * not start with `$` (a variable reference) or `[` (so a redaction mark is never matched again).
+ * Command-line flag head (--api-key value, --token=value), and the head of a key and its separator in JSON,
+ * YAML, env, shell, HTTP headers and URL queries (key, optional closing quote, `=` or `:`). Only the head is
+ * matched by a pattern; the value after it is read by `valueAt`, a forward-only scanner, so no backtracking
+ * or lookahead ever rescans it.
  */
-const BARE = String.raw`(?![$\[])[^\s"'\x60,;&<>{}\[\]()]{8,}`;
-/**
- * A quoted value: everything after the opening quote `q` up to the closing one, or to the end of the text
- * when none closes it; white space and line ends are part of it. In double quotes `\` takes the next
- * character with it; in single quotes it is literal and `''` is a quote inside the value.
- * 8 characters or more. The whole value goes, never its first word: the words after it are as much the
- * secret (a pass phrase, the lines of a key block). A variable reference, alone or after an auth scheme, is
- * not a value. One quantifier over two alternatives that cannot start alike: linear in the input.
- */
-const quoted = (q: string) => {
-  // Leading blanks and a scheme are looked through, so a scheme match that gave back its trailing blanks
-  // cannot make a variable reference or a redaction mark look like a value.
-  const notRef = String.raw`(?![ \t]*(?:${SCHEME})?[$\[])`;
-  // Single quotes (YAML, shell): a backslash is literal and only a doubled quote (YAML) stays inside, so a
-  // value never runs past its closing quote into the next key. Double quotes: `\` escapes the next character.
-  const body = q === "'" ? String.raw`(?:[^']|'')` : String.raw`(?:[^${q}\\]|\\[\s\S])`;
-  return String.raw`${notRef}${body}{8,}`;
-};
-/** Command-line flag: --api-key value, --token=value, --password "value". */
-const flag = (q: string, value: string) => new RegExp(String.raw`(?<head>(?<![\w-])--${SECRET_KEY}(?:=|[ \t]+)${q})(?<value>${value})`, 'gi');
-/** JSON, YAML, env, shell, HTTP header, URL query: key, optional closing quote, `=` or `:`, optional quote and auth scheme. */
-const pair = (q: string, value: string) => new RegExp(String.raw`(?<head>(?<![\w-])${SECRET_KEY}["']?[ \t]*[:=][ \t]*${q}(?:${SCHEME})?)(?<value>${value})`, 'gi');
-/**
- * "A secret-named key, then its value", in the spellings found in files and commands. Each pattern has a
- * kept `head` (the opening quote included) and the `value`; the value is replaced, the head kept. No
- * pattern nests a quantifier. The quoted forms of a spelling come before its bare form. A quoted value
- * needs 8 characters, a bare one 12 (`min`), so `token: none`, `password: ""` and short game values stay.
- * A value starting with `$` is a variable reference and stays.
- */
-const KEYED: Array<{ re: RegExp; min: number }> = [
-  // URL userinfo: scheme://user:password@host. Any password up to 512 characters counts.
-  { re: new RegExp(String.raw`(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/:@"'\x60]{1,256}:)(?<value>(?!\[)[^\s/@"'\x60]{1,512})(?=@)`, 'g'), min: 1 },
-  { re: flag('"', quoted('"')), min: 8 },
-  { re: flag("'", quoted("'")), min: 8 },
-  { re: flag('', BARE), min: 12 },
-  { re: pair('"', quoted('"')), min: 8 },
-  { re: pair("'", quoted("'")), min: 8 },
-  { re: pair('', BARE), min: 12 },
-];
+const FLAG_HEAD = new RegExp(String.raw`(?<![\w-])--${SECRET_KEY}(?:=|[ \t]+)`, 'gi');
+const PAIR_HEAD = new RegExp(String.raw`(?<![\w-])${SECRET_KEY}["']?[ \t]*[:=][ \t]*`, 'gi');
+/** URL userinfo: scheme://user:password@host. Any password up to 512 characters counts. */
+const USERINFO = new RegExp(String.raw`(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/:@"'\x60]{1,256}:)(?<value>(?!\[)[^\s/@"'\x60]{1,512})(?=@)`, 'g');
 const REDACTED = '[redacted]';
+
+const isBlank = (c: string | undefined) => c === ' ' || c === '\t';
+
+/** `i` moved past blanks, then past one auth scheme word and the blanks after it (only when blanks follow it). */
+function skipScheme(s: string, i: number): number {
+  let j = i;
+  while (isBlank(s[j])) j += 1;
+  for (const w of SCHEMES) {
+    if (s.length >= j + w.length + 1 && s.slice(j, j + w.length).toLowerCase() === w && isBlank(s[j + w.length])) {
+      let k = j + w.length;
+      while (isBlank(s[k])) k += 1;
+      return k;
+    }
+  }
+  return j;
+}
+
+/**
+ * The value that starts at `i` (just after a head): `[from, to)` is replaced, or null when it stays. Single
+ * pass, forward only, so linear in what it reads.
+ * - Bare: 12 or more characters up to white space, a quote or a delimiter.
+ * - Double quotes: `\` takes the next character (JSON, YAML, shell, Python, JavaScript); up to the closing
+ *   quote, or the end of the text when none closes it.
+ * - Single quotes mean different things by language (a literal `\` and `''` in YAML and shell, `\'` in Python
+ *   and JavaScript). Only a value without a backslash whose closing quote is not doubled ends there; any
+ *   other goes to the end of the text. When unsure, more is redacted, never less.
+ * A variable reference (`$`) or a redaction mark (`[`), alone or after a scheme, is not a value. A quoted
+ * value needs 8 characters, so `token: none`, `password: ""` and short game values stay.
+ */
+function valueAt(s: string, i: number): { from: number; to: number } | null {
+  let j = i;
+  while (isBlank(s[j])) j += 1;
+  const q = s[j];
+  if (q === '"' || q === "'") {
+    const from = skipScheme(s, j + 1);
+    if (s[from] === '$' || s[from] === '[') return null;
+    let to = s.length;
+    let sure = true;
+    for (let k = from; k < s.length; k += 1) {
+      const c = s[k];
+      if (c === '\\') {
+        if (q === '"') { k += 1; continue; }
+        sure = false;
+        break;
+      }
+      if (c === q) {
+        if (q === "'" && s[k + 1] === "'") sure = false;
+        else to = k;
+        break;
+      }
+    }
+    if (q === "'" && !sure) to = s.length;
+    return to - from >= 8 ? { from, to } : null;
+  }
+  const from = skipScheme(s, j);
+  if (s[from] === '$' || s[from] === '[') return null;
+  let to = from;
+  while (to < s.length && !BARE_STOP.has(s[to]) && !/\s/.test(s[to])) to += 1;
+  return to - from >= 12 ? { from, to } : null;
+}
+
+/** `s` with the value after each match of `head` replaced. */
+function redactAfter(s: string, head: RegExp, count: { n: number }): string {
+  let out = '';
+  let kept = 0;
+  head.lastIndex = 0;
+  for (let m = head.exec(s); m !== null; m = head.exec(s)) {
+    const v = valueAt(s, head.lastIndex);
+    if (v === null) continue;
+    count.n += 1;
+    out += s.slice(kept, v.from) + REDACTED;
+    kept = v.to;
+    if (kept >= s.length) break;
+    head.lastIndex = Math.max(head.lastIndex, kept);
+  }
+  return out + s.slice(kept);
+}
 
 /**
  * `s` with the value of each secret-named key replaced by `[redacted]`, and how many were replaced. A bare
  * value is its first word only, so what follows it stays: look for the secrets you know in `s` before this.
  */
 export function redactKeyed(s: string): { text: string; redacted: number } {
-  let redacted = 0;
-  let text = s;
-  for (const { re, min } of KEYED) {
-    text = text.replace(re, (...args: unknown[]) => {
-      const g = args[args.length - 1] as { head: string; value: string };
-      if (g.value.length < min) return args[0] as string;
-      redacted += 1;
-      return `${g.head}${REDACTED}`;
-    });
-  }
-  return { text, redacted };
+  const count = { n: 0 };
+  let text = s.replace(USERINFO, (...args: unknown[]) => {
+    const g = args[args.length - 1] as { head: string };
+    count.n += 1;
+    return `${g.head}${REDACTED}`;
+  });
+  text = redactAfter(text, FLAG_HEAD, count);
+  text = redactAfter(text, PAIR_HEAD, count);
+  return { text, redacted: count.n };
 }
 
 /** What `scrub` needs to know of the machine: the work directory's spellings, other paths to hide, and exact values to drop. */
