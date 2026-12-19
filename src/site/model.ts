@@ -150,7 +150,7 @@ export interface SiteData {
   configs: string[];
   matrix: MatrixCell[];
   provenance: ProvenanceField[];
-  runs: Array<{ slug: string; path: string; task: string; config: string; outcome: Outcome; flags: string[]; behaviour_checks: { passed: number; total: number }; tokens: number | null; token_breakdown: TokenBreakdown; cost_usd: number | null; wall_time_s: number | null }>;
+  runs: Array<{ slug: string; path: string; task: string; config: string; outcome: Outcome; flags: string[]; scenarios: number; behaviour_checks: { passed: number; total: number }; tokens: number | null; token_breakdown: TokenBreakdown; cost_usd: number | null; wall_time_s: number | null }>;
 }
 
 const byString = <T>(key: (t: T) => string) => (a: T, b: T) => compareStrings(key(a), key(b));
@@ -197,7 +197,7 @@ export function siteData(runs: RunEntry[], preview: boolean): SiteData {
   return {
     format: 'ugas-benchmark/site@1', preview, pass_rate_rule: PASS_RATE_RULE, token_total_rule: TOKEN_TOTAL_RULE, leaderboard, tasks, configs, matrix, provenance: provenance(runs),
     runs: [...runs].sort(byString((r) => r.slug)).map((r) => ({
-      slug: r.slug, path: r.rel, task: r.record.task, config: r.config, outcome: r.outcome, flags: r.flags,
+      slug: r.slug, path: r.rel, task: r.record.task, config: r.config, outcome: r.outcome, flags: r.flags, scenarios: r.record.grade.scenarios.length,
       behaviour_checks: r.checks, tokens: totalTokens(r.record), token_breakdown: tokenBreakdown(r.record), cost_usd: r.record.run.cost_usd, wall_time_s: r.record.run.wall_time_s,
     })),
   };

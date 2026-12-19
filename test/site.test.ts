@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,7 @@ import { stableStringify, validateResult, type ResultRecord } from '../src/resul
 import { FakeDriver } from '../src/runner/fake.ts';
 import { runOne } from '../src/runner/run.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
-import { buildSite, MARKER, MAX_EMBED_FILE, MAX_RECORD_BYTES, SiteError, type SiteLimits } from '../src/site/build.ts';
+import { buildSite, MARKER, MAX_EMBED_FILE, MAX_RECORD_BYTES, SiteError, SiteFiles, slug, slugs, taskSlug, type SiteLimits } from '../src/site/build.ts';
 import { outcomeOf, passRate, PASS_RATE_RULE } from '../src/site/model.ts';
 import { PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
@@ -184,7 +184,7 @@ describe('untrusted content', () => {
     const res = results([r], { 'fireball/entities/x.yaml': `<script>alert(1)</script>\n${'z'.repeat(MAX_EMBED_FILE + 10)}`, '../escape.yaml': 'no' });
     const out = build(res);
     for (const f of files(out)) {
-      expect(f).toMatch(/^(\.ugas-benchmark-site|style\.css|data\.json|index\.html|(runs|tasks)\/[a-z0-9-]+\.html)$/);
+      expect(f).toMatch(/^(\.ugas-benchmark-site|style\.css|data\.json|index\.html|(runs|tasks)\/_?[a-z0-9-]+\.html)$/);
       if (!f.endsWith('.html')) continue;
       const html = readFileSync(join(out, f), 'utf8');
       expect(html).not.toMatch(/<script|<img|onerror=alert\(1\)>/);
@@ -357,5 +357,116 @@ describe('limits', () => {
     expect(page({ embedFiles: 2 })).toContain('truncated: showing 2 of 3 entries');
     expect(page({ embedRunBytes: 8 })).toContain('not shown: this page already embeds the most it holds');
     expect(page({ embedFileBytes: 4 })).toContain('truncated: showing 4 of 8 bytes');
+  });
+});
+
+describe('user paths', () => {
+  /** `<base>/link` points to `<other>/child`; `<base>/link/../<name>` is `<other>/<name>` to the kernel. */
+  const linked = () => {
+    const base = tmp('ugas-site-base-');
+    const other = tmp('ugas-site-other-');
+    mkdirSync(join(other, 'child'));
+    symlinkSync(join(other, 'child'), join(base, 'link'));
+    return { base, other };
+  };
+
+  // Paths are written out by hand: `join` would itself remove the "..".
+  it('--out with ".." after a symlink goes where the kernel resolves it, and leaves the lexical place alone', () => {
+    const { base, other } = linked();
+    const res = results([good()]);
+    // A site of ours at the lexical place, which a lexical resolution would replace.
+    const decoy = build(res, { out: join(base, 'site') });
+    const before = allText(decoy);
+    buildSite({ results: res, out: `${base}/link/../site`, preview: false, viewer: null });
+    expect(existsSync(join(other, 'site', MARKER))).toBe(true);
+    expect(existsSync(join(other, 'site', 'index.html'))).toBe(true);
+    expect(allText(decoy)).toBe(before);
+  });
+
+  it('--results with ".." after a symlink reads where the kernel resolves it', () => {
+    const { base, other } = linked();
+    const real = results([good('fake-real')]);
+    const decoy = results([good('fake-decoy')]);
+    renameSync(real, join(other, 'res'));
+    renameSync(decoy, join(base, 'res'));
+    const out = join(tmp('ugas-site-out-'), 'site');
+    buildSite({ results: `${base}/link/../res`, out, preview: false, viewer: null });
+    const data = readFileSync(join(out, 'data.json'), 'utf8');
+    expect(data).toContain('fake-real');
+    expect(data).not.toContain('fake-decoy');
+  });
+});
+
+describe('output names', () => {
+  const pair = ['a'.repeat(61) + '22605', 'a'.repeat(61) + '43816'];
+
+  it('the reviewer pair collides on the short slug, and gets two run pages', () => {
+    expect(slug(pair[0])).toBe(slug(pair[1]));
+    const m = slugs(pair);
+    expect(m.get(pair[0])).not.toBe(m.get(pair[1]));
+    const res = tmp('ugas-site-results-');
+    for (const [i, name] of pair.entries()) {
+      mkdirSync(join(res, name));
+      writeFileSync(join(res, name, 'record.json'), stableStringify(good(`fake-${i}`)));
+    }
+    const out = build(res);
+    const pages = files(out).filter((f) => f.startsWith('runs/'));
+    expect(pages).toHaveLength(2);
+    expect(new Set(pages.map((p) => readFileSync(join(out, p), 'utf8').match(/Run (a+\d+)/)![1]))).toEqual(new Set(pair));
+    const index = readFileSync(join(out, 'index.html'), 'utf8');
+    for (const p of pages) expect(index).toContain(`href="${p}"`);
+  });
+
+  it('slugs do not depend on input order, and differ under case folding', () => {
+    const inputs = [...pair, 'Run', 'run', 'RUN', 'b'];
+    const m = slugs(inputs);
+    expect(slugs([...inputs].reverse())).toEqual(m);
+    const values = [...m.values()];
+    expect(new Set(values.map((v) => v.toLowerCase())).size).toBe(values.length);
+  });
+
+  it('task page names are collision-free by construction', () => {
+    expect(taskSlug('fireball')).toBe('fireball');
+    expect(taskSlug('Fireball')).not.toBe(taskSlug('fireball'));
+    expect(taskSlug('Fireball')).toMatch(/^_[a-z0-9-]+$/);
+  });
+
+  it('refuses a second file at the same path, or at a case-only variant, naming both sources', () => {
+    const f = new SiteFiles();
+    f.set('runs/x.html', '1', 'run a');
+    expect(() => f.set('runs/x.html', '2', 'run b')).toThrow(/run b and run a would both write runs\/x\.html/);
+    expect(() => f.claim('runs/X.html', 'run c')).toThrow(/run c and run a would both write runs\/x\.html and runs\/X\.html/);
+  });
+});
+
+describe('page caps', () => {
+  const runPageOf = (out: string) => readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
+
+  it('shows failing checks first when checks are capped, and says how many are left out', () => {
+    const r = good();
+    const s = r.grade.scenarios[0];
+    const pass = s.checks.find((c) => c.pass === true)!;
+    s.checks = [...Array.from({ length: 5 }, (_, i) => ({ ...pass, check: `ok-${i}` })), { ...pass, check: 'the-failing-one', pass: false }];
+    r.grade.pass = false;
+    const out = build(results([r]), { preview: true, limits: { pageChecks: 3 } });
+    const html = runPageOf(out);
+    expect(html).toContain('the-failing-one');
+    expect(html.indexOf('the-failing-one')).toBeLessThan(html.indexOf('ok-0'));
+    expect(html).not.toContain('ok-2');
+    expect(html).toContain('truncated: showing 3 of 6 checks, failing checks first (1 failing, all shown); 3 more checks not shown');
+    const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'));
+    expect(data.runs[0].behaviour_checks.total).toBe(r.grade.scenarios.reduce((n, x) => n + x.checks.length, 0));
+  });
+
+  it('counts scenarios and stage failures left out', () => {
+    const r = failed(good());
+    r.grade.scenarios = [r.grade.scenarios[0], { ...r.grade.scenarios[0], scenario: 'second' }, { ...r.grade.scenarios[0], scenario: 'third' }];
+    r.grade.stages.behaviour.failures = ['f1', 'f2', 'f3'];
+    const out = build(results([r]), { preview: true, limits: { pageScenarios: 2, pageFailures: 1 } });
+    const html = runPageOf(out);
+    expect(html).toContain('truncated: showing 2 of 3 scenarios; 1 more not shown');
+    expect(html).not.toContain('Scenario third');
+    expect(html).toContain('[truncated: showing 1 of 3 failures; 2 more not shown]');
+    expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8')).runs[0].scenarios).toBe(3);
   });
 });

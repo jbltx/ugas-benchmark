@@ -6,6 +6,29 @@ import { OUTCOME_LABEL, OUTCOMES, PASS_RATE_RULE, STAGES, TOKEN_TOTAL_RULE, tota
 export const PREVIEW_BANNER = 'Preview. Not a benchmark result.';
 /** Longest string from a record shown as is; the rest is cut with a visible note. */
 export const MAX_TEXT = 2000;
+/** Most scenarios shown on one run page; the rest is counted in a note. Presentation only. */
+export const MAX_PAGE_SCENARIOS = 200;
+/** Most checks shown for one scenario; failing ones come first, the rest is counted in a note. Presentation only. */
+export const MAX_PAGE_CHECKS = 500;
+/** Most failures shown for one grade stage; the rest is counted in a note. Presentation only. */
+export const MAX_STAGE_FAILURES = 200;
+
+/** How much of a record one run page lists; tests pass small ones. */
+export interface PageCaps { scenarios: number; checks: number; failures: number }
+export const PAGE_CAPS: PageCaps = { scenarios: MAX_PAGE_SCENARIOS, checks: MAX_PAGE_CHECKS, failures: MAX_STAGE_FAILURES };
+
+/**
+ * The checks one scenario's table lists, at most `max`. When some must be left out, every failing
+ * check (anything not passed) comes before any passing one, each group in record order, so a failure
+ * is the last thing hidden; the note says how many are left out and how they were chosen.
+ */
+export function shownChecks<T extends { pass?: unknown }>(checks: T[], max: number): { shown: T[]; note: string | null } {
+  if (checks.length <= max) return { shown: checks, note: null };
+  const failing = checks.filter((c) => c.pass !== true);
+  const shown = [...failing, ...checks.filter((c) => c.pass === true)].slice(0, max);
+  const hiddenFailing = Math.max(0, failing.length - max);
+  return { shown, note: `truncated: showing ${max} of ${checks.length} checks, failing checks first (${failing.length} failing${hiddenFailing > 0 ? `, ${hiddenFailing} of them not shown` : ', all shown'}); ${checks.length - max} more checks not shown` };
+}
 
 export function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
@@ -110,22 +133,25 @@ ${prov}
 export interface AgentFile { rel: string; text: string | null; note: string | null }
 export interface ReplayRef { scenario: string; href: string | null }
 
-export function runPage(ctx: PageContext, run: RunEntry, taskSlug: string, files: AgentFile[], filesNote: string | null, replays: ReplayRef[]): string {
+export function runPage(ctx: PageContext, run: RunEntry, taskSlug: string, files: AgentFile[], filesNote: string | null, replays: ReplayRef[], caps: PageCaps = PAGE_CAPS): string {
   const r: ResultRecord = run.record;
   const checks = run.checks;
   const stages = STAGES.map((s) => {
     const st = r.grade.stages[s];
-    return `<tr><th scope="row">${s}</th><td>${esc(st.status)}</td><td>${st.failures.length === 0 ? '<span class="none">none</span>' : `<ul>${st.failures.slice(0, 200).map((f) => `<li>${t(f)}</li>`).join('')}${st.failures.length > 200 ? `<li>[truncated: ${st.failures.length - 200} more failures]</li>` : ''}</ul>`}</td></tr>`;
+    return `<tr><th scope="row">${s}</th><td>${esc(st.status)}</td><td>${st.failures.length === 0 ? '<span class="none">none</span>' : `<ul>${st.failures.slice(0, caps.failures).map((f) => `<li>${t(f)}</li>`).join('')}${st.failures.length > caps.failures ? `<li class="note">[truncated: showing ${caps.failures} of ${st.failures.length} failures; ${st.failures.length - caps.failures} more not shown]</li>` : ''}</ul>`}</td></tr>`;
   }).join('\n');
-  const scen = r.grade.scenarios.slice(0, 200).map((s) => {
-    const rows = s.checks.slice(0, 500).map((c) => `<tr><th scope="row">${t(String(c.check))}</th><td>${c.pass ? 'pass' : 'fail'}</td><td><pre>${t(JSON.stringify(c.observed ?? null, null, 1))}</pre></td><td><pre>${t(JSON.stringify(c.expected ?? null, null, 1))}</pre></td></tr>`).join('\n');
+  const scenarios = r.grade.scenarios;
+  const scenNote = scenarios.length > caps.scenarios ? `<p class="note">truncated: showing ${caps.scenarios} of ${scenarios.length} scenarios; ${scenarios.length - caps.scenarios} more not shown. The behaviour check count above covers every scenario.</p>\n` : '';
+  const scen = scenNote + scenarios.slice(0, caps.scenarios).map((s) => {
+    const { shown, note } = shownChecks(s.checks, caps.checks);
+    const rows = shown.map((c) => `<tr><th scope="row">${t(String(c.check))}</th><td>${c.pass ? 'pass' : 'fail'}</td><td><pre>${t(JSON.stringify(c.observed ?? null, null, 1))}</pre></td><td><pre>${t(JSON.stringify(c.expected ?? null, null, 1))}</pre></td></tr>`).join('\n');
     return `<div class="scroll"><table>
 ${caption(ctx, `Scenario ${bound(String(s.scenario), 200)}: ${s.status}, ${s.pass ? 'pass' : 'fail'}`)}
 <thead><tr><th scope="col">Check</th><th scope="col">Result</th><th scope="col">Observed</th><th scope="col">Expected</th></tr></thead>
 <tbody>
 ${rows}
 </tbody>
-</table></div>`;
+</table></div>${note === null ? '' : `\n<p class="note">${esc(note)}</p>`}`;
   }).join('\n');
   const replayHtml = replays.length === 0 || replays.every((x) => x.href === null)
     ? '<p>Replay: not available yet</p>'

@@ -6,11 +6,12 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFi
 import { basename, dirname, join } from 'node:path';
 import { kindOf, readDirBounded, walkTree } from '../grader/tree.ts';
 import { compareStrings } from '../grader/util.ts';
+import { canonical } from '../outputs.ts';
 import { contains } from '../paths.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../result.ts';
-import { realish, REPO_ROOT } from '../runner/workdir.ts';
+import { REPO_ROOT } from '../runner/workdir.ts';
 import { behaviourChecks, configKey, flagsOf, gateReasons, outcomeOf, siteData, type RunEntry } from './model.ts';
-import { indexPage, runPage, STYLE, taskPage, type AgentFile, type ReplayRef } from './render.ts';
+import { indexPage, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, STYLE, taskPage, type AgentFile, type PageCaps, type ReplayRef } from './render.ts';
 import { parseViewerPath, replayable, replayLink } from './viewer.ts';
 
 export const MARKER = '.ugas-benchmark-site';
@@ -48,11 +49,13 @@ export const MAX_RUN_ARCHIVE_BYTES = 64 * 1024 * 1024 * 1024;
 export interface SiteLimits {
   recordBytes: number; replayBytes: number; collectionEntries: number; collectionDepth: number; records: number;
   runArchiveEntries: number; runArchiveBytes: number; embedFileBytes: number; embedRunBytes: number; embedFiles: number;
+  pageScenarios: number; pageChecks: number; pageFailures: number;
 }
 export const LIMITS: SiteLimits = {
   recordBytes: MAX_RECORD_BYTES, replayBytes: MAX_REPLAY_BYTES, collectionEntries: MAX_COLLECTION_ENTRIES, collectionDepth: MAX_COLLECTION_DEPTH,
   records: MAX_RECORDS, runArchiveEntries: MAX_RUN_ARCHIVE_ENTRIES, runArchiveBytes: MAX_RUN_ARCHIVE_BYTES,
   embedFileBytes: MAX_EMBED_FILE, embedRunBytes: MAX_EMBED_RUN, embedFiles: MAX_EMBED_FILES,
+  pageScenarios: MAX_PAGE_SCENARIOS, pageChecks: MAX_PAGE_CHECKS, pageFailures: MAX_STAGE_FAILURES,
 };
 /** Most bytes of a task's task.json or brief.md read; both are short files of this repository. */
 const MAX_TASK_FILE_BYTES = 1 << 20;
@@ -65,10 +68,56 @@ export class SiteError extends Error {}
 
 export interface BuildOptions { results: string; out: string; preview: boolean; viewer: string | null; tasksDir?: string; limits?: Partial<SiteLimits> }
 
-/** A name safe as a file name and URL segment, unique per input through a short digest. */
-export function slug(s: string): string {
+/** Hex digits of the digest a slug carries; a group of inputs whose short slugs collide all get the whole digest. */
+const SLUG_DIGEST = 8;
+const SLUG_DIGEST_FULL = 64;
+
+/** A name safe as a file name and URL segment: lower case letters, digits and `-`, ending in `digits` hex digits of the input's digest. */
+export function slug(s: string, digits: number = SLUG_DIGEST): string {
   const base = s.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'x';
-  return `${base}-${createHash('sha256').update(s).digest('hex').slice(0, 8)}`;
+  return `${base}-${createHash('sha256').update(s).digest('hex').slice(0, digits)}`;
+}
+
+/** A comparison key under which two names are one file on a case-insensitive or normalising file system. */
+export const foldName = (p: string) => p.normalize('NFC').toLowerCase();
+
+/**
+ * A slug for each distinct input, no two the same under `foldName`. Depends only on the set of inputs,
+ * never on their order: every input whose short slug collides with another's gets the whole digest,
+ * repeated until no collision is left. Two inputs with the same whole digest cannot be told apart and throw.
+ */
+export function slugs(inputs: Iterable<string>): Map<string, string> {
+  const all = [...new Set(inputs)].sort(compareStrings);
+  const digits = new Map(all.map((s) => [s, SLUG_DIGEST]));
+  for (;;) {
+    const groups = new Map<string, string[]>();
+    for (const s of all) { const k = foldName(slug(s, digits.get(s)!)); groups.set(k, [...(groups.get(k) ?? []), s]); }
+    const clashing = [...groups.values()].filter((g) => g.length > 1).flat();
+    if (clashing.length === 0) return new Map(all.map((s) => [s, slug(s, digits.get(s)!)]));
+    const stuck = clashing.filter((s) => digits.get(s) === SLUG_DIGEST_FULL);
+    if (stuck.length > 0) throw new Error(`internal error: ${stuck.map((s) => JSON.stringify(s)).join(' and ')} map to the same file name`);
+    for (const s of clashing) digits.set(s, SLUG_DIGEST_FULL);
+  }
+}
+
+/**
+ * The site's output files by relative path. A second file at a path already taken, compared under
+ * `foldName`, is an internal error naming both sources: no two inputs ever share one output file.
+ */
+export class SiteFiles {
+  readonly text = new Map<string, string>();
+  private readonly owner = new Map<string, { path: string; source: string }>();
+  /** Reserve `path` for `source` without content (a replay JSON written at publish time). */
+  claim(path: string, source: string): void {
+    const k = foldName(path);
+    const had = this.owner.get(k);
+    if (had !== undefined) throw new Error(`internal error: ${source} and ${had.source} would both write ${had.path === path ? path : `${had.path} and ${path} (one file on a case-insensitive file system)`}`);
+    this.owner.set(k, { path, source });
+  }
+  set(path: string, text: string, source: string): void {
+    this.claim(path, source);
+    this.text.set(path, text);
+  }
 }
 
 /** Read at most `max` bytes of a regular file without following a symlink at its last component. `size` is the opened file's size. */
@@ -154,7 +203,9 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
   const bad: string[] = [];
   const refused: string[] = [];
   const out: Loaded[] = [];
-  for (const { rel, recordKind } of findRuns(root, lim)) {
+  const runs = findRuns(root, lim);
+  const runSlugs = slugs(runs.map((x) => x.rel));
+  for (const { rel, recordKind } of runs) {
     const recordRel = rel === '.' ? 'record.json' : `${rel}/record.json`;
     const path = join(root, recordRel);
     if (recordKind !== 'file') { bad.push(`${recordRel}: not a regular file (a symlink is never followed)`); continue; }
@@ -174,7 +225,7 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     const r = record as ResultRecord;
     const why = gateReasons(r);
     if (why.length > 0 && !opts.preview) { refused.push(`${recordRel}: ${why.join(', ')}`); continue; }
-    const runSlug = slug(rel);
+    const runSlug = runSlugs.get(rel)!;
     const replays: ReplayOut[] = [];
     const refs: ReplayRef[] = [];
     let tooBig: string | null = null;
@@ -195,7 +246,8 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     }
     const files = agentFiles(root, rel, archive, lim);
     const full: RunEntry = { rel, slug: runSlug, record: r, checks: behaviourChecks(r), outcome: outcomeOf(r), config: configKey(r), flags: flagsOf(r) };
-    const page = runPage({ preview: opts.preview, depth: 1 }, full, slug(r.task), files.files, files.filesNote, refs);
+    const caps: PageCaps = { scenarios: lim.pageScenarios, checks: lim.pageChecks, failures: lim.pageFailures };
+    const page = runPage({ preview: opts.preview, depth: 1 }, full, taskSlug(r.task), files.files, files.filesNote, refs, caps);
     out.push({ run: { ...full, record: summarise(r) }, page, record: { path, rel: recordRel, sha256: sha256(read.bytes), replays } });
   }
   if (bad.length > 0) throw new SiteError(`not valid result records, nothing written:\n${bad.map((b) => `  ${b}`).join('\n')}`);
@@ -240,7 +292,7 @@ export function gate(runs: RunEntry[]): string[] {
 
 /** The public brief and title of a task, read from the repository's task folder; never anything else in it. */
 function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title: string | null; brief: string | null; note: string | null } {
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) return { title: null, brief: null, note: 'The task id is not a task folder name.' };
+  if (!PLAIN_TASK.test(id)) return { title: null, brief: null, note: 'The task id is not a task folder name.' };
   const dir = join(tasksDir, id);
   if (kindOf(dir)?.kind !== 'dir') return { title: null, brief: null, note: 'No such task in this checkout.' };
   let title: string | null = null;
@@ -253,24 +305,39 @@ function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title:
   return { title, brief, note };
 }
 
-/** The site's files by relative path, rendered in memory; replay JSON is written later, record by record. */
+/** A task id that is a task folder name: lower case letters, digits and `-`. */
+const PLAIN_TASK = /^[a-z0-9][a-z0-9-]*$/;
+
+/**
+ * The file name of a task's page, collision-free by construction: a plain task id is its own name
+ * (task ids are unique, and already lower case); any other id gets `_` (never in a plain id) and the
+ * whole digest. A run page needs it before every record is read, so it depends on the id alone.
+ */
+export function taskSlug(id: string): string {
+  return PLAIN_TASK.test(id) ? id : `_${slug(id, SLUG_DIGEST_FULL)}`;
+}
+
+/** The site's files by relative path, rendered in memory; replay JSON paths are claimed here and written later, record by record. */
 export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string }): Map<string, string> {
-  const files = new Map<string, string>();
+  const files = new SiteFiles();
   const runs = loaded.map((l) => l.run);
   const data = siteData(runs, opts.preview);
-  const taskSlugs = new Map(data.tasks.map((t) => [t, slug(t)]));
+  const taskSlugs = new Map(data.tasks.map((t) => [t, taskSlug(t)]));
   const bySlug = new Map(runs.map((r) => [r.slug, r]));
-  files.set(MARKER, MARKER_TEXT);
-  files.set('style.css', STYLE);
-  files.set('data.json', stableStringify(data));
-  files.set('index.html', indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs));
-  for (const l of loaded) files.set(`runs/${l.run.slug}.html`, l.page);
+  files.set(MARKER, MARKER_TEXT, 'the marker');
+  files.set('style.css', STYLE, 'the style sheet');
+  files.set('data.json', stableStringify(data), 'the site data');
+  files.set('index.html', indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs), 'the index page');
+  for (const l of loaded) {
+    files.set(`runs/${l.run.slug}.html`, l.page, `run ${l.run.rel}`);
+    for (const r of l.record.replays) files.claim(r.path, `run ${l.run.rel} scenario ${r.index}`);
+  }
   for (const task of data.tasks) {
     const shas = new Set(runs.filter((r) => r.record.task === task).flatMap((r) => (r.record.run.brief_sha256 ? [r.record.run.brief_sha256] : [])));
     const info = taskInfo(opts.tasksDir, task, shas);
-    files.set(`tasks/${taskSlugs.get(task)}.html`, taskPage({ preview: opts.preview, depth: 1 }, task, info.title, info.brief, info.note));
+    files.set(`tasks/${taskSlugs.get(task)}.html`, taskPage({ preview: opts.preview, depth: 1 }, task, info.title, info.brief, info.note), `task ${task}`);
   }
-  return files;
+  return files.text;
 }
 
 type OutState = { kind: 'missing' } | { kind: 'empty' } | { kind: 'ours' };
@@ -280,7 +347,7 @@ export function checkOut(out: string, results: string, tasksDir: string): OutSta
   if (contains(results, out)) throw new SiteError('--out must not be inside --results');
   if (contains(out, results)) throw new SiteError('--out must not hold --results');
   if (contains(tasksDir, out)) throw new SiteError('--out must not be inside a task directory');
-  const repo = realish(REPO_ROOT);
+  const repo = canonical(REPO_ROOT).path;
   if (out === repo || contains(out, repo)) throw new SiteError('--out must not be the repository or hold it');
   for (const d of TRACKED_DIRS) if (contains(join(repo, d), out)) throw new SiteError(`--out must not be inside the repository's ${d}/ directory`);
   let st;
@@ -335,12 +402,22 @@ export function publish(out: string, state: OutState, files: Map<string, string>
   if (kindOf(join(old, MARKER))?.kind === 'file') rmSync(old, { recursive: true });
 }
 
+/**
+ * A path given by the user, resolved once the way the kernel resolves it (`canonical`: every existing
+ * component, `..` after a symlink included, through realpath). Every check and every action uses this value.
+ */
+function userPath(flag: string, input: string): string {
+  try { return canonical(input).path; } catch (e) {
+    throw new SiteError(`${flag} ${JSON.stringify(input)}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 /** The whole build: read, check, gate, render, publish. Returns lines to print. */
 export function buildSite(opts: BuildOptions): string[] {
   const viewer = opts.viewer === null ? null : parseViewerPath(opts.viewer);
-  const results = realish(opts.results);
-  const out = realish(opts.out);
-  const tasksDir = realish(opts.tasksDir ?? join(REPO_ROOT, 'tasks'));
+  const results = userPath('--results', opts.results);
+  const out = userPath('--out', opts.out);
+  const tasksDir = userPath('tasks directory', opts.tasksDir ?? join(REPO_ROOT, 'tasks'));
   if (kindOf(results)?.kind !== 'dir') throw new SiteError('--results is not a directory');
   const state = checkOut(out, results, tasksDir);
   const loaded = loadRuns(results, { preview: opts.preview, viewer, limits: opts.limits });
