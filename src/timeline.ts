@@ -48,6 +48,11 @@ export const MAX_TIMELINE_BYTES = 2 * 1024 * 1024;
 /** Largest file whose text is followed to replay an Edit on it, and how many such files are followed. */
 const MAX_TRACKED_FILE_BYTES = 1024 * 1024;
 const MAX_TRACKED_FILES = 500;
+/**
+ * Longest string checked for credentials, in UTF-16 code units (the tracked file bound). Every string is
+ * checked whole before it is cut; one longer than this is not checked and is dropped whole, never shown in part.
+ */
+export const MAX_SCAN_CHARS = MAX_TRACKED_FILE_BYTES;
 /** Longest offset kept, in milliseconds (seven days); a time further from the first one is dropped. */
 const MAX_OFFSET_MS = 7 * 24 * 3600 * 1000;
 
@@ -80,7 +85,7 @@ export interface Timeline {
   duration_ms: number | null;
   /** Totals over the whole transcript, events left out for a limit included. */
   counts: { lines: number; unreadable_lines: number; turns: number; tool_calls: number; errors: number; denials: number; writes: number };
-  /** What a limit left out: events, previews, and strings dropped because they looked like a credential. */
+  /** What a limit left out: events, previews, and strings dropped whole because they looked like a credential or were too long to check. */
   cut: { events: number; previews: number; redacted: number };
   events: TimelineEvent[];
   previews: TimelinePreview[];
@@ -169,13 +174,19 @@ const UNKNOWN_PATH = new RegExp([
  */
 export function scrub(s: string, roots: ScrubRoots, byShape = true): { text: string | null; changed: boolean } {
   let text = s.replace(UNSAFE_CHARS, '');
-  if (CREDENTIAL.test(text) || roots.secrets.some((v) => v.length >= 8 && text.includes(v))) return { text: null, changed: true };
+  if (holdsSecret(text, roots)) return { text: null, changed: true };
   const before = text;
   for (const w of roots.workdir) text = text.replace(new RegExp(`${escapeRe(w)}(?![^\\s/"'\`<>|;:,()])`, 'g'), WORKDIR_MARK);
   for (const f of roots.forbidden) text = text.replace(new RegExp(`${escapeRe(f)}${REST}`, 'g'), '<path>');
   if (byShape) text = text.replace(UNKNOWN_PATH, (m, kept: string | undefined) => (kept === undefined ? '<path>' : m));
   text = text.replaceAll(WORKDIR_MARK, '<workdir>');
   return { text, changed: text !== before };
+}
+
+/** True when `s`, with hiding characters removed, holds a credential shape or one of the secret values. Check a value whole, before any cut. */
+function holdsSecret(s: string, roots: ScrubRoots): boolean {
+  const text = s.replace(UNSAFE_CHARS, '');
+  return CREDENTIAL.test(text) || roots.secrets.some((v) => v.length >= 8 && text.includes(v));
 }
 
 /** Where a tool's path points: `rel` inside the work directory (with `/`, `.` for the directory itself), or outside. */
@@ -269,11 +280,15 @@ export function deriveTimeline(text: string, options: DeriveOptions): Derived {
     if (last === null || d > last) last = d;
     return d;
   };
-  /** A short string for the page: one line, scrubbed, cut to `max` code points. Only its first part is read, so the work is bounded. */
+  /**
+   * A short string for the page: one line, scrubbed, cut to `max` code points. The whole value is checked
+   * before the cut, so a cut never leaves part of a credential; a value longer than MAX_SCAN_CHARS is not
+   * checked and is dropped whole. Both drops are counted in `cut.redacted`.
+   */
   const clean = (v: unknown, max: number, byShape = true): string | null => {
     if (typeof v !== 'string') return null;
-    const head = v.length > max * 8 ? `${v.slice(0, max * 8)} [cut: ${v.length - max * 8} more characters]` : v;
-    const s = scrub(head.replace(/\s+/g, ' ').trim(), roots, byShape);
+    if (v.length > MAX_SCAN_CHARS) { cut.redacted += 1; return '[not shown: too long to check]'; }
+    const s = holdsSecret(v, roots) ? { text: null } : scrub(v.replace(/\s+/g, ' ').trim(), roots, byShape);
     if (s.text === null) { cut.redacted += 1; return '[not shown: it looks like a credential]'; }
     return cutChars(s.text, max);
   };
@@ -315,15 +330,16 @@ export function deriveTimeline(text: string, options: DeriveOptions): Derived {
     if (t !== null && call.t !== null && t >= call.t) ev.duration_ms = t - call.t;
     if (status !== 'ok' || call.rel === null || after === null) return;
     if (previews.length >= MAX_TIMELINE_PREVIEWS || previewBytes >= MAX_PREVIEW_TOTAL_BYTES) { ev.preview_cut = true; cut.previews += 1; return; }
+    // The whole file is scrubbed before it is cut, so a cut never leaves part of a credential. A file too
+    // large to check is not previewed at all.
+    if (after.length > MAX_SCAN_CHARS) { ev.preview_cut = true; cut.previews += 1; return; }
     const path = clean(call.rel, MAX_PATH_CHARS, false);
-    // Only the part that can be shown is scrubbed: a character is at least one byte.
-    const head = after.length > MAX_PREVIEW_BYTES ? after.slice(0, MAX_PREVIEW_BYTES) : after;
-    const s = scrub(head, roots);
+    const s = scrub(after, roots);
     if (path === null || s.text === null) { if (s.text === null) cut.redacted += 1; ev.preview_cut = true; cut.previews += 1; return; }
     const body = cutBytes(s.text, Math.min(MAX_PREVIEW_BYTES, MAX_PREVIEW_TOTAL_BYTES - previewBytes));
     previewBytes += Buffer.byteLength(body.text);
     ev.preview = previews.length;
-    previews.push({ path, bytes: Buffer.byteLength(after), lines: after === '' ? 0 : after.split('\n').length - (after.endsWith('\n') ? 1 : 0), sha256: sha256(after), text: body.text, cut: body.cut || head !== after, scrubbed: s.changed });
+    previews.push({ path, bytes: Buffer.byteLength(after), lines: after === '' ? 0 : after.split('\n').length - (after.endsWith('\n') ? 1 : 0), sha256: sha256(after), text: body.text, cut: body.cut, scrubbed: s.changed });
   };
 
   for (const msg of parsed) {
@@ -348,9 +364,18 @@ export function deriveTimeline(text: string, options: DeriveOptions): Derived {
         if ((block.type === 'thinking' || block.type === 'redacted_thinking') && te !== null) te.thinking = true;
         if (block.type !== 'tool_use') continue;
         counts.tool_calls += 1;
-        const name = typeof block.name === 'string' && /^[A-Za-z0-9_.:-]+$/.test(block.name) ? block.name.slice(0, MAX_TOOL_CHARS) : 'unknown';
+        // The name is checked whole before it is cut; one holding a credential, or too long to check, is `unknown`.
+        const rawName = typeof block.name === 'string' && block.name.length <= MAX_SCAN_CHARS && /^[A-Za-z0-9_.:-]+$/.test(block.name) ? block.name : null;
+        const nameSecret = rawName !== null && holdsSecret(rawName, roots);
+        if (nameSecret) cut.redacted += 1;
+        const name = rawName === null || nameSecret ? 'unknown' : rawName.slice(0, MAX_TOOL_CHARS);
         const input = isObject(block.input) ? block.input : {};
-        const where = place(input[PATH_FIELD[name] ?? ''], workdir);
+        // The raw path is checked whole before it is normalised and made relative: those steps drop parts
+        // of it, which could leave a fragment of a credential the check on the relative path cannot see.
+        const rawPath = input[PATH_FIELD[name] ?? ''];
+        const pathSecret = typeof rawPath === 'string' && (rawPath.length > MAX_SCAN_CHARS || holdsSecret(rawPath, roots));
+        if (pathSecret) cut.redacted += 1;
+        const where = pathSecret ? { rel: null, outside: false } : place(rawPath, workdir);
         let after: string | null = null;
         if (where.rel !== null && name === 'Write' && typeof input.content === 'string') after = input.content;
         if (where.rel !== null && name === 'Edit' && tracked.has(where.rel)) after = applyEdit(tracked.get(where.rel)!, input);
@@ -377,7 +402,10 @@ export function deriveTimeline(text: string, options: DeriveOptions): Derived {
       settle(msg.tool_use_id, 'denied', t, undefined);
     } else if (msg.type === 'result' && !ended) {
       ended = true;
-      const outcome = typeof msg.subtype === 'string' && /^[a-z0-9_]{1,64}$/.test(msg.subtype) ? msg.subtype : 'unknown';
+      const shaped = typeof msg.subtype === 'string' && /^[a-z0-9_]{1,64}$/.test(msg.subtype);
+      const secretOutcome = shaped && holdsSecret(msg.subtype as string, roots);
+      if (secretOutcome) cut.redacted += 1;
+      const outcome = shaped && !secretOutcome ? msg.subtype as string : 'unknown';
       events.push({ kind: 'end', t_ms: t, outcome, turns: count(msg.num_turns) });
     }
   }

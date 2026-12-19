@@ -357,3 +357,81 @@ describe('writing a timeline beside the record', () => {
     expect(existsSync(join(base, 'missing', TIMELINE_FILE))).toBe(false);
   });
 });
+
+describe('a cut never publishes part of a credential', () => {
+  // Built at run time from parts: no credential-shaped literal sits in the repository.
+  const KNOWN = ['zq', 'Wx', '7p', 'Lm', 'R4'].join('').repeat(3).slice(0, 25);
+  const SHAPED = `${['gh', 'p'].join('')}_${['A1', 'b2', 'C3'].join('').repeat(6)}`;
+  const CASES: Array<[string, string, string[]]> = [['a known secret', KNOWN, [KNOWN]], ['a credential shape', SHAPED, []]];
+  /** No run of 6 characters of `secret` appears in the timeline's JSON. */
+  const noFragment = (t: Timeline, secret: string) => {
+    const json = stableStringify(t);
+    for (let i = 0; i + 6 <= secret.length; i += 1) expect(json.includes(secret.slice(i, i + 6)), `fragment at ${i}`).toBe(false);
+  };
+  /** `secret` starting 12 characters before `at`, after a space so a shape's word boundary holds. */
+  const straddle = (at: number, secret: string) => `${'a'.repeat(at - 13)} ${secret}`;
+
+  for (const [what, secret, secrets] of CASES) {
+    it(`drops a preview whose ${what} straddles the per-file cut`, () => {
+      const w = id();
+      const t = derive([init(), use(1, 'm1', 'Write', { file_path: 'ugas/a.yaml', content: `${straddle(MAX_PREVIEW_BYTES, secret)}\nmore\n` }, w), res(2, w), end(3)], WORK, [HOME], secrets);
+      noFragment(t, secret);
+      expect(t.cut.redacted).toBeGreaterThanOrEqual(1);
+      expect(t.previews).toHaveLength(0);
+    });
+
+    it(`drops a preview whose ${what} straddles the per-run preview budget`, () => {
+      const lines: unknown[] = [init()];
+      const write = (path: string, content: string) => { const w = id(); lines.push(use(1, 'm1', 'Write', { file_path: path, content }, w), res(2, w)); };
+      write('ugas/first.yaml', 'b'.repeat(4000));
+      for (let i = 0; i < 31; i += 1) write(`ugas/f${i}.yaml`, 'b'.repeat(MAX_PREVIEW_BYTES));
+      const left = MAX_PREVIEW_TOTAL_BYTES - 4000 - 31 * MAX_PREVIEW_BYTES;
+      write('ugas/last.yaml', `${straddle(left, secret)}\n`);
+      lines.push(end(3));
+      const t = derive(lines, WORK, [HOME], secrets);
+      noFragment(t, secret);
+      expect(t.cut.redacted).toBeGreaterThanOrEqual(1);
+    });
+
+    it(`drops a detail whose ${what} straddles the detail cut, also after a path shrinks the text`, () => {
+      const [a, b] = [id(), id()];
+      const t = derive([
+        init(),
+        use(1, 'm1', 'Bash', { command: straddle(MAX_DETAIL_CHARS, secret) }, a),
+        use(2, 'm2', 'Bash', { command: `/Users/${'y'.repeat(1900)} ${secret} tail` }, b),
+        end(3),
+      ], WORK, [HOME], secrets);
+      noFragment(t, secret);
+      expect(t.cut.redacted).toBe(2);
+    });
+
+    it(`drops a path whose ${what} straddles the path cut, or sits in a segment normalising removes`, () => {
+      const [a, b] = [id(), id()];
+      const t = derive([
+        init(),
+        use(1, 'm1', 'Read', { file_path: `ugas/${'d'.repeat(240 - 18)}/${secret}.yaml` }, a),
+        use(2, 'm2', 'Read', { file_path: `ugas/${secret}/../a.yaml` }, b),
+        end(3),
+      ], WORK, [HOME], secrets);
+      noFragment(t, secret);
+      expect(t.cut.redacted).toBe(2);
+    });
+
+    it(`drops a tool name whose ${what} straddles the name cut`, () => {
+      const t = derive([init(), use(1, 'm1', `${'x'.repeat(51)}.${secret}`, {}, id()), end(3)], WORK, [HOME], secrets);
+      noFragment(t, secret);
+      expect(tools(t)[0].tool).toBe('unknown');
+      expect(t.cut.redacted).toBe(1);
+    });
+  }
+
+  it('drops a detail or a preview too long to check, whole, and counts it', () => {
+    const w = id();
+    const big = 'c'.repeat(1024 * 1024 + 1);
+    const t = derive([init(), use(1, 'm1', 'Bash', { command: big }, id()), use(2, 'm2', 'Write', { file_path: 'ugas/big.yaml', content: big }, w), res(3, w), end(4)]);
+    expect(tools(t)[0].detail).toBe('[not shown: too long to check]');
+    expect(t.cut.redacted).toBe(1);
+    expect(t.previews).toHaveLength(0);
+    expect(tools(t)[1].preview_cut).toBe(true);
+  });
+});
