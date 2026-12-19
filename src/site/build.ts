@@ -4,27 +4,66 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { kindOf, MAX_FILE_BYTES, readDirBounded, walkTree } from '../grader/tree.ts';
+import { kindOf, readDirBounded, walkTree } from '../grader/tree.ts';
 import { compareStrings } from '../grader/util.ts';
 import { contains } from '../paths.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../result.ts';
 import { realish, REPO_ROOT } from '../runner/workdir.ts';
-import { configKey, flagsOf, gateReasons, outcomeOf, siteData, type RunEntry } from './model.ts';
+import { behaviourChecks, configKey, flagsOf, gateReasons, outcomeOf, siteData, type RunEntry } from './model.ts';
 import { indexPage, runPage, STYLE, taskPage, type AgentFile, type ReplayRef } from './render.ts';
 import { parseViewerPath, replayable, replayLink } from './viewer.ts';
 
 export const MARKER = '.ugas-benchmark-site';
 export const MARKER_TEXT = 'Written by pnpm bench:site. This directory is rebuilt as a whole.\n';
-/** Largest agent-written file embedded whole, and the most embedded per run. */
+/** Largest agent-written file embedded whole; a longer one is cut with a note. Presentation only. */
 export const MAX_EMBED_FILE = 64 * 1024;
+/** Most bytes of agent files embedded in one run page; later files say so. Presentation only. */
 export const MAX_EMBED_RUN = 256 * 1024;
+/** Most archived entries listed on one run page; the rest is counted in a note. Presentation only. */
 export const MAX_EMBED_FILES = 200;
+/**
+ * Largest record.json read. A record holds every scenario's whole runtime trace, and the trace grows
+ * with the agent's tick and effect periods: the poison-dot reference at a 0.005 s period gives about
+ * 6.2 MB. 64 MiB is ten times that, and one parsed record of that size still fits the heap.
+ */
+export const MAX_RECORD_BYTES = 64 * 1024 * 1024;
+/** Largest replay JSON written for one scenario. It is a part of one record, so a record's limit bounds it too. */
+export const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
+/**
+ * Most directory entries read to find records in the whole collection. Run archives are not counted
+ * here (see MAX_RUN_ARCHIVE_ENTRIES): a run directory holds a handful of files, a batch adds a summary,
+ * so this leaves room for many times MAX_RECORDS runs.
+ */
+export const MAX_COLLECTION_ENTRIES = 200_000;
+/** Deepest directory level searched for records: a batch nests runs as `<batch>/<task>/<n>/`. */
+export const MAX_COLLECTION_DEPTH = 16;
+/** Most records in one site. Each one's summary and run page stay in memory until the site is written. */
+export const MAX_RECORDS = 5_000;
+/** Most entries listed in one run's archive (`<run>/ugas/`). The runner archives at most 10,000 entries a run. */
+export const MAX_RUN_ARCHIVE_ENTRIES = 20_000;
+/** Most bytes in one run's archive by listed size. The runner archives at most 10,000 files of at most 4 MiB, about 39 GiB. */
+export const MAX_RUN_ARCHIVE_BYTES = 64 * 1024 * 1024 * 1024;
+
+/** Every limit of the builder; tests pass small ones. */
+export interface SiteLimits {
+  recordBytes: number; replayBytes: number; collectionEntries: number; collectionDepth: number; records: number;
+  runArchiveEntries: number; runArchiveBytes: number; embedFileBytes: number; embedRunBytes: number; embedFiles: number;
+}
+export const LIMITS: SiteLimits = {
+  recordBytes: MAX_RECORD_BYTES, replayBytes: MAX_REPLAY_BYTES, collectionEntries: MAX_COLLECTION_ENTRIES, collectionDepth: MAX_COLLECTION_DEPTH,
+  records: MAX_RECORDS, runArchiveEntries: MAX_RUN_ARCHIVE_ENTRIES, runArchiveBytes: MAX_RUN_ARCHIVE_BYTES,
+  embedFileBytes: MAX_EMBED_FILE, embedRunBytes: MAX_EMBED_RUN, embedFiles: MAX_EMBED_FILES,
+};
+/** Most bytes of a task's task.json or brief.md read; both are short files of this repository. */
+const MAX_TASK_FILE_BYTES = 1 << 20;
+/** Most entries read in an existing --out to see whether it is empty. */
+const MAX_OUT_PROBE_ENTRIES = 1000;
 /** Directories of the repository whose tracked files a build must never land in. */
 export const TRACKED_DIRS = ['.changeset', '.github', 'python', 'sandbox', 'schemas', 'skills', 'src', 'tasks', 'test'];
 
 export class SiteError extends Error {}
 
-export interface BuildOptions { results: string; out: string; preview: boolean; viewer: string | null; tasksDir?: string }
+export interface BuildOptions { results: string; out: string; preview: boolean; viewer: string | null; tasksDir?: string; limits?: Partial<SiteLimits> }
 
 /** A name safe as a file name and URL segment, unique per input through a short digest. */
 export function slug(s: string): string {
@@ -32,9 +71,9 @@ export function slug(s: string): string {
   return `${base}-${createHash('sha256').update(s).digest('hex').slice(0, 8)}`;
 }
 
-/** Read at most `max` bytes of a regular file without following a symlink at its last component. */
+/** Read at most `max` bytes of a regular file without following a symlink at its last component. `size` is the opened file's size. */
 function readBounded(path: string, max: number): { bytes: Buffer; size: number } {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new SiteError('not a regular file');
@@ -48,50 +87,138 @@ function readBounded(path: string, max: number): { bytes: Buffer; size: number }
 }
 
 const STRICT = new TextDecoder('utf-8', { fatal: true });
+const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
-interface Loaded { run: RunEntry; files: AgentFile[]; filesNote: string | null }
+/** A scenario's replay JSON, written from the record file again at publish time, record by record. */
+interface ReplayOut { path: string; index: number }
+/** One run as kept in memory: its summary, its rendered page and where its replay JSON comes from. */
+export interface Loaded { run: RunEntry; page: string; record: { path: string; rel: string; sha256: string; replays: ReplayOut[] } }
 
-/** Every `record.json` under `root` (canonical), validated. Throws a SiteError naming each bad file. */
-export function loadRuns(root: string): Loaded[] {
-  const tree = walkTree(root);
-  if (tree.truncated || tree.problems.length > 0) throw new SiteError(`--results: cannot read the whole directory: ${tree.problems.join('; ')}`);
+/**
+ * The run directories under `root` (canonical): every directory holding a `record.json`. A run
+ * directory is not searched further, so its archive is never counted here and an agent-written
+ * `record.json` inside it is never taken for a run. Symlinks are listed, never followed.
+ */
+function findRuns(root: string, lim: SiteLimits): Array<{ rel: string; recordKind: string }> {
+  const runs: Array<{ rel: string; recordKind: string }> = [];
+  const queue: Array<{ rel: string; depth: number }> = [{ rel: '', depth: 0 }];
+  let seen = 0;
+  while (queue.length > 0) {
+    const { rel, depth } = queue.shift()!;
+    let read;
+    try { read = readDirBounded(rel ? join(root, rel) : root, lim.collectionEntries - seen); } catch (e) {
+      throw new SiteError(`--results: ${rel || '.'}/ cannot be read (${(e as NodeJS.ErrnoException).code ?? 'error'}); nothing written`);
+    }
+    if (read.over) throw new SiteError(`--results: more than ${lim.collectionEntries} entries searched for records (limit MAX_COLLECTION_ENTRIES, reached in ${rel || '.'}/); nothing written`);
+    seen += read.names.length;
+    if (read.names.includes('record.json')) {
+      if (runs.length >= lim.records) throw new SiteError(`--results: more than ${lim.records} records (limit MAX_RECORDS, reached at ${rel || '.'}/record.json); nothing written`);
+      runs.push({ rel: rel || '.', recordKind: kindOf(join(root, rel, 'record.json'))?.kind ?? 'missing' });
+      continue;
+    }
+    for (const name of read.names) {
+      const childRel = rel ? `${rel}/${name}` : name;
+      if (kindOf(join(root, childRel))?.kind !== 'dir') continue;
+      if (depth + 1 > lim.collectionDepth) throw new SiteError(`--results: ${childRel}/ is deeper than ${lim.collectionDepth} levels (limit MAX_COLLECTION_DEPTH); nothing written`);
+      queue.push({ rel: childRel, depth: depth + 1 });
+    }
+  }
+  return runs.sort((a, b) => compareStrings(a.rel, b.rel));
+}
+
+/** The archived output under `<run>/ugas/`, listed within the per-run limits; throws a SiteError naming the run on a refusal. */
+function listArchive(root: string, rel: string, lim: SiteLimits): Array<{ rel: string; kind: string; size: number }> {
+  const dir = rel === '.' ? join(root, 'ugas') : join(root, rel, 'ugas');
+  if (kindOf(dir)?.kind !== 'dir') return [];
+  const tree = walkTree(dir, lim.runArchiveEntries);
+  if (tree.truncated) throw new SiteError(`${rel}/ugas: more than ${lim.runArchiveEntries} entries (limit MAX_RUN_ARCHIVE_ENTRIES)`);
+  if (tree.problems.length > 0) throw new SiteError(`${rel}/ugas: cannot be read whole: ${tree.problems.join('; ')}`);
+  const bytes = tree.entries.reduce((n, e) => n + (e.kind === 'file' ? e.size : 0), 0);
+  if (bytes > lim.runArchiveBytes) throw new SiteError(`${rel}/ugas: ${bytes} bytes, more than ${lim.runArchiveBytes} (limit MAX_RUN_ARCHIVE_BYTES)`);
+  return tree.entries;
+}
+
+/** A record with each scenario cut to what the pages show: no trace, replay or runtime data. */
+function summarise(r: ResultRecord): ResultRecord {
+  const scenarios = r.grade.scenarios.map((s) => ({ scenario: s.scenario, status: s.status, pass: s.pass, checks: s.checks }));
+  return { ...r, grade: { ...r.grade, scenarios } };
+}
+
+/**
+ * Every run under `root` (canonical), validated and checked against the limits, each rendered to its
+ * page as it is read so that only summaries stay in memory. Without `preview`, a record the publishing
+ * gate refuses is named and not rendered. Throws a SiteError naming each bad run.
+ */
+export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; limits?: Partial<SiteLimits> }): Loaded[] {
+  const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   const bad: string[] = [];
+  const refused: string[] = [];
   const out: Loaded[] = [];
-  const recordFiles = tree.entries.filter((e) => e.rel === 'record.json' || e.rel.endsWith('/record.json'));
-  for (const e of recordFiles) {
-    if (e.kind !== 'file') { bad.push(`${e.rel}: not a regular file (a symlink is never followed)`); continue; }
-    if (e.size > MAX_FILE_BYTES) { bad.push(`${e.rel}: larger than ${MAX_FILE_BYTES} bytes`); continue; }
+  for (const { rel, recordKind } of findRuns(root, lim)) {
+    const recordRel = rel === '.' ? 'record.json' : `${rel}/record.json`;
+    const path = join(root, recordRel);
+    if (recordKind !== 'file') { bad.push(`${recordRel}: not a regular file (a symlink is never followed)`); continue; }
+    let read;
+    try { read = readBounded(path, lim.recordBytes); } catch (err) {
+      bad.push(`${recordRel}: cannot be read (${err instanceof SiteError ? err.message : (err as NodeJS.ErrnoException).code ?? 'error'})`); continue;
+    }
+    if (read.size > lim.recordBytes) { bad.push(`${recordRel}: ${read.size} bytes, more than ${lim.recordBytes} (limit MAX_RECORD_BYTES)`); continue; }
     let record: unknown;
-    try { record = JSON.parse(STRICT.decode(readBounded(join(root, e.rel), MAX_FILE_BYTES).bytes)); } catch (err) {
-      bad.push(`${e.rel}: not a JSON file (${err instanceof SiteError ? err.message : 'cannot be parsed'})`); continue;
+    try { record = JSON.parse(STRICT.decode(read.bytes)); } catch {
+      bad.push(`${recordRel}: not a JSON file (cannot be parsed)`); continue;
     }
     if (!validateResult(record)) {
-      bad.push(`${e.rel}: not a valid result record: ${(validateResult.errors ?? []).slice(0, 3).map((x) => `${x.instancePath || '/'} ${x.message}`).join('; ')}`);
+      bad.push(`${recordRel}: not a valid result record: ${(validateResult.errors ?? []).slice(0, 3).map((x) => `${x.instancePath || '/'} ${x.message}`).join('; ')}`);
       continue;
     }
     const r = record as ResultRecord;
-    const rel = e.rel === 'record.json' ? '.' : e.rel.slice(0, -'/record.json'.length);
-    const files = agentFiles(root, rel, tree.entries);
-    out.push({ run: { rel, slug: slug(rel), record: r, outcome: outcomeOf(r), config: configKey(r), flags: flagsOf(r) }, ...files });
+    const why = gateReasons(r);
+    if (why.length > 0 && !opts.preview) { refused.push(`${recordRel}: ${why.join(', ')}`); continue; }
+    const runSlug = slug(rel);
+    const replays: ReplayOut[] = [];
+    const refs: ReplayRef[] = [];
+    let tooBig: string | null = null;
+    r.grade.scenarios.forEach((s, i) => {
+      const name = String(s.scenario);
+      if (opts.viewer === null || !replayable(s)) { refs.push({ scenario: name, href: null }); return; }
+      const jsonPath = `replays/${runSlug}/${String(i).padStart(3, '0')}-${slug(name)}.json`;
+      const size = Buffer.byteLength(stableStringify(s));
+      if (size > lim.replayBytes && tooBig === null) tooBig = `${recordRel}: scenario ${i} replay JSON is ${size} bytes, more than ${lim.replayBytes} (limit MAX_REPLAY_BYTES)`;
+      replays.push({ path: jsonPath, index: i });
+      refs.push({ scenario: name, href: replayLink(opts.viewer, jsonPath, 1) });
+    });
+    if (tooBig !== null) { bad.push(tooBig); continue; }
+    let archive;
+    try { archive = listArchive(root, rel, lim); } catch (err) {
+      if (!(err instanceof SiteError)) throw err;
+      bad.push(err.message); continue;
+    }
+    const files = agentFiles(root, rel, archive, lim);
+    const full: RunEntry = { rel, slug: runSlug, record: r, checks: behaviourChecks(r), outcome: outcomeOf(r), config: configKey(r), flags: flagsOf(r) };
+    const page = runPage({ preview: opts.preview, depth: 1 }, full, slug(r.task), files.files, files.filesNote, refs);
+    out.push({ run: { ...full, record: summarise(r) }, page, record: { path, rel: recordRel, sha256: sha256(read.bytes), replays } });
   }
   if (bad.length > 0) throw new SiteError(`not valid result records, nothing written:\n${bad.map((b) => `  ${b}`).join('\n')}`);
+  if (refused.length > 0) {
+    throw new SiteError(`refused to build a publishable site, nothing written; these records cannot be published (use --preview for a marked preview):\n${refused.map((x) => `  ${x}`).join('\n')}`);
+  }
   if (out.length === 0) throw new SiteError('--results holds no record.json; nothing written');
-  return out.sort((a, b) => compareStrings(a.run.rel, b.run.rel));
+  return out;
 }
 
-/** The archived output under `<run>/ugas/`, from the listing already taken (no symlink in it is followed), bounded. */
-function agentFiles(root: string, rel: string, entries: Array<{ rel: string; kind: string; size: number }>): { files: AgentFile[]; filesNote: string | null } {
-  const prefix = rel === '.' ? 'ugas/' : `${rel}/ugas/`;
-  const mine = entries.filter((e) => e.rel.startsWith(prefix) && e.kind !== 'dir');
+/** The archived output of one run, from the listing already taken (no symlink in it is followed), bounded for the page. */
+function agentFiles(root: string, rel: string, entries: Array<{ rel: string; kind: string; size: number }>, lim: SiteLimits): { files: AgentFile[]; filesNote: string | null } {
+  const base = rel === '.' ? join(root, 'ugas') : join(root, rel, 'ugas');
+  const mine = entries.filter((e) => e.kind !== 'dir');
   const files: AgentFile[] = [];
   let used = 0;
-  for (const e of mine.slice(0, MAX_EMBED_FILES)) {
-    const name = e.rel.slice(prefix.length);
+  for (const e of mine.slice(0, lim.embedFiles)) {
+    const name = e.rel;
     if (e.kind !== 'file') { files.push({ rel: name, text: null, note: `${e.kind === 'symlink' ? 'symlink' : 'special file'}, not shown` }); continue; }
-    const room = Math.min(MAX_EMBED_FILE, MAX_EMBED_RUN - used);
+    const room = Math.min(lim.embedFileBytes, lim.embedRunBytes - used);
     if (room <= 0) { files.push({ rel: name, text: null, note: 'not shown: this page already embeds the most it holds' }); continue; }
     try {
-      const { bytes, size } = readBounded(join(root, e.rel), room);
+      const { bytes, size } = readBounded(join(base, e.rel), room);
       let text: string;
       if (size <= room) {
         try { text = STRICT.decode(bytes); } catch { files.push({ rel: name, text: null, note: 'not UTF-8 text, not shown' }); continue; }
@@ -102,7 +229,7 @@ function agentFiles(root: string, rel: string, entries: Array<{ rel: string; kin
       files.push({ rel: name, text: null, note: 'cannot be read, not shown' });
     }
   }
-  const filesNote = mine.length > MAX_EMBED_FILES ? `truncated: showing ${MAX_EMBED_FILES} of ${mine.length} entries` : null;
+  const filesNote = mine.length > lim.embedFiles ? `truncated: showing ${lim.embedFiles} of ${mine.length} entries` : null;
   return { files, filesNote };
 }
 
@@ -118,16 +245,16 @@ function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title:
   if (kindOf(dir)?.kind !== 'dir') return { title: null, brief: null, note: 'No such task in this checkout.' };
   let title: string | null = null;
   let brief: string | null = null;
-  try { const tj = JSON.parse(STRICT.decode(readBounded(join(dir, 'task.json'), 1 << 20).bytes)); if (typeof tj?.title === 'string') title = tj.title; } catch { /* the title is optional on the page */ }
+  try { const tj = JSON.parse(STRICT.decode(readBounded(join(dir, 'task.json'), MAX_TASK_FILE_BYTES).bytes)); if (typeof tj?.title === 'string') title = tj.title; } catch { /* the title is optional on the page */ }
   let bytes: Buffer | null = null;
-  try { bytes = readBounded(join(dir, 'brief.md'), 1 << 20).bytes; brief = STRICT.decode(bytes); } catch { return { title, brief: null, note: 'brief.md cannot be read.' }; }
+  try { bytes = readBounded(join(dir, 'brief.md'), MAX_TASK_FILE_BYTES).bytes; brief = STRICT.decode(bytes); } catch { return { title, brief: null, note: 'brief.md cannot be read.' }; }
   const sha = createHash('sha256').update(bytes).digest('hex');
   const note = briefSha.size === 0 || (briefSha.size === 1 && briefSha.has(sha)) ? null : 'This brief differs from the one at least one run was given (brief_sha256).';
   return { title, brief, note };
 }
 
-/** The site's files by relative path, rendered in memory. */
-export function renderSite(loaded: Loaded[], opts: { preview: boolean; viewer: string | null; tasksDir: string }): Map<string, string> {
+/** The site's files by relative path, rendered in memory; replay JSON is written later, record by record. */
+export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string }): Map<string, string> {
   const files = new Map<string, string>();
   const runs = loaded.map((l) => l.run);
   const data = siteData(runs, opts.preview);
@@ -137,16 +264,7 @@ export function renderSite(loaded: Loaded[], opts: { preview: boolean; viewer: s
   files.set('style.css', STYLE);
   files.set('data.json', stableStringify(data));
   files.set('index.html', indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs));
-  for (const l of loaded) {
-    const replays: ReplayRef[] = l.run.record.grade.scenarios.map((s, i) => {
-      const name = String(s.scenario);
-      if (opts.viewer === null || !replayable(s)) return { scenario: name, href: null };
-      const jsonPath = `replays/${l.run.slug}/${String(i).padStart(3, '0')}-${slug(name)}.json`;
-      files.set(jsonPath, stableStringify(s));
-      return { scenario: name, href: replayLink(opts.viewer, jsonPath, 1) };
-    });
-    files.set(`runs/${l.run.slug}.html`, runPage({ preview: opts.preview, depth: 1 }, l.run, taskSlugs.get(l.run.record.task)!, l.files, l.filesNote, replays));
-  }
+  for (const l of loaded) files.set(`runs/${l.run.slug}.html`, l.page);
   for (const task of data.tasks) {
     const shas = new Set(runs.filter((r) => r.record.task === task).flatMap((r) => (r.record.run.brief_sha256 ? [r.record.run.brief_sha256] : [])));
     const info = taskInfo(opts.tasksDir, task, shas);
@@ -171,7 +289,7 @@ export function checkOut(out: string, results: string, tasksDir: string): OutSta
     throw e;
   }
   if (!st.isDirectory()) throw new SiteError('--out exists and is not a directory');
-  const { names, over } = readDirBounded(out, 1000);
+  const { names, over } = readDirBounded(out, MAX_OUT_PROBE_ENTRIES);
   if (!over && names.length === 0) return { kind: 'empty' };
   const m = kindOf(join(out, MARKER));
   if (m?.kind === 'file' && m.size === Buffer.byteLength(MARKER_TEXT) && readFileSync(join(out, MARKER), 'utf8') === MARKER_TEXT) return { kind: 'ours' };
@@ -179,7 +297,8 @@ export function checkOut(out: string, results: string, tasksDir: string): OutSta
 }
 
 /** Write `files` into a fresh sibling of `out`, then move it into place. Removes only directories this call created or that carry the marker. */
-export function publish(out: string, state: OutState, files: Map<string, string>): void {
+export function publish(out: string, state: OutState, files: Map<string, string>, records: Loaded['record'][] = [], limits?: Partial<SiteLimits>): void {
+  const lim: SiteLimits = { ...LIMITS, ...limits };
   const parent = dirname(out);
   mkdirSync(parent, { recursive: true });
   const tag = randomBytes(6).toString('hex');
@@ -190,6 +309,18 @@ export function publish(out: string, state: OutState, files: Map<string, string>
       const path = join(fresh, ...rel.split('/'));
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, files.get(rel)!, { flag: 'wx' });
+    }
+    // One record at a time: read again, required to be the bytes that were checked, and each scenario written out.
+    for (const rec of records) {
+      if (rec.replays.length === 0) continue;
+      const { bytes, size } = readBounded(rec.path, lim.recordBytes);
+      if (size > lim.recordBytes || sha256(bytes) !== rec.sha256) throw new SiteError(`${rec.rel}: changed while the site was built; nothing written`);
+      const scenarios = (JSON.parse(STRICT.decode(bytes)) as ResultRecord).grade.scenarios;
+      for (const r of rec.replays) {
+        const path = join(fresh, ...r.path.split('/'));
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, stableStringify(scenarios[r.index]), { flag: 'wx' });
+      }
     }
   } catch (e) {
     rmSync(fresh, { recursive: true });
@@ -212,12 +343,9 @@ export function buildSite(opts: BuildOptions): string[] {
   const tasksDir = realish(opts.tasksDir ?? join(REPO_ROOT, 'tasks'));
   if (kindOf(results)?.kind !== 'dir') throw new SiteError('--results is not a directory');
   const state = checkOut(out, results, tasksDir);
-  const loaded = loadRuns(results);
-  const refused = gate(loaded.map((l) => l.run));
-  if (refused.length > 0 && !opts.preview) {
-    throw new SiteError(`refused to build a publishable site, nothing written; these records cannot be published (use --preview for a marked preview):\n${refused.map((x) => `  ${x}`).join('\n')}`);
-  }
-  const files = renderSite(loaded, { preview: opts.preview, viewer, tasksDir });
-  publish(out, state, files);
-  return [`wrote ${files.size} files for ${loaded.length} runs${opts.preview ? ' (preview)' : ''}`];
+  const loaded = loadRuns(results, { preview: opts.preview, viewer, limits: opts.limits });
+  const files = renderSite(loaded, { preview: opts.preview, tasksDir });
+  const records = loaded.map((l) => l.record);
+  publish(out, state, files, records, opts.limits);
+  return [`wrote ${files.size + records.reduce((n, r) => n + r.replays.length, 0)} files for ${loaded.length} runs${opts.preview ? ' (preview)' : ''}`];
 }

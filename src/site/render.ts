@@ -1,7 +1,7 @@
 // HTML for the results site. Every value from a record or an agent-written file is untrusted:
 // it goes through `esc` (text and attributes), and hrefs are built from slugs only.
 import type { ResultRecord } from '../result.ts';
-import { OUTCOME_LABEL, OUTCOMES, PASS_RATE_RULE, STAGES, behaviourChecks, totalTokens, type Counts, type Outcome, type RunEntry, type SiteData } from './model.ts';
+import { OUTCOME_LABEL, OUTCOMES, PASS_RATE_RULE, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, type Counts, type TokenBreakdown, type Outcome, type RunEntry, type SiteData } from './model.ts';
 
 export const PREVIEW_BANNER = 'Preview. Not a benchmark result.';
 /** Longest string from a record shown as is; the rest is cut with a visible note. */
@@ -26,6 +26,9 @@ export const fmtTime = (n: number | null): string => (n === null ? 'n/a' : `${n.
 export function fmtRate(p: { numerator: number; denominator: number; rate: number | null }): string {
   return `${p.numerator} / ${p.denominator}, ${p.rate === null ? 'n/a' : `${Math.round(p.rate * 100)}%`}`;
 }
+
+/** The four token kinds, each shown as missing when not recorded. */
+export const fmtBreakdown = (b: TokenBreakdown): string => `input ${fmtInt(b.input)}, output ${fmtInt(b.output)}, cache read ${fmtInt(b.cache_read)}, cache write ${fmtInt(b.cache_write)}`;
 
 export interface PageContext { preview: boolean; depth: number }
 
@@ -59,7 +62,7 @@ function countsText(c: Counts): string {
 }
 
 export function indexPage(ctx: PageContext, data: SiteData, runsBySlug: Map<string, RunEntry>, taskSlugs: Map<string, string>): string {
-  const lb = data.leaderboard.map((r) => `<tr><th scope="row">${t(r.config)}</th><td>${r.runs}</td><td>${r.pass}</td><td>${r.fail}</td><td>${fmtRate(r.pass_rate)}</td><td>${r.unsupported}</td><td>${r.runner_failure}</td><td>${r.behaviour_checks.passed} / ${r.behaviour_checks.total}</td><td>${fmtInt(r.median_tokens)}</td><td>${fmtCost(r.median_cost_usd)}</td><td>${fmtTime(r.median_wall_time_s)}</td></tr>`).join('\n');
+  const lb = data.leaderboard.map((r) => `<tr><th scope="row">${t(r.config)}</th><td>${r.runs}</td><td>${r.pass}</td><td>${r.fail}</td><td>${fmtRate(r.pass_rate)}</td><td>${r.unsupported}</td><td>${r.runner_failure}</td><td>${r.behaviour_checks.passed} / ${r.behaviour_checks.total}</td><td>${fmtInt(r.median_tokens)}<br><span class="note">${fmtBreakdown(r.median_token_breakdown)}</span></td><td>${fmtCost(r.median_cost_usd)}</td><td>${fmtTime(r.median_wall_time_s)}</td></tr>`).join('\n');
   const head = data.configs.map((c) => `<th scope="col">${t(c)}</th>`).join('');
   const rows = data.tasks.map((task) => {
     const cells = data.configs.map((config) => {
@@ -77,9 +80,10 @@ export function indexPage(ctx: PageContext, data: SiteData, runsBySlug: Map<stri
 <p>Agents get a gameplay brief and write UGAS entity files; each run is graded by five stages. Nothing here is deployed.</p>
 <h2 id="leaderboard">Leaderboard</h2>
 <p class="rule">${esc(PASS_RATE_RULE)}</p>
+<p class="rule">${esc(TOKEN_TOTAL_RULE)} Each kind's median is over the runs that recorded it, because the kinds cost differently.</p>
 <div class="scroll"><table>
 ${caption(ctx, 'One row per model and driver configuration.')}
-<thead><tr><th scope="col">Model and driver</th><th scope="col">Runs</th><th scope="col">Passed</th><th scope="col">Failed</th><th scope="col">Pass rate</th><th scope="col">Unsupported</th><th scope="col">Runner failures</th><th scope="col">Behaviour checks passed</th><th scope="col">Median tokens</th><th scope="col">Median cost</th><th scope="col">Median wall time</th></tr></thead>
+<thead><tr><th scope="col">Model and driver</th><th scope="col">Runs</th><th scope="col">Passed</th><th scope="col">Failed</th><th scope="col">Pass rate</th><th scope="col">Unsupported</th><th scope="col">Runner failures</th><th scope="col">Behaviour checks passed</th><th scope="col">Median tokens (all kinds)</th><th scope="col">Median cost</th><th scope="col">Median wall time</th></tr></thead>
 <tbody>
 ${lb}
 </tbody>
@@ -108,8 +112,7 @@ export interface ReplayRef { scenario: string; href: string | null }
 
 export function runPage(ctx: PageContext, run: RunEntry, taskSlug: string, files: AgentFile[], filesNote: string | null, replays: ReplayRef[]): string {
   const r: ResultRecord = run.record;
-  const checks = behaviourChecks(r);
-  const tok = r.run.tokens;
+  const checks = run.checks;
   const stages = STAGES.map((s) => {
     const st = r.grade.stages[s];
     return `<tr><th scope="row">${s}</th><td>${esc(st.status)}</td><td>${st.failures.length === 0 ? '<span class="none">none</span>' : `<ul>${st.failures.slice(0, 200).map((f) => `<li>${t(f)}</li>`).join('')}${st.failures.length > 200 ? `<li>[truncated: ${st.failures.length - 200} more failures]</li>` : ''}</ul>`}</td></tr>`;
@@ -138,7 +141,7 @@ ${caption(ctx, 'Run')}
 <tr><th scope="row">Reported model</th><td>${t(r.run.reported_model)}</td></tr>
 <tr><th scope="row">Outcome</th><td>${badge(run.outcome)}</td></tr>
 <tr><th scope="row">Behaviour checks passed</th><td>${checks.passed} / ${checks.total}</td></tr>
-<tr><th scope="row">Tokens</th><td>${tok === null ? 'n/a' : `${fmtInt(totalTokens(r))} (input ${tok.input}, output ${tok.output}${tok.cache_read === undefined ? '' : `, cache read ${tok.cache_read}`}${tok.cache_write === undefined ? '' : `, cache write ${tok.cache_write}`})`}</td></tr>
+<tr><th scope="row">Tokens</th><td>${r.run.tokens === null ? 'n/a' : `${fmtInt(totalTokens(r))} (${fmtBreakdown(tokenBreakdown(r))})`}</td></tr>
 <tr><th scope="row">Cost</th><td>${fmtCost(r.run.cost_usd)}</td></tr>
 <tr><th scope="row">Wall time</th><td>${fmtTime(r.run.wall_time_s)}</td></tr>
 <tr><th scope="row">Exit</th><td>${t(r.run.exit)}</td></tr>
