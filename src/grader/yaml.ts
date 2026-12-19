@@ -34,6 +34,10 @@ export const JSON_TOO_DEEP = `json-too-deep: nested deeper than ${MAX_NESTING} l
 
 export const limitFailure = (code: YamlLimitCode): string => `${code}: ${LIMIT_MESSAGES[code]}`;
 
+/** The failure text of a refused read, as every reader of agent YAML words it after `<label>: `. */
+export const loadFailure = (read: { limit: YamlLimitCode | null; error?: string }): string =>
+  read.limit !== null ? limitFailure(read.limit) : `cannot parse: ${read.error ?? ''}`;
+
 export type YamlLoad =
   | { ok: true; values: unknown[] }
   | { ok: false; limit: YamlLimitCode }

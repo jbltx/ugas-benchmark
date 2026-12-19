@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { decodeUtf8, kindOf, MAX_ENTRIES, MAX_FILE_BYTES, walkTree } from './tree.ts';
 import type { LoadedDocument } from './types.ts';
 import { compareStrings, isMapping } from './util.ts';
-import { limitFailure, loadYaml } from './yaml.ts';
+import { loadFailure, loadYaml } from './yaml.ts';
 
 export interface FilesOutcome {
   documents: LoadedDocument[];
@@ -91,7 +91,7 @@ export function loadDocuments(solutionRoot: string, pack: string, maxEntries: nu
     // Every limit of `loadYaml` (nesting, documents, aliases) is checked before anything recursive reads the text.
     const read = loadYaml(text);
     if (!read.ok) {
-      failures.push(read.limit !== null ? `${label}: ${limitFailure(read.limit)}` : `${label}: cannot parse: ${read.error}`);
+      failures.push(`${label}: ${loadFailure(read)}`);
       continue;
     }
     loaded = read.values.filter((doc) => doc !== null && doc !== undefined);
