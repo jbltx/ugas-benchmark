@@ -108,6 +108,13 @@ describe('bench cli', () => {
     expect(JSON.parse(readFileSync(join(out, 'missing', 'summary.json'), 'utf8')).rows[0].unsandboxed).toBe(1);
   });
 
+  it('refuses a run id starting with a dot, which the results site would skip', () => {
+    const out = tmp();
+    const r = bench(['run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--run-id', '.hidden', '--runs-dir', tmp(), '--out', out]);
+    expect(r.status).toBe(2);
+    expect(readdirSync(out)).toEqual([]);
+  });
+
   it('records no Python for the fake driver', () => {
     const out = tmp();
     expect(bench(['run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--run-id', 'f', '--runs-dir', tmp(), '--out', out]).status).toBe(0);

@@ -9,9 +9,10 @@ import { compareStrings } from '../grader/util.ts';
 import { canonical } from '../outputs.ts';
 import { contains } from '../paths.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../result.ts';
+import { ARCHIVE_DIR, isLayoutDir, RECORD_FILE } from '../runner/layout.ts';
 import { REPO_ROOT } from '../runner/workdir.ts';
-import { behaviourChecks, configKey, flagsOf, gateReasons, outcomeOf, siteData, summarise, type RunEntry, type RunSummary } from './model.ts';
-import { indexPage, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, STYLE, taskPage, type AgentFile, type PageCaps, type ReplayRef } from './render.ts';
+import { behaviourChecks, configKey, flagsOf, gateReasons, groupBy, outcomeOf, siteData, summarise, type RunEntry, type RunSummary } from './model.ts';
+import { indexPage, MAX_MATRIX_CELLS, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, STYLE, taskPage, type AgentFile, type PageCaps, type ReplayRef } from './render.ts';
 import { parseViewerPath, replayable, replayLink } from './viewer.ts';
 
 export const MARKER = '.ugas-benchmark-site';
@@ -49,13 +50,13 @@ export const MAX_RUN_ARCHIVE_BYTES = 64 * 1024 * 1024 * 1024;
 export interface SiteLimits {
   recordBytes: number; replayBytes: number; collectionEntries: number; collectionDepth: number; records: number;
   runArchiveEntries: number; runArchiveBytes: number; embedFileBytes: number; embedRunBytes: number; embedFiles: number;
-  pageScenarios: number; pageChecks: number; pageFailures: number;
+  pageScenarios: number; pageChecks: number; pageFailures: number; matrixCells: number;
 }
 export const LIMITS: SiteLimits = {
   recordBytes: MAX_RECORD_BYTES, replayBytes: MAX_REPLAY_BYTES, collectionEntries: MAX_COLLECTION_ENTRIES, collectionDepth: MAX_COLLECTION_DEPTH,
   records: MAX_RECORDS, runArchiveEntries: MAX_RUN_ARCHIVE_ENTRIES, runArchiveBytes: MAX_RUN_ARCHIVE_BYTES,
   embedFileBytes: MAX_EMBED_FILE, embedRunBytes: MAX_EMBED_RUN, embedFiles: MAX_EMBED_FILES,
-  pageScenarios: MAX_PAGE_SCENARIOS, pageChecks: MAX_PAGE_CHECKS, pageFailures: MAX_STAGE_FAILURES,
+  pageScenarios: MAX_PAGE_SCENARIOS, pageChecks: MAX_PAGE_CHECKS, pageFailures: MAX_STAGE_FAILURES, matrixCells: MAX_MATRIX_CELLS,
 };
 /** Most bytes of a task's task.json or brief.md read; both are short files of this repository. */
 const MAX_TASK_FILE_BYTES = 1 << 20;
@@ -188,9 +189,13 @@ function replayPath(runSlug: string, i: number, name: string): string {
 }
 
 /**
- * The run directories under `root` (canonical): every directory holding a `record.json`. A run
- * directory is not searched further, so its archive is never counted here and an agent-written
- * `record.json` inside it is never taken for a run. Symlinks are listed, never followed.
+ * The run directories under `root` (canonical), found by following the runner's layout (`runner/layout.ts`):
+ * every directory holding a `record.json`. A run directory is not searched further. A directory is only
+ * entered when its name can be part of the runner's path to a run (`isLayoutDir`): the archive `ugas/`,
+ * snapshots kept on failure (`.snapshot-*`), temporary files and every other dot name are ignored without
+ * being read, so nothing the agent wrote can add, change or remove a run, or stop the build. Other unknown
+ * entries are searched like batch or task directories, within the collection limits. Symlinks are listed,
+ * never followed.
  */
 function findRuns(root: string, lim: SiteLimits): Array<{ rel: string; recordKind: string }> {
   const runs: Array<{ rel: string; recordKind: string }> = [];
@@ -204,12 +209,13 @@ function findRuns(root: string, lim: SiteLimits): Array<{ rel: string; recordKin
     }
     if (read.over) throw new SiteError(`--results: more than ${lim.collectionEntries} entries searched for records (limit MAX_COLLECTION_ENTRIES, reached in ${rel || '.'}/); nothing written`);
     seen += read.names.length;
-    if (read.names.includes('record.json')) {
-      if (runs.length >= lim.records) throw new SiteError(`--results: more than ${lim.records} records (limit MAX_RECORDS, reached at ${rel || '.'}/record.json); nothing written`);
-      runs.push({ rel: rel || '.', recordKind: kindOf(join(root, rel, 'record.json'))?.kind ?? 'missing' });
+    if (read.names.includes(RECORD_FILE)) {
+      if (runs.length >= lim.records) throw new SiteError(`--results: more than ${lim.records} records (limit MAX_RECORDS, reached at ${rel || '.'}/${RECORD_FILE}); nothing written`);
+      runs.push({ rel: rel || '.', recordKind: kindOf(join(root, rel, RECORD_FILE))?.kind ?? 'missing' });
       continue;
     }
     for (const name of read.names) {
+      if (!isLayoutDir(name)) continue;
       const childRel = rel ? `${rel}/${name}` : name;
       if (kindOf(join(root, childRel))?.kind !== 'dir') continue;
       if (depth + 1 > lim.collectionDepth) throw new SiteError(`--results: ${childRel}/ is deeper than ${lim.collectionDepth} levels (limit MAX_COLLECTION_DEPTH); nothing written`);
@@ -221,7 +227,7 @@ function findRuns(root: string, lim: SiteLimits): Array<{ rel: string; recordKin
 
 /** The archived output under `<run>/ugas/`, listed within the per-run limits; throws a SiteError naming the run on a refusal. */
 function listArchive(root: string, rel: string, lim: SiteLimits): Array<{ rel: string; kind: string; size: number }> {
-  const dir = rel === '.' ? join(root, 'ugas') : join(root, rel, 'ugas');
+  const dir = rel === '.' ? join(root, ARCHIVE_DIR) : join(root, rel, ARCHIVE_DIR);
   if (kindOf(dir)?.kind !== 'dir') return [];
   const tree = walkTree(dir, lim.runArchiveEntries);
   if (tree.truncated) throw new SiteError(`${rel}/ugas: more than ${lim.runArchiveEntries} entries (limit MAX_RUN_ARCHIVE_ENTRIES)`);
@@ -244,7 +250,7 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
   const runs = findRuns(root, lim);
   const runSlugs = slugs(runs.map((x) => x.rel));
   for (const { rel, recordKind } of runs) {
-    const recordRel = rel === '.' ? 'record.json' : `${rel}/record.json`;
+    const recordRel = rel === '.' ? RECORD_FILE : `${rel}/${RECORD_FILE}`;
     const path = join(root, recordRel);
     if (recordKind !== 'file') { bad.push(`${recordRel}: not a regular file (a symlink is never followed)`); continue; }
     let read;
@@ -299,7 +305,7 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
 
 /** The archived output of one run, from the listing already taken (no symlink in it is followed), bounded for the page. */
 function agentFiles(root: string, rel: string, entries: Array<{ rel: string; kind: string; size: number }>, lim: SiteLimits): { files: AgentFile[]; filesNote: string | null } {
-  const base = rel === '.' ? join(root, 'ugas') : join(root, rel, 'ugas');
+  const base = rel === '.' ? join(root, ARCHIVE_DIR) : join(root, rel, ARCHIVE_DIR);
   const mine = entries.filter((e) => e.kind !== 'dir');
   const files: AgentFile[] = [];
   let used = 0;
@@ -353,7 +359,7 @@ export function taskSlug(id: string): string {
 }
 
 /** The index, data and task pages, written to `files`; run pages are already there. */
-export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles }): void {
+export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles; matrixCells?: number }): void {
   const files = opts.files;
   const runs = loaded.map((l) => l.run);
   const data = siteData(runs, opts.preview);
@@ -362,9 +368,10 @@ export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir:
   files.set(MARKER, MARKER_TEXT, 'the marker');
   files.set('style.css', STYLE, 'the style sheet');
   files.set('data.json', stableStringify(data), 'the site data');
-  files.set('index.html', indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs), 'the index page');
+  files.set('index.html', indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs, opts.matrixCells ?? MAX_MATRIX_CELLS), 'the index page');
+  const byTask = groupBy(runs, (r) => r.task);
   for (const task of data.tasks) {
-    const shas = new Set(runs.filter((r) => r.task === task).flatMap((r) => (r.brief_sha256 ? [r.brief_sha256] : [])));
+    const shas = new Set(byTask.get(task)!.flatMap((r) => (r.brief_sha256 ? [r.brief_sha256] : [])));
     const info = taskInfo(opts.tasksDir, task, shas);
     files.set(`tasks/${taskSlugs.get(task)}.html`, taskPage({ preview: opts.preview, depth: 1 }, task, info.title, info.brief, info.note), `task ${task}`);
   }
@@ -550,7 +557,7 @@ export function buildSite(opts: BuildOptions): string[] {
   let runs = 0;
   const staged = stage(out, (files) => {
     const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits });
-    renderSite(loaded, { preview: opts.preview, tasksDir, files });
+    renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells });
     writeReplays(files, loaded.map((l) => l.record), lim);
     runs = loaded.length;
   });

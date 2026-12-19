@@ -1,7 +1,7 @@
 // HTML for the results site. Every value from a record or an agent-written file is untrusted:
 // it goes through `esc` (text and attributes), and hrefs are built from slugs only.
 import type { ResultRecord } from '../result.ts';
-import { OUTCOME_LABEL, OUTCOMES, PASS_RATE_RULE, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, type Counts, type TokenBreakdown, type Outcome, type RunEntry, type RunSummary, type SiteData } from './model.ts';
+import { OUTCOME_LABEL, OUTCOMES, pairKey, PASS_RATE_RULE, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, type Counts, type MatrixCell, type TokenBreakdown, type Outcome, type RunEntry, type RunSummary, type SiteData } from './model.ts';
 
 export const PREVIEW_BANNER = 'Preview. Not a benchmark result.';
 /** Longest string from a record shown as is; the rest is cut with a visible note. */
@@ -12,6 +12,13 @@ export const MAX_PAGE_SCENARIOS = 200;
 export const MAX_PAGE_CHECKS = 500;
 /** Most failures shown for one grade stage; the rest is counted in a note. Presentation only. */
 export const MAX_STAGE_FAILURES = 200;
+
+/**
+ * Most cells (tasks times configurations) of the dense task by configuration table. A larger matrix is
+ * shown as a sparse list, one row per task and configuration that has runs, so the index never holds the
+ * cross product. 2,500 is a 50 by 50 table, far past what reads as a table.
+ */
+export const MAX_MATRIX_CELLS = 2_500;
 
 /** How much of a record one run page lists; tests pass small ones. */
 export interface PageCaps { scenarios: number; checks: number; failures: number }
@@ -84,18 +91,41 @@ function countsText(c: Counts): string {
   return OUTCOMES.filter((o) => c[o] > 0).map((o) => `${c[o]} ${OUTCOME_LABEL[o].toLowerCase()}`).join(', ');
 }
 
-export function indexPage(ctx: PageContext, data: SiteData, runsBySlug: Map<string, RunSummary>, taskSlugs: Map<string, string>): string {
+export function indexPage(ctx: PageContext, data: SiteData, runsBySlug: Map<string, RunSummary>, taskSlugs: Map<string, string>, matrixCells: number = MAX_MATRIX_CELLS): string {
   const lb = data.leaderboard.map((r) => `<tr><th scope="row">${t(r.config)}</th><td>${r.runs}</td><td>${r.pass}</td><td>${r.fail}</td><td>${fmtRate(r.pass_rate)}</td><td>${r.unsupported}</td><td>${r.runner_failure}</td><td>${r.behaviour_checks.passed} / ${r.behaviour_checks.total}</td><td>${fmtInt(r.median_tokens)}<br><span class="note">${fmtBreakdown(r.median_token_breakdown)}</span></td><td>${fmtCost(r.median_cost_usd)}</td><td>${fmtTime(r.median_wall_time_s)}</td></tr>`).join('\n');
-  const head = data.configs.map((c) => `<th scope="col">${t(c)}</th>`).join('');
-  const rows = data.tasks.map((task) => {
-    const cells = data.configs.map((config) => {
-      const cell = data.matrix.find((m) => m.task === task && m.config === config);
-      if (!cell) return '<td><span class="none">no run</span></td>';
-      const links = cell.runs.map((slug, i) => { const r = runsBySlug.get(slug)!; return `<a href="runs/${slug}.html">${cell.runs.length > 1 ? `run ${i + 1}: ` : ''}${badge(r.outcome)}</a>`; }).join(' ');
-      return `<td>${cell.runs.length > 1 ? `<span class="counts">${esc(countsText(cell.counts))}</span><br>` : ''}${links}</td>`;
-    }).join('');
-    return `<tr><th scope="row"><a href="tasks/${taskSlugs.get(task)}.html">${t(task)}</a></th>${cells}</tr>`;
-  }).join('\n');
+  const cellHtml = (cell: MatrixCell) => {
+    const links = cell.runs.map((slug, i) => { const r = runsBySlug.get(slug)!; return `<a href="runs/${slug}.html">${cell.runs.length > 1 ? `run ${i + 1}: ` : ''}${badge(r.outcome)}</a>`; }).join(' ');
+    return `<td>${cell.runs.length > 1 ? `<span class="counts">${esc(countsText(cell.counts))}</span><br>` : ''}${links}</td>`;
+  };
+  const taskTh = (task: string) => `<th scope="row"><a href="tasks/${taskSlugs.get(task)}.html">${t(task)}</a></th>`;
+  const cells = data.tasks.length * data.configs.length;
+  let matrix: string;
+  if (cells <= matrixCells) {
+    const index = new Map(data.matrix.map((m) => [pairKey(m.task, m.config), m]));
+    const head = data.configs.map((c) => `<th scope="col">${t(c)}</th>`).join('');
+    const rows = data.tasks.map((task) => `<tr>${taskTh(task)}${data.configs.map((config) => {
+      const cell = index.get(pairKey(task, config));
+      return cell === undefined ? '<td><span class="none">no run</span></td>' : cellHtml(cell);
+    }).join('')}</tr>`).join('\n');
+    matrix = `<div class="scroll"><table>
+${caption(ctx, 'Outcome of each task for each configuration; each outcome links to its run.')}
+<thead><tr><th scope="col">Task</th>${head}</tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table></div>`;
+  } else {
+    // data.matrix is sorted by task, then configuration: one row per occupied pair, grouped by task.
+    const rows = data.matrix.map((m) => `<tr>${taskTh(m.task)}<td>${t(m.config)}</td>${cellHtml(m)}</tr>`).join('\n');
+    matrix = `<p class="note">${data.tasks.length} tasks and ${data.configs.length} configurations make ${cells} cells, more than ${matrixCells} (limit MAX_MATRIX_CELLS), so each task and configuration that has runs is listed on its own row instead of a full table. No run is left out.</p>
+<div class="scroll"><table>
+${caption(ctx, 'Outcome of each task for each configuration that has runs; each outcome links to its run.')}
+<thead><tr><th scope="col">Task</th><th scope="col">Model and driver</th><th scope="col">Outcome</th></tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table></div>`;
+  }
   const prov = data.provenance.map((f) => f.values.length === 1
     ? `<tr><th scope="row">${esc(f.name)}</th><td><code>${t(f.values[0].value)}</code></td></tr>`
     : `<tr><th scope="row">${esc(f.name)}</th><td><strong>mixed</strong><ul>${f.values.map((v) => `<li><code>${t(v.value)}</code>: ${v.runs} ${v.runs === 1 ? 'run' : 'runs'}</li>`).join('')}</ul></td></tr>`).join('\n');
@@ -112,13 +142,7 @@ ${lb}
 </tbody>
 </table></div>
 <h2 id="matrix">Tasks by model</h2>
-<div class="scroll"><table>
-${caption(ctx, 'Outcome of each task for each configuration; each outcome links to its run.')}
-<thead><tr><th scope="col">Task</th>${head}</tr></thead>
-<tbody>
-${rows}
-</tbody>
-</table></div>
+${matrix}
 <h2 id="provenance">Provenance</h2>
 <div class="scroll"><table>
 ${caption(ctx, 'What the runs were made with. "mixed" lists each value and its number of runs.')}

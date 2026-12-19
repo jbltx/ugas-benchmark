@@ -220,12 +220,27 @@ export function provenance(runs: RunSummary[]): ProvenanceField[] {
   });
 }
 
-/** `runs` must already be sorted by `rel`. */
+/** `xs` grouped by `key`, each group in the order of `xs`. One pass. */
+export function groupBy<T>(xs: T[], key: (x: T) => string): Map<string, T[]> {
+  const m = new Map<string, T[]>();
+  for (const x of xs) { const k = key(x); const g = m.get(k); if (g === undefined) m.set(k, [x]); else g.push(x); }
+  return m;
+}
+
+/** The key of a task and configuration pair in the matrix index; NUL is in neither. */
+export const pairKey = (task: string, config: string): string => `${task}\u0000${config}`;
+
+/**
+ * `runs` must already be sorted by `rel`. Linear in the runs apart from sorting: runs are grouped once by
+ * configuration and by task and configuration pair, and the matrix holds only the occupied pairs (at
+ * most one per run), never the cross product of tasks and configurations.
+ */
 export function siteData(runs: RunSummary[], preview: boolean): SiteData {
-  const configs = [...new Set(runs.map((r) => r.config))].sort(compareStrings);
+  const byConfig = groupBy(runs, (r) => r.config);
+  const configs = [...byConfig.keys()].sort(compareStrings);
   const tasks = [...new Set(runs.map((r) => r.task))].sort(compareStrings);
   const leaderboard = configs.map((config): LeaderRow => {
-    const rs = runs.filter((r) => r.config === config);
+    const rs = byConfig.get(config)!;
     const c = count(rs);
     const checks = rs.map((r) => r.checks);
     const nums = (f: (r: RunSummary) => number | null) => rs.flatMap((r) => { const v = f(r); return v === null ? [] : [v]; });
@@ -238,11 +253,9 @@ export function siteData(runs: RunSummary[], preview: boolean): SiteData {
       median_wall_time_s: median(nums((r) => r.wall_time_s)),
     };
   });
-  const matrix: MatrixCell[] = [];
-  for (const task of tasks) for (const config of configs) {
-    const rs = runs.filter((r) => r.task === task && r.config === config);
-    if (rs.length > 0) matrix.push({ task, config, counts: count(rs), runs: rs.map((r) => r.slug) });
-  }
+  const matrix: MatrixCell[] = [...groupBy(runs, (r) => pairKey(r.task, r.config)).values()]
+    .map((rs) => ({ task: rs[0].task, config: rs[0].config, counts: count(rs), runs: rs.map((r) => r.slug) }))
+    .sort((a, b) => compareStrings(a.task, b.task) || compareStrings(a.config, b.config));
   return {
     format: 'ugas-benchmark/site@1', preview, pass_rate_rule: PASS_RATE_RULE, token_total_rule: TOKEN_TOTAL_RULE, leaderboard, tasks, configs, matrix, provenance: provenance(runs),
     runs: [...runs].sort(byString((r) => r.slug)).map((r) => ({

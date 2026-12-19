@@ -142,7 +142,7 @@ async function main(): Promise<number> {
   // batch directory is still reserved by exclusive create below, with a fresh id on a collision.
   const newId = (): string => `${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-')}-${driverName}-${randomBytes(3).toString('hex')}`;
   const givenId = single['--run-id'] ?? null;
-  if (givenId !== null && !/^[\w.-]+$/.test(givenId)) usage('--run-id may hold letters, digits, dot, dash and underscore only');
+  if (givenId !== null && !/^[\w-][\w.-]*$/.test(givenId)) usage('--run-id may hold letters, digits, dot, dash and underscore only, and must not start with a dot');
   let runId = givenId ?? newId();
   // Real paths where they exist, resolved once: the guards, the sandbox and every run use these values.
   const runsRoot = realish(single['--runs-dir'] ?? defaultRunsRoot());
