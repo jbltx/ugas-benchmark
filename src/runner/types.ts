@@ -1,4 +1,5 @@
-import type { NetworkContact, PythonInfo, RunExit, SandboxRecord, TokenUsage } from '../result.ts';
+import type { NetworkContact, PythonInfo, RunExit, SandboxRecord, TokenUsage, TokensByModel, TokensSource } from '../result.ts';
+import type { CoverableAccess } from './leak.ts';
 import type { RunRoots } from './roots.ts';
 import type { SandboxSetup } from './sandbox.ts';
 
@@ -33,6 +34,13 @@ export interface AgentRunInfo {
   touchedPaths: string[] | null;
   /** Tool calls whose file accesses could not be read from the transcript, such as a script the agent wrote. */
   unverifiedAccess: string[];
+  /** Accesses the transcript check could not verify, which a proven sandbox covers (see `leakVerdict`); absent: none. */
+  coverableAccess?: CoverableAccess[];
+  /** The paths in `touchedPaths` that were only guessed from a command that could not be parsed; absent: none. */
+  guessedPaths?: string[];
+  /** See `RunInfo.tokens_source` and `tokens_by_model`; absent from drivers that give none. */
+  tokens_source?: TokensSource | null;
+  tokens_by_model?: TokensByModel | null;
   /**
    * What the agent was started with beyond the prompt, and what it reported loading: requested
    * exclusions, environment variable names, installed skills, the init message's lists, and
