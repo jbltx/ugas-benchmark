@@ -13,7 +13,7 @@ import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTE
 import { MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
 import { indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
-import { listTasks } from '../src/task.ts';
+import { listTasks, loadTask } from '../src/task.ts';
 import { fakeSkills, tmp } from './runner/helpers.ts';
 
 const TASKS = fileURLToPath(new URL('../tasks/', import.meta.url));
@@ -158,6 +158,75 @@ describe('input', () => {
     mkdirSync(join(res, 'c', 'fireball', '1'), { recursive: true });
     symlinkSync(join(res, 'b', 'fireball', '1', 'record.json'), join(res, 'c', 'fireball', '1', 'record.json'));
     expect(() => build(res)).toThrow(/c\/fireball\/1\/record\.json: not a regular file/);
+  });
+});
+
+describe('discovery by position', () => {
+  const lines = (res: string, limits?: Partial<SiteLimits>) => buildSite({ results: res, out: join(tmp('ugas-site-out-'), 'site'), preview: false, viewer: null, limits });
+  const move = (res: string, from: string, to: string) => { mkdirSync(join(res, to, '..'), { recursive: true }); renameSync(join(res, from), join(res, to)); };
+
+  it('reads batches an older runner named like the archive or a record, beside other batches', () => {
+    const res = results([good(), good('fake-b'), good('fake-c')]);
+    move(res, 'b/fireball/2', 'ugas/fireball/1');
+    move(res, 'b/fireball/3', 'record.json/fireball/1');
+    const out = lines(res);
+    expect(out[0]).toMatch(/^published the site: \d+ files for 3 runs read, 0 entries skipped$/);
+  });
+
+  it('reads a batch and a task named like the archive', () => {
+    const res = results([good(), good('fake-b')]);
+    move(res, 'b/fireball/2', 'ugas/ugas/1');
+    expect(lines(res)[0]).toMatch(/for 2 runs read, 0 entries skipped$/);
+  });
+
+  it('refuses a record.json that is a directory or a symlink, naming it, and writes nothing', () => {
+    for (const make of [(p: string) => mkdirSync(p), (p: string, res: string) => symlinkSync(join(res, 'b', 'fireball', '1', 'record.json'), p)]) {
+      const res = results([good(), good('fake-b')]);
+      const at = join(res, 'b', 'fireball', '2', 'record.json');
+      rmSync(at);
+      make(at, res);
+      const out = join(tmp('ugas-site-out-'), 'site');
+      expect(() => buildSite({ results: res, out, preview: false, viewer: null })).toThrow(/b\/fireball\/2\/record\.json: not a regular file/);
+      expect(existsSync(out)).toBe(false);
+    }
+  });
+
+  it('skips an interrupted run and entries out of place, names each and leaves the site unchanged', () => {
+    const res = results([good(), good('fake-b')]);
+    const plain = allText(build(res));
+    mkdirSync(join(res, 'b', 'fireball', '9', 'ugas'), { recursive: true });
+    writeFileSync(join(res, 'b', 'fireball', '9', 'ugas', 'record.json'), stableStringify(good('fake-z')));
+    mkdirSync(join(res, 'b', 'fireball', 'notes'));
+    writeFileSync(join(res, 'b', 'summary.json'), '{}');
+    writeFileSync(join(res, 'README'), 'x');
+    mkdirSync(join(res, 'empty'));
+    mkdirSync(join(res, 'b', 'idle'));
+    const out = join(tmp('ugas-site-out-'), 'site');
+    const said = buildSite({ results: res, out, preview: false, viewer: null });
+    expect(said).toEqual([
+      expect.stringMatching(/^published the site: \d+ files for 2 runs read, 5 entries skipped$/),
+      'skipped README: not a batch directory',
+      'skipped b/fireball/9: no record.json (an interrupted run)',
+      'skipped b/fireball/notes: not a run directory',
+      'skipped b/idle: a task directory without runs',
+      'skipped empty: a batch directory without tasks',
+    ]);
+    expect(allText(out)).toBe(plain);
+    expect(lines(res, { skippedShown: 2 }).slice(1)).toEqual(['skipped README: not a batch directory', 'skipped b/fireball/9: no record.json (an interrupted run)', 'skipped 3 more entries (limit MAX_SKIPPED_SHOWN)']);
+  });
+
+  it('refuses a tree with no run, saying how many entries it skipped', () => {
+    const res = tmp('ugas-site-results-');
+    mkdirSync(join(res, 'b', 'fireball', '1'), { recursive: true });
+    expect(() => lines(res)).toThrow(/holds no run at <batch>\/<task>\/<n>\/record\.json \(1 entries skipped\)/);
+  });
+
+  it('refuses a task whose id the results layout reserves', () => {
+    const dir = join(tmp('ugas-site-tasks-'), 'ugas');
+    cpSync(join(TASKS, 'fireball'), dir, { recursive: true });
+    const tj = JSON.parse(readFileSync(join(dir, 'task.json'), 'utf8'));
+    writeFileSync(join(dir, 'task.json'), JSON.stringify({ ...tj, id: 'ugas' }));
+    expect(() => loadTask(dir)).toThrow(/id "ugas" is a name the results layout reserves/);
   });
 });
 
@@ -336,12 +405,11 @@ describe('limits', () => {
     refuses(res, { runArchiveEntries: 31 }, /b\/fireball\/1\/ugas: more than 31 entries \(limit MAX_RUN_ARCHIVE_ENTRIES\)/);
   });
 
-  it('bytes per run archive, records and depth: at the limit passes, one over refuses', () => {
+  it('bytes per run archive and records: at the limit passes, one over refuses', () => {
     const res = results([good(), good()], { 'fireball/entities/a.yaml': 'name: A\n', 'fireball/entities/b.yaml': 'name: BB\n' });
-    build(res, { limits: { runArchiveBytes: 17, records: 2, collectionDepth: 3 } });
+    build(res, { limits: { runArchiveBytes: 17, records: 2 } });
     refuses(res, { runArchiveBytes: 16 }, /b\/fireball\/1\/ugas: 17 bytes, more than 16 \(limit MAX_RUN_ARCHIVE_BYTES\)/);
     refuses(res, { records: 1 }, /more than 1 records \(limit MAX_RECORDS, reached at b\/fireball\/2\/record\.json\)/);
-    refuses(res, { collectionDepth: 2 }, /b\/fireball\/1\/ is deeper than 2 levels \(limit MAX_COLLECTION_DEPTH\)/);
   });
 
   it('never takes an agent-written record.json inside a run archive for a run', () => {
@@ -407,13 +475,13 @@ describe('output names', () => {
     expect(m.get(pair[0])).not.toBe(m.get(pair[1]));
     const res = tmp('ugas-site-results-');
     for (const [i, name] of pair.entries()) {
-      mkdirSync(join(res, name));
-      writeFileSync(join(res, name, 'record.json'), stableStringify(good(`fake-${i}`)));
+      mkdirSync(join(res, 'b', name, '1'), { recursive: true });
+      writeFileSync(join(res, 'b', name, '1', 'record.json'), stableStringify(good(`fake-${i}`)));
     }
     const out = build(res);
     const pages = files(out).filter((f) => f.startsWith('runs/'));
     expect(pages).toHaveLength(2);
-    expect(new Set(pages.map((p) => readFileSync(join(out, p), 'utf8').match(/Run (a+\d+)/)![1]))).toEqual(new Set(pair));
+    expect(new Set(pages.map((p) => readFileSync(join(out, p), 'utf8').match(/Run b\/(a+\d+)\/1/)![1]))).toEqual(new Set(pair));
     const index = readFileSync(join(out, 'index.html'), 'utf8');
     for (const p of pages) expect(index).toContain(`href="${p}"`);
   });
@@ -581,7 +649,7 @@ describe('publication phases', () => {
     let leftover = '';
     try {
       const lines = buildSite({ results: results([good('fake-new')]), out, preview: false, viewer: null, seams: { removeBackup } });
-      expect(lines[0]).toMatch(/^published the site: \d+ files for 1 runs$/);
+      expect(lines[0]).toMatch(/^published the site: \d+ files for 1 runs read, 0 entries skipped$/);
       const left = siblings(out);
       expect(left).toHaveLength(1);
       expect(left[0]).toMatch(/^\.bench-site-old-[0-9a-f]+$/);

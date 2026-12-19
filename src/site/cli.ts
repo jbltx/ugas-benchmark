@@ -3,7 +3,7 @@
 import { buildSite, SiteError } from './build.ts';
 import { parseViewerPath } from './viewer.ts';
 
-const USAGE = 'usage: pnpm bench:site --results <dir> --out <dir> [--preview] [--viewer <relative URL path>]';
+const USAGE = 'usage: pnpm bench:site --results <dir> --out <dir> [--preview] [--viewer <relative URL path>]\n  --results is the results root written by bench run --out: runs are read at <batch>/<task>/<n>/record.json';
 
 function parse(argv: string[]): { results: string; out: string; preview: boolean; viewer: string | null } {
   let results: string | null = null;

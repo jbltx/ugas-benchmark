@@ -108,12 +108,17 @@ describe('bench cli', () => {
     expect(JSON.parse(readFileSync(join(out, 'missing', 'summary.json'), 'utf8')).rows[0].unsandboxed).toBe(1);
   });
 
-  it('refuses a run id starting with a dot, which the results site would skip', () => {
-    const out = tmp();
-    const r = bench(['run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--run-id', '.hidden', '--runs-dir', tmp(), '--out', out]);
-    expect(r.status).toBe(2);
-    expect(readdirSync(out)).toEqual([]);
-  });
+  it('refuses a run id the results layout reserves or cannot hold, naming it, and writes nothing', () => {
+    for (const id of ['.hidden', 'ugas', 'record.json', 'summary.json', 'a/b', 'x'.repeat(256)]) {
+      const out = tmp();
+      const runs = tmp();
+      const r = bench(['run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--run-id', id, '--runs-dir', runs, '--out', out]);
+      expect(r.status, id).toBe(2);
+      expect(r.stderr).toContain(`--run-id ${JSON.stringify(id)}`);
+      expect(readdirSync(out)).toEqual([]);
+      expect(readdirSync(runs)).toEqual([]);
+    }
+  }, 30_000);
 
   it('records no Python for the fake driver', () => {
     const out = tmp();

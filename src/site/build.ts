@@ -9,7 +9,7 @@ import { compareStrings } from '../grader/util.ts';
 import { canonical } from '../outputs.ts';
 import { contains } from '../paths.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../result.ts';
-import { ARCHIVE_DIR, isLayoutDir, RECORD_FILE } from '../runner/layout.ts';
+import { ARCHIVE_DIR, isRunNumber, RECORD_FILE, SUMMARY_FILE } from '../runner/layout.ts';
 import { REPO_ROOT } from '../runner/workdir.ts';
 import { behaviourChecks, configKey, flagsOf, gateReasons, groupBy, outcomeOf, siteData, summarise, type RunEntry, type RunSummary } from './model.ts';
 import { indexPage, MAX_MATRIX_CELLS, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, STYLE, taskPage, type AgentFile, type PageCaps, type ReplayRef } from './render.ts';
@@ -37,8 +37,10 @@ export const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
  * so this leaves room for many times MAX_RECORDS runs.
  */
 export const MAX_COLLECTION_ENTRIES = 200_000;
-/** Deepest directory level searched for records: a batch nests runs as `<batch>/<task>/<n>/`. */
-export const MAX_COLLECTION_DEPTH = 16;
+/** Most skipped entries named in the build's output; the rest are counted. */
+export const MAX_SKIPPED_SHOWN = 20;
+/** Longest path shown for one skipped entry, in characters; a batch, task and run name fit well within it. */
+export const MAX_SKIPPED_REL = 300;
 /** Most records in one site. Each one's bounded summary (RunSummary) stays in memory until the site is written. */
 export const MAX_RECORDS = 5_000;
 /** Most entries listed in one run's archive (`<run>/ugas/`). The runner archives at most 10,000 entries a run. */
@@ -48,12 +50,12 @@ export const MAX_RUN_ARCHIVE_BYTES = 64 * 1024 * 1024 * 1024;
 
 /** Every limit of the builder; tests pass small ones. */
 export interface SiteLimits {
-  recordBytes: number; replayBytes: number; collectionEntries: number; collectionDepth: number; records: number;
+  recordBytes: number; replayBytes: number; collectionEntries: number; skippedShown: number; records: number;
   runArchiveEntries: number; runArchiveBytes: number; embedFileBytes: number; embedRunBytes: number; embedFiles: number;
   pageScenarios: number; pageChecks: number; pageFailures: number; matrixCells: number;
 }
 export const LIMITS: SiteLimits = {
-  recordBytes: MAX_RECORD_BYTES, replayBytes: MAX_REPLAY_BYTES, collectionEntries: MAX_COLLECTION_ENTRIES, collectionDepth: MAX_COLLECTION_DEPTH,
+  recordBytes: MAX_RECORD_BYTES, replayBytes: MAX_REPLAY_BYTES, collectionEntries: MAX_COLLECTION_ENTRIES, skippedShown: MAX_SKIPPED_SHOWN,
   records: MAX_RECORDS, runArchiveEntries: MAX_RUN_ARCHIVE_ENTRIES, runArchiveBytes: MAX_RUN_ARCHIVE_BYTES,
   embedFileBytes: MAX_EMBED_FILE, embedRunBytes: MAX_EMBED_RUN, embedFiles: MAX_EMBED_FILES,
   pageScenarios: MAX_PAGE_SCENARIOS, pageChecks: MAX_PAGE_CHECKS, pageFailures: MAX_STAGE_FAILURES, matrixCells: MAX_MATRIX_CELLS,
@@ -188,46 +190,66 @@ function replayPath(runSlug: string, i: number, name: string): string {
   return `replays/${runSlug}/${boundedName(stem, '.json', () => `${String(i).padStart(3, '0')}-x-${slug(name, SLUG_DIGEST_FULL).slice(-SLUG_DIGEST_FULL)}`)}.json`;
 }
 
+/** One entry discovery met where the layout has no place for it, with the reason. */
+export interface Skipped { rel: string; why: string }
+
 /**
- * The run directories under `root` (canonical), found by following the runner's layout (`runner/layout.ts`):
- * every directory holding a `record.json`. A run directory is not searched further. A directory is only
- * entered when its name can be part of the runner's path to a run (`isLayoutDir`): the archive `ugas/`,
- * snapshots kept on failure (`.snapshot-*`), temporary files and every other dot name are ignored without
- * being read, so nothing the agent wrote can add, change or remove a run, or stop the build. Other unknown
- * entries are searched like batch or task directories, within the collection limits. Symlinks are listed,
- * never followed.
+ * The run directories under `root` (canonical, the results root the runner writes with `--out`), found by
+ * position in the runner's layout (`runner/layout.ts`): `<batch>/<task>/<n>/record.json`. Each level is
+ * read as what the layout puts there, never by name, so a batch named `ugas` or `record.json` is a batch.
+ * - Dot names at any level are runner scratch or snapshots (agent-written content) and are not read.
+ * - At the root every directory is a batch; in a batch `summary.json` is the runner's summary and every
+ *   other directory is a task; in a task every directory named as a run number (1, 2, ...) is a run.
+ * - A run is a directory holding an entry `record.json`; nothing below the run is searched, so the
+ *   archive `ugas/` is never taken for runs. A `record.json` that is not a regular file is listed for
+ *   `loadRuns` to refuse (a symlink is never followed).
+ * - Everything else is skipped and listed with the reason: a file where a directory belongs, a directory
+ *   not named as a run number, a batch without tasks, a task without runs, a run without a record (an
+ *   interrupted run). Nothing the runner wrote is left out without being counted.
  */
-function findRuns(root: string, lim: SiteLimits): Array<{ rel: string; recordKind: string }> {
+function findRuns(root: string, lim: SiteLimits): { runs: Array<{ rel: string; recordKind: string }>; skipped: Skipped[] } {
   const runs: Array<{ rel: string; recordKind: string }> = [];
-  const queue: Array<{ rel: string; depth: number }> = [{ rel: '', depth: 0 }];
+  const skipped: Skipped[] = [];
   let seen = 0;
-  while (queue.length > 0) {
-    const { rel, depth } = queue.shift()!;
+  /** The names in `rel` (relative to root, '' for the root), dot names left out; within the collection limit. */
+  const list = (rel: string): string[] => {
     let read;
     try { read = readDirBounded(rel ? join(root, rel) : root, lim.collectionEntries - seen); } catch (e) {
       throw new SiteError(`--results: ${rel || '.'}/ cannot be read (${(e as NodeJS.ErrnoException).code ?? 'error'}); nothing written`);
     }
     if (read.over) throw new SiteError(`--results: more than ${lim.collectionEntries} entries searched for records (limit MAX_COLLECTION_ENTRIES, reached in ${rel || '.'}/); nothing written`);
     seen += read.names.length;
-    if (read.names.includes(RECORD_FILE)) {
-      if (runs.length >= lim.records) throw new SiteError(`--results: more than ${lim.records} records (limit MAX_RECORDS, reached at ${rel || '.'}/${RECORD_FILE}); nothing written`);
-      runs.push({ rel: rel || '.', recordKind: kindOf(join(root, rel, RECORD_FILE))?.kind ?? 'missing' });
-      continue;
+    return read.names.filter((n) => !n.startsWith('.')).sort(compareStrings);
+  };
+  const isDir = (rel: string) => kindOf(join(root, rel))?.kind === 'dir';
+  for (const batch of list('')) {
+    if (!isDir(batch)) { skipped.push({ rel: batch, why: 'not a batch directory' }); continue; }
+    let tasks = 0;
+    for (const task of list(batch)) {
+      const taskRel = `${batch}/${task}`;
+      if (task === SUMMARY_FILE && kindOf(join(root, taskRel))?.kind === 'file') continue;
+      if (!isDir(taskRel)) { skipped.push({ rel: taskRel, why: 'not a task directory' }); continue; }
+      tasks += 1;
+      let found = 0;
+      for (const n of list(taskRel)) {
+        const runRel = `${taskRel}/${n}`;
+        if (!isRunNumber(n) || !isDir(runRel)) { skipped.push({ rel: runRel, why: 'not a run directory' }); continue; }
+        found += 1;
+        const names = list(runRel);
+        if (!names.includes(RECORD_FILE)) { skipped.push({ rel: runRel, why: `no ${RECORD_FILE} (an interrupted run)` }); continue; }
+        if (runs.length >= lim.records) throw new SiteError(`--results: more than ${lim.records} records (limit MAX_RECORDS, reached at ${runRel}/${RECORD_FILE}); nothing written`);
+        runs.push({ rel: runRel, recordKind: kindOf(join(root, runRel, RECORD_FILE))?.kind ?? 'missing' });
+      }
+      if (found === 0) skipped.push({ rel: taskRel, why: 'a task directory without runs' });
     }
-    for (const name of read.names) {
-      if (!isLayoutDir(name)) continue;
-      const childRel = rel ? `${rel}/${name}` : name;
-      if (kindOf(join(root, childRel))?.kind !== 'dir') continue;
-      if (depth + 1 > lim.collectionDepth) throw new SiteError(`--results: ${childRel}/ is deeper than ${lim.collectionDepth} levels (limit MAX_COLLECTION_DEPTH); nothing written`);
-      queue.push({ rel: childRel, depth: depth + 1 });
-    }
+    if (tasks === 0) skipped.push({ rel: batch, why: 'a batch directory without tasks' });
   }
-  return runs.sort((a, b) => compareStrings(a.rel, b.rel));
+  return { runs: runs.sort((a, b) => compareStrings(a.rel, b.rel)), skipped: skipped.sort((a, b) => compareStrings(a.rel, b.rel)) };
 }
 
 /** The archived output under `<run>/ugas/`, listed within the per-run limits; throws a SiteError naming the run on a refusal. */
 function listArchive(root: string, rel: string, lim: SiteLimits): Array<{ rel: string; kind: string; size: number }> {
-  const dir = rel === '.' ? join(root, ARCHIVE_DIR) : join(root, rel, ARCHIVE_DIR);
+  const dir = join(root, rel, ARCHIVE_DIR);
   if (kindOf(dir)?.kind !== 'dir') return [];
   const tree = walkTree(dir, lim.runArchiveEntries);
   if (tree.truncated) throw new SiteError(`${rel}/ugas: more than ${lim.runArchiveEntries} entries (limit MAX_RUN_ARCHIVE_ENTRIES)`);
@@ -242,15 +264,16 @@ function listArchive(root: string, rel: string, lim: SiteLimits): Array<{ rel: s
  * `files` as its record is read, so that only a RunSummary of each stays in memory. Without `preview`,
  * a record the publishing gate refuses is named and not rendered. Throws a SiteError naming each bad run.
  */
-export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits> }): Loaded[] {
+export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: Skipped[] }): Loaded[] {
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   const bad: string[] = [];
   const refused: string[] = [];
   const out: Loaded[] = [];
-  const runs = findRuns(root, lim);
+  const { runs, skipped } = findRuns(root, lim);
+  opts.skipped?.push(...skipped);
   const runSlugs = slugs(runs.map((x) => x.rel));
   for (const { rel, recordKind } of runs) {
-    const recordRel = rel === '.' ? RECORD_FILE : `${rel}/${RECORD_FILE}`;
+    const recordRel = `${rel}/${RECORD_FILE}`;
     const path = join(root, recordRel);
     if (recordKind !== 'file') { bad.push(`${recordRel}: not a regular file (a symlink is never followed)`); continue; }
     let read;
@@ -299,13 +322,13 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
   if (refused.length > 0) {
     throw new SiteError(`refused to build a publishable site, nothing written; these records cannot be published (use --preview for a marked preview):\n${refused.map((x) => `  ${x}`).join('\n')}`);
   }
-  if (out.length === 0) throw new SiteError('--results holds no record.json; nothing written');
+  if (out.length === 0) throw new SiteError(`--results holds no run at <batch>/<task>/<n>/${RECORD_FILE}${skipped.length > 0 ? ` (${skipped.length} entries skipped)` : ''}; nothing written`);
   return out;
 }
 
 /** The archived output of one run, from the listing already taken (no symlink in it is followed), bounded for the page. */
 function agentFiles(root: string, rel: string, entries: Array<{ rel: string; kind: string; size: number }>, lim: SiteLimits): { files: AgentFile[]; filesNote: string | null } {
-  const base = rel === '.' ? join(root, ARCHIVE_DIR) : join(root, rel, ARCHIVE_DIR);
+  const base = join(root, rel, ARCHIVE_DIR);
   const mine = entries.filter((e) => e.kind !== 'dir');
   const files: AgentFile[] = [];
   let used = 0;
@@ -555,12 +578,15 @@ export function buildSite(opts: BuildOptions): string[] {
   const state = checkOut(out, results, tasksDir);
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   let runs = 0;
+  const skipped: Skipped[] = [];
   const staged = stage(out, (files) => {
-    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits });
+    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped });
     renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells });
     writeReplays(files, loaded.map((l) => l.record), lim);
     runs = loaded.length;
   });
   const warnings = publish(out, state, staged, opts.seams);
-  return [`published the site: ${staged.count} files for ${runs} runs${opts.preview ? ' (preview)' : ''}`, ...warnings];
+  const shown = skipped.slice(0, lim.skippedShown).map((x) => `skipped ${x.rel.slice(0, MAX_SKIPPED_REL)}: ${x.why}`);
+  if (skipped.length > lim.skippedShown) shown.push(`skipped ${skipped.length - lim.skippedShown} more entries (limit MAX_SKIPPED_SHOWN)`);
+  return [`published the site: ${staged.count} files for ${runs} runs read, ${skipped.length} entries skipped${opts.preview ? ' (preview)' : ''}`, ...shown, ...warnings];
 }

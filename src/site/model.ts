@@ -68,7 +68,7 @@ const PROVENANCE: Array<[string, (r: ResultRecord) => string | null]> = [
  * values, traces, file text, host lists) is reachable from it.
  */
 export interface RunSummary {
-  /** Path of the run directory relative to the results directory; bounded by MAX_COLLECTION_DEPTH names. */
+  /** Path of the run directory relative to the results directory; always `<batch>/<task>/<n>`. */
   rel: string;
   slug: string;
   task: string;
