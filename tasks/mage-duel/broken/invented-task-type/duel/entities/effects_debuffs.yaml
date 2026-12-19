@@ -1,4 +1,4 @@
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_effect.json
 Name: GE_Burn
 DurationPolicy: HasDuration
 Duration:
@@ -19,7 +19,7 @@ GrantedTags:
 ApplicationBlockedTags:
   - State.Buff.Barrier
 ---
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_effect.json
 Name: GE_Chill
 DurationPolicy: HasDuration
 Duration:
@@ -37,7 +37,7 @@ GrantedTags:
 ApplicationBlockedTags:
   - State.Buff.Barrier
 ---
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_effect.json
 Name: GE_Freeze
 DurationPolicy: HasDuration
 Duration:

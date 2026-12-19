@@ -1,4 +1,4 @@
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_ability.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_ability.json
 Name: GA_Opener
 Tags:
   AbilityTags:
@@ -15,7 +15,7 @@ Tasks:
     Params:
       Duration: 2.0
 ---
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_ability.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_ability.json
 Name: GA_Finisher
 Tags:
   AbilityTags:

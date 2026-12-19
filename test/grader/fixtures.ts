@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { VERSION } from '@ugas/spec';
 
-export const V = 'v1.0.0-draft.17';
+export const V = `v${VERSION}`;
 const url = (type: string, version = V) => `https://ugas.jbltx.com/${version}/schemas/${type}.json`;
 
 /** The poison-dot reference solution (ugas evals), with the version filled in. */

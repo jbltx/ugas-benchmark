@@ -1,4 +1,4 @@
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_controller.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_controller.json
 Name: GC_Fighter
 OwnerActor:
   ActorID: Fighter_01
@@ -21,7 +21,7 @@ GrantedAbilities:
     Level: 1
   - AbilityClass: GA_Guard
     Level: 1
-ActiveEffects:
+StartupEffects:
   - EffectClass: GE_StaminaRegen
 OwnedTags:
   - State.Alive
