@@ -44,21 +44,28 @@ export const MAX_SKIPPED_REL = 300;
 /** Most records in one site. Each one's bounded summary (RunSummary) stays in memory until the site is written. */
 export const MAX_RECORDS = 5_000;
 /**
- * Most entries listed in one run's archive (`<run>/ugas/`); the listing stops there with a note.
- * Presentation only: the archive is agent-written and never refuses the build. The runner archives
- * at most 10,000 entries a run, so a runner-made archive is listed whole.
+ * Work budget for one run's archive (`<run>/ugas/`), in units: each directory listed, each name a listing
+ * returns (whether it is then kept, noted or fails inspection) and each file opened for embedding costs one.
+ * When it runs out the walk stops with one note. Presentation only: the archive is agent-written and never
+ * refuses the build. The runner archives at most 10,000 entries a run; listing them all costs at most
+ * 1 + 10,000 names + 10,000 directory listings, and embedding at most MAX_EMBED_FILES opens, so a
+ * runner-made archive is listed whole.
  */
-export const MAX_RUN_ARCHIVE_ENTRIES = 20_000;
+export const MAX_RUN_ARCHIVE_ENTRIES = 25_000;
+/** Most notes kept about one run's archive; the rest are counted in one closing note. Presentation only. */
+export const MAX_ARCHIVE_NOTES = 20;
+/** Longest archive note, in code points; a longer one (a deep path) is cut with a mark. */
+export const MAX_ARCHIVE_NOTE_CHARS = 400;
 
 /** Every limit of the builder; tests pass small ones. */
 export interface SiteLimits {
   recordBytes: number; replayBytes: number; collectionEntries: number; skippedShown: number; records: number;
-  runArchiveEntries: number; embedFileBytes: number; embedRunBytes: number; embedFiles: number;
+  runArchiveEntries: number; archiveNotes: number; embedFileBytes: number; embedRunBytes: number; embedFiles: number;
   pageScenarios: number; pageChecks: number; pageFailures: number; matrixCells: number;
 }
 export const LIMITS: SiteLimits = {
   recordBytes: MAX_RECORD_BYTES, replayBytes: MAX_REPLAY_BYTES, collectionEntries: MAX_COLLECTION_ENTRIES, skippedShown: MAX_SKIPPED_SHOWN,
-  records: MAX_RECORDS, runArchiveEntries: MAX_RUN_ARCHIVE_ENTRIES,
+  records: MAX_RECORDS, runArchiveEntries: MAX_RUN_ARCHIVE_ENTRIES, archiveNotes: MAX_ARCHIVE_NOTES,
   embedFileBytes: MAX_EMBED_FILE, embedRunBytes: MAX_EMBED_RUN, embedFiles: MAX_EMBED_FILES,
   pageScenarios: MAX_PAGE_SCENARIOS, pageChecks: MAX_PAGE_CHECKS, pageFailures: MAX_STAGE_FAILURES, matrixCells: MAX_MATRIX_CELLS,
 };
@@ -346,44 +353,81 @@ function findRuns(root: string, lim: SiteLimits, skipped: SkipReport): Array<{ r
   return runs.sort((a, b) => compareStrings(a.rel, b.rel));
 }
 
+/** Notes about one archive, at most `max` kept in the order they are made, each cut to MAX_ARCHIVE_NOTE_CHARS. */
+class ArchiveNotes {
+  private kept: string[] = [];
+  private more = 0;
+  private readonly max: number;
+  constructor(max: number) { this.max = max; }
+  add(note: string): void {
+    if (this.kept.length >= this.max) { this.more += 1; return; }
+    const cps = Array.from(note);
+    this.kept.push(cps.length <= MAX_ARCHIVE_NOTE_CHARS ? note : `${cps.slice(0, MAX_ARCHIVE_NOTE_CHARS).join('')} [cut]`);
+  }
+  /** The kept notes, then one counting the rest, then `last` (the stop note), which is never dropped. */
+  list(last: string | null): string[] {
+    return [...this.kept, ...(this.more > 0 ? [`and ${this.more} more notes not shown (limit MAX_ARCHIVE_NOTES)`] : []), ...(last === null ? [] : [last])];
+  }
+}
+
 /**
  * The archived output under `<run>/ugas/`, agent-written and shown for information only: never throws
- * and never refuses. Listed breadth-first by sorted name, each directory whole or not at all, so what is
- * listed never depends on read order. The walk stops early, never counting what it leaves out, and each
- * omission is a note for the page: a directory at the runner's depth cap (MAX_DEPTH) that is not empty,
- * an unreadable entry, more entries than `lim.runArchiveEntries`, an archive that is not a directory.
+ * and never refuses. Listed breadth-first by sorted name. Each directory listing is kept whole or the walk
+ * stops there (`readDir` reads at most the remaining budget plus one name and then gives up), so what is
+ * listed never depends on the order the operating system returns names in.
+ *
+ * One budget, `lim.runArchiveEntries` units, pays for all work: one per directory listed, one per name a
+ * listing returns, failures included; `agentFiles` then pays one per file it opens from what is left.
+ * Worst case per run: at most B + 1 directory reads, lstat calls and opens together (B the budget), one
+ * listing of at most B + 1 names in memory at once, at most B entries and B queued directories kept, and
+ * at most `lim.archiveNotes` + 2 notes of at most MAX_ARCHIVE_NOTE_CHARS code points each. Embedded bytes
+ * are bounded apart by MAX_EMBED_FILE and MAX_EMBED_RUN.
+ * Each omission is a note: a directory at the runner's depth cap (MAX_DEPTH) that is not empty, an
+ * unreadable entry, the budget running out, an archive that is not a directory.
  */
-export function listArchive(root: string, rel: string, lim: SiteLimits): { entries: TreeEntry[]; notes: string[] } {
+export function listArchive(root: string, rel: string, lim: SiteLimits): { entries: TreeEntry[]; notes: string[]; left: number } {
   const dir = join(root, rel, ARCHIVE_DIR);
   const k = inspect(dir);
-  if (k.kind === 'absent') return { entries: [], notes: [] };
-  if (k.kind === 'error') return { entries: [], notes: [`${ARCHIVE_DIR} cannot be read (${k.code}), not shown`] };
-  if (k.kind !== 'dir') return { entries: [], notes: [`${ARCHIVE_DIR} is a ${k.kind === 'symlink' ? 'symlink' : k.kind === 'file' ? 'file' : 'special file'}, not shown`] };
+  const budget = lim.runArchiveEntries;
+  if (k.kind === 'absent') return { entries: [], notes: [], left: budget };
+  if (k.kind === 'error') return { entries: [], notes: [`${ARCHIVE_DIR} cannot be read (${k.code}), not shown`], left: budget };
+  if (k.kind !== 'dir') return { entries: [], notes: [`${ARCHIVE_DIR} is a ${k.kind === 'symlink' ? 'symlink' : k.kind === 'file' ? 'file' : 'special file'}, not shown`], left: budget };
   const entries: TreeEntry[] = [];
-  const notes: string[] = [];
+  const notes = new ArchiveNotes(lim.archiveNotes);
+  let left = budget;
+  let stop: string | null = null;
+  const stopped = () => `listing stopped after ${entries.length} entries: the work limit of ${budget} reads was reached (limit MAX_RUN_ARCHIVE_ENTRIES)`;
+  /** The sorted names in `d` within the budget, paying for the listing and each name; null when it failed (noted) or the budget ran out (`stop` set). */
+  const list = (d: string, onFail: (code: string) => string): string[] | null => {
+    if (left < 1) { stop = stopped(); return null; }
+    left -= 1;
+    let read;
+    try { read = io.readDir(d ? join(dir, d) : dir, left); } catch (e) { notes.add(onFail(fsFailure(e).code)); return null; }
+    if (read.over || read.names.length > left) { left = 0; stop = stopped(); return null; }
+    left -= read.names.length;
+    return [...read.names].sort(compareStrings);
+  };
   const queue: Array<{ rel: string; depth: number }> = [{ rel: '', depth: 0 }];
-  walk: for (let next = 0; next < queue.length; next += 1) {
+  for (let next = 0; next < queue.length && stop === null; next += 1) {
     const { rel: d, depth } = queue[next];
-    let names: string[];
-    try {
-      const read = io.readDir(d ? join(dir, d) : dir, lim.runArchiveEntries - entries.length);
-      if (read.over) { notes.push(`listing stopped after ${entries.length} entries (limit MAX_RUN_ARCHIVE_ENTRIES)`); break walk; }
-      names = read.names;
-    } catch (e) { notes.push(`${d || '.'}/: cannot be read (${fsFailure(e).code}), not shown`); continue; }
+    const names = list(d, (code) => `${d || '.'}/: cannot be read (${code}), not shown`);
+    if (names === null) continue;
     for (const name of names) {
       const childRel = d ? `${d}/${name}` : name;
       const c = inspect(join(dir, childRel));
-      if (c.kind === 'absent' || c.kind === 'error') { notes.push(`${childRel}: cannot be read (${c.kind === 'error' ? c.code : 'ENOENT'}), not shown`); continue; }
+      if (c.kind === 'absent' || c.kind === 'error') { notes.add(`${childRel}: cannot be read (${c.kind === 'error' ? c.code : 'ENOENT'}), not shown`); continue; }
       entries.push({ rel: childRel, kind: c.kind, size: c.size });
       if (c.kind !== 'dir') continue;
       if (depth + 1 < MAX_DEPTH) { queue.push({ rel: childRel, depth: depth + 1 }); continue; }
       // The runner keeps a directory at its depth cap empty; anything in one here is named, not listed.
+      if (left < 1) { stop = stopped(); break; }
+      left -= 1;
       try {
-        if (io.readDir(join(dir, childRel), 0).over) notes.push(`${childRel}/: deeper than ${MAX_DEPTH} levels, not listed`);
-      } catch (e) { notes.push(`${childRel}/: deeper than ${MAX_DEPTH} levels and cannot be read (${fsFailure(e).code}), not listed`); }
+        if (io.readDir(join(dir, childRel), 0).over) notes.add(`${childRel}/: deeper than ${MAX_DEPTH} levels, not listed`);
+      } catch (e) { notes.add(`${childRel}/: deeper than ${MAX_DEPTH} levels and cannot be read (${fsFailure(e).code}), not listed`); }
     }
   }
-  return { entries: entries.sort((a, b) => compareStrings(a.rel, b.rel)), notes };
+  return { entries: entries.sort((a, b) => compareStrings(a.rel, b.rel)), notes: notes.list(stop), left };
 }
 
 /**
@@ -434,7 +478,7 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     });
     if (tooBig !== null) { bad.push(tooBig); continue; }
     const archive = listArchive(root, rel, lim);
-    const files = agentFiles(root, rel, archive.entries, archive.notes, lim);
+    const files = agentFiles(root, rel, archive.entries, archive.notes, archive.left, lim);
     const run = summarise(rel, runSlug, r);
     const full: RunEntry = { rel, slug: runSlug, record: r, checks: behaviourChecks(r), outcome: outcomeOf(r), config: configKey(r), flags: flagsOf(r) };
     const caps: PageCaps = { scenarios: lim.pageScenarios, checks: lim.pageChecks, failures: lim.pageFailures };
@@ -450,7 +494,8 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
 }
 
 /** The archived output of one run, from the listing already taken (no symlink in it is followed), bounded for the page. */
-function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: string[], lim: SiteLimits): { files: AgentFile[]; filesNote: string | null } {
+function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: string[], budgetLeft: number, lim: SiteLimits): { files: AgentFile[]; filesNote: string | null } {
+  let left = budgetLeft;
   const base = join(root, rel, ARCHIVE_DIR);
   const mine = entries.filter((e) => e.kind !== 'dir');
   const files: AgentFile[] = [];
@@ -460,6 +505,9 @@ function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: 
     if (e.kind !== 'file') { files.push({ rel: name, text: null, note: `${e.kind === 'symlink' ? 'symlink' : 'special file'}, not shown` }); continue; }
     const room = Math.min(lim.embedFileBytes, lim.embedRunBytes - used);
     if (room <= 0) { files.push({ rel: name, text: null, note: 'not shown: this page already embeds the most it holds' }); continue; }
+    // Each open, failed or not, is paid from the archive's work budget (MAX_RUN_ARCHIVE_ENTRIES).
+    if (left < 1) { files.push({ rel: name, text: null, note: 'not shown: the work limit for this archive was reached (limit MAX_RUN_ARCHIVE_ENTRIES)' }); continue; }
+    left -= 1;
     try {
       const { bytes, size } = readBounded(join(base, e.rel), room);
       let text: string;

@@ -241,13 +241,32 @@ export interface SiteData {
 const byString = <T>(key: (t: T) => string) => (a: T, b: T) => compareStrings(key(a), key(b));
 
 /**
- * Each label made unique: a label that two keys share gets its key appended, so two different things are
- * never shown as one. `labels` maps each key to its label; the result maps each key to what is shown.
+ * Each label made unique, by construction. `labels` maps each key to its label; the result maps each key
+ * to what is shown. A label that two keys share gets `[suffix(key)]` appended. Then every key whose label
+ * is still shared, or ends like a fallback (`[<tag> <64 hex digits>]`, so it could equal one), gets the
+ * fallback `<label> [<tag> <id(key)>]`, where `id` is one-to-one and gives 64 hex digits. Fallback labels
+ * end with distinct ids in a fixed form, so they differ from each other; the others were unique after the
+ * first step and do not end in that form, so they differ from each other and from every fallback. The
+ * last check throws if a change ever breaks this. Linear in the keys, apart from the map operations.
  */
-export function distinctLabels(labels: Map<string, string>, suffix: (key: string) => string): Map<string, string> {
-  const uses = new Map<string, number>();
-  for (const l of labels.values()) uses.set(l, (uses.get(l) ?? 0) + 1);
-  return new Map([...labels].map(([k, l]) => [k, uses.get(l)! > 1 ? `${l} [${suffix(k)}]` : l]));
+export function distinctLabels(labels: Map<string, string>, suffix: (key: string) => string, tag: string, id: (key: string) => string): Map<string, string> {
+  const uses = (ls: Iterable<string>) => { const m = new Map<string, number>(); for (const l of ls) m.set(l, (m.get(l) ?? 0) + 1); return m; };
+  const u0 = uses(labels.values());
+  const first = new Map([...labels].map(([k, l]) => [k, u0.get(l)! > 1 ? `${l} [${suffix(k)}]` : l]));
+  const u1 = uses(first.values());
+  const fallbackForm = new RegExp(`\\[${tag} [0-9a-f]{64}\\]$`);
+  const out = new Map([...first].map(([k, l]) => {
+    if (u1.get(l)! === 1 && !fallbackForm.test(l)) return [k, l];
+    const x = id(k);
+    if (!/^[0-9a-f]{64}$/.test(x)) throw new Error(`internal error: label id for ${tag} is not 64 hex digits`);
+    return [k, `${labels.get(k)!} [${tag} ${x}]`];
+  }));
+  const seen = new Set<string>();
+  for (const l of out.values()) {
+    if (seen.has(l)) throw new Error(`internal error: two ${tag} labels are the same after disambiguation`);
+    seen.add(l);
+  }
+  return out;
 }
 
 export function provenance(runs: RunSummary[]): ProvenanceField[] {
@@ -260,7 +279,7 @@ export function provenance(runs: RunSummary[]): ProvenanceField[] {
       if (e === undefined) m.set(k, { value: v, runs: 1 }); else e.runs += 1;
     }
     const keys = [...m.keys()].sort(compareStrings);
-    const labels = distinctLabels(new Map(keys.flatMap((k) => { const v = m.get(k)!.value; return v === null ? [] : [[k, v.join(' ')] as [string, string]]; })), (k) => `parts ${k}`);
+    const labels = distinctLabels(new Map(keys.flatMap((k) => { const v = m.get(k)!.value; return v === null ? [] : [[k, v.join(' ')] as [string, string]]; })), (k) => `parts ${k}`, 'parts', sha256hex);
     return { name, values: keys.map((k) => ({ value: labels.get(k) ?? null, runs: m.get(k)!.runs })) };
   });
 }
@@ -285,7 +304,7 @@ export function siteData(input: RunSummary[], preview: boolean): SiteData {
   const byConfig = groupBy(runs, (r) => r.config_id);
   // Configurations in label order, ties broken by identity: a total order whatever the input order.
   const ids = [...byConfig.keys()].sort((a, b) => compareStrings(byConfig.get(a)![0].config, byConfig.get(b)![0].config) || compareStrings(a, b));
-  const label = distinctLabels(new Map(ids.map((id) => [id, byConfig.get(id)![0].config])), (id) => `config ${id}`);
+  const label = distinctLabels(new Map(ids.map((id) => [id, byConfig.get(id)![0].config])), (id) => `config ${id}`, 'config', (id) => id);
   const configs = ids.map((id) => label.get(id)!);
   // A task is its record text through capText, which is one-to-one: text kept whole is at most
   // MAX_SUMMARY_TEXT code points, longer text is more than that and carries its value's sha256.

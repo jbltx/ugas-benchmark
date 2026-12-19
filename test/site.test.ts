@@ -11,7 +11,7 @@ import { runOne } from '../src/runner/run.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
-import { identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
+import { configId, configKey, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
 import { indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -67,9 +67,9 @@ function results(records: ResultRecord[], output: Record<string, string> = { 'fi
   return root;
 }
 
-function build(res: string, opts: { preview?: boolean; viewer?: string | null; out?: string; limits?: Partial<SiteLimits> } = {}): string {
+function build(res: string, opts: { preview?: boolean; viewer?: string | null; out?: string; limits?: Partial<SiteLimits>; io?: Partial<SiteIo> } = {}): string {
   const out = opts.out ?? join(tmp('ugas-site-out-'), 'site');
-  buildSite({ results: res, out, preview: opts.preview ?? false, viewer: opts.viewer ?? null, limits: opts.limits });
+  buildSite({ results: res, out, preview: opts.preview ?? false, viewer: opts.viewer ?? null, limits: opts.limits, seams: opts.io ? { io: opts.io } : undefined });
   return out;
 }
 
@@ -408,7 +408,7 @@ describe('limits', () => {
     refuses(res, { collectionEntries: 7 }, /more than 7 entries searched for records \(limit MAX_COLLECTION_ENTRIES/);
     const out = build(res, { limits: { runArchiveEntries: 31 } });
     const page = readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
-    expect(page).toContain('listing stopped after 2 entries (limit MAX_RUN_ARCHIVE_ENTRIES)');
+    expect(page).toContain('listing stopped after 2 entries: the work limit of 31 reads was reached (limit MAX_RUN_ARCHIVE_ENTRIES)');
   });
 
   it('records: at the limit passes, one over refuses', () => {
@@ -437,10 +437,10 @@ describe('limits', () => {
 describe('run archives never refuse the build', () => {
   const ARCHIVE = join('b', 'fireball', '1', 'ugas');
   /** The site built from one passing run whose archive `make` fills (nothing when null), and its run page. */
-  const site = (make: ((archive: string) => void) | null, limits?: Partial<SiteLimits>) => {
-    const res = results([good()], {});
+  const site = (make: ((archive: string) => void) | null, limits?: Partial<SiteLimits>, io?: (archive: string) => Partial<SiteIo>) => {
+    const res = realpathSync(results([good()], {}));
     if (make) make(join(res, ARCHIVE));
-    const out = build(res, { limits });
+    const out = build(res, { limits, io: io?.(join(res, ARCHIVE)) });
     const page = readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
     return { index: readFileSync(join(out, 'index.html'), 'utf8'), data: readFileSync(join(out, 'data.json'), 'utf8'), page };
   };
@@ -491,6 +491,84 @@ describe('run archives never refuse the build', () => {
     const f = site((a) => writeFileSync(a, 'x'));
     expect(f.page).toContain('ugas is a file, not shown');
     same(f);
+  });
+
+  const failing = (code: string) => Object.assign(new Error(`${code}: injected`), { code });
+  /** Seams that count every call under the archive, make lstat fail for files named `bad*`, and list each directory in `order`. */
+  const counted = (calls: { n: number }, order: (names: string[]) => string[] = (x) => x) => (archive: string): Partial<SiteIo> => ({
+    lstat: (p) => { if (p.startsWith(archive)) calls.n += 1; if (p.startsWith(archive) && /\/bad[^/]*$/.test(p)) throw failing('EACCES'); return lstatSync(p); },
+    readDir: (p, n) => {
+      if (!p.startsWith(archive)) return readDirBounded(p, n);
+      calls.n += 1;
+      const r = readDirBounded(p, n);
+      calls.n += r.names.length;
+      return { names: order(r.names), over: r.over };
+    },
+    open: (p, f) => { if (p.startsWith(archive)) calls.n += 1; return openSync(p, f); },
+  });
+  const twoDirsWithBadFiles = (a: string) => { for (const d of ['d1', 'd2']) { mkdirSync(join(a, d), { recursive: true }); writeFileSync(join(a, d, 'bad.txt'), 'x'); } };
+
+  it('counts entries that cannot be inspected against the work budget (the reviewer case, a limit of 3)', () => {
+    const calls = { n: 0 };
+    const s = site(twoDirsWithBadFiles, { runArchiveEntries: 3 }, counted(calls));
+    // Root listing (1) and its two names (2) spend the budget; d1 and d2 are never listed, so no bad file is inspected.
+    expect(s.page).toContain('listing stopped after 2 entries: the work limit of 3 reads was reached');
+    expect(s.page).not.toContain('bad.txt');
+    // The archive's own lstat, then at most the budget of work.
+    expect(calls.n).toBeLessThanOrEqual(1 + 3 + 2);
+    same(s);
+    const all = { n: 0 };
+    const t = site(twoDirsWithBadFiles, { runArchiveEntries: 7 }, counted(all));
+    expect(t.page).toContain('d1/bad.txt: cannot be read (EACCES), not shown');
+    expect(t.page).toContain('d2/bad.txt: cannot be read (EACCES), not shown');
+    expect(t.page).not.toContain('listing stopped');
+    same(t);
+    for (const budget of [1, 2, 4, 5, 6]) {
+      const c = { n: 0 };
+      same(site(twoDirsWithBadFiles, { runArchiveEntries: budget }, counted(c)));
+      // Lstat calls are paid by the names that were listed; one listing reads at most one name over the budget.
+      expect(c.n, `budget ${budget}`).toBeLessThanOrEqual(1 + 2 * budget + 1);
+    }
+  });
+
+  it('never keeps a directory listing longer than the budget, and asks for no more than the budget', () => {
+    const limits: number[] = [];
+    const s = site((a) => { mkdirSync(a); for (let i = 0; i < 50; i++) writeFileSync(join(a, `f${i}.txt`), 'x'); }, { runArchiveEntries: 10 },
+      (archive) => ({ readDir: (p, n) => { if (p.startsWith(archive)) limits.push(n); return readDirBounded(p, n); } }));
+    expect(limits).toEqual([9]);
+    expect(s.page).toContain('listing stopped after 0 entries: the work limit of 10 reads was reached');
+    same(s);
+  });
+
+  it('keeps at most the note limit, counts the rest and cuts long notes', () => {
+    const s = site((a) => { mkdirSync(a); for (let i = 0; i < 12; i++) writeFileSync(join(a, `bad${String(i).padStart(2, '0')}.txt`), 'x'); writeFileSync(join(a, `bad-${'n'.repeat(250)}`), 'x'); },
+      { archiveNotes: 5 }, counted({ n: 0 }));
+    expect(s.page.match(/: cannot be read \(EACCES\), not shown/g)).toHaveLength(5);
+    expect(s.page).toContain('and 8 more notes not shown (limit MAX_ARCHIVE_NOTES)');
+    same(s);
+    const long = site((a) => { let d = a; for (let i = 0; i < 3; i++) d = join(d, 'd'.repeat(200)); mkdirSync(d, { recursive: true }); writeFileSync(join(d, 'bad.txt'), 'x'); }, {}, counted({ n: 0 }));
+    expect(long.page).toContain(`${'d'.repeat(200)}/${'d'.repeat(199)} [cut]`);
+    same(long);
+  });
+
+  it('lists the same archive whatever order the directory names come in, also when the budget cuts it', () => {
+    const fill = (a: string) => { for (const d of ['a', 'b', 'c']) { mkdirSync(join(a, d), { recursive: true }); for (let i = 0; i < 4; i++) writeFileSync(join(a, d, `f${i}`), `${d}${i}`); } writeFileSync(join(a, 'bad'), 'x'); };
+    for (const limits of [{}, { runArchiveEntries: 9 }, { runArchiveEntries: 12 }]) {
+      const want = site(fill, limits, counted({ n: 0 })).page;
+      expect(site(fill, limits, counted({ n: 0 }, (x) => [...x].reverse())).page).toBe(want);
+      expect(site(fill, limits, counted({ n: 0 }, (x) => [...x.filter((_, i) => i % 2), ...x.filter((_, i) => !(i % 2))])).page).toBe(want);
+    }
+  });
+
+  it('pays each file opened for embedding, failed or not, from the same budget', () => {
+    const opens: string[] = [];
+    // Root listing and 3 names: 4; one open left.
+    const s = site((a) => { mkdirSync(a); for (const n of ['a', 'b', 'c']) writeFileSync(join(a, n), n); }, { runArchiveEntries: 5 },
+      (archive) => ({ open: (p, f) => { if (p.startsWith(archive)) { opens.push(p); throw failing('EIO'); } return openSync(p, f); } }));
+    expect(opens).toHaveLength(1);
+    expect(s.page).toContain('cannot be read (EIO), not shown');
+    expect(s.page.match(/the work limit for this archive was reached/g)).toHaveLength(2);
+    same(s);
   });
 
   it('more entries than the listing limit, a large file and odd names: listed up to the limits, with notes', () => {
@@ -1012,6 +1090,49 @@ describe('identities never collide and never split', () => {
     expect(data.leaderboard).toHaveLength(2);
     expect(new Set(data.configs).size).toBe(2);
     expect(new Set(data.leaderboard.map((r) => r.config_id)).size).toBe(2);
+  });
+
+  it('keeps final configuration labels distinct when a label equals a generated one (the reviewer case and a chain)', () => {
+    const a = good('x (effort high)'); a.run.effort = null;
+    const b = good('x'); b.run.effort = 'high';
+    const shared = siteData([sum(a, 'b/t/1'), sum(b, 'b/t/2')], true).leaderboard.map((r) => r.config);
+    const c = clone(a); c.run.driver = { ...a.run.driver!, version: `${a.run.driver!.version} [config ${configId(a)}]` };
+    // A fourth label equal to the generated label of the third.
+    const d = clone(c); d.run.effort = 'low'; d.run.model = 'x (effort high)';
+    const e = clone(c); e.run.model = 'x (effort high)'; e.run.driver = { ...c.run.driver!, version: `${c.run.driver!.version} [config ${configId(c)}]` };
+    const recs = [a, b, c, d, e];
+    const runs = recs.map((r, i) => sum(r, `b/t/${i + 1}`));
+    const data = siteData(runs, true);
+    expect(shared).toContain(configKey(c));
+    expect(data.leaderboard).toHaveLength(5);
+    expect(new Set(data.configs).size).toBe(5);
+    expect(new Set(data.leaderboard.map((r) => r.config)).size).toBe(5);
+    expect(new Set(data.matrix.map((m) => m.config)).size).toBe(5);
+    const want = stableStringify(data);
+    for (let k = 0; k < recs.length; k++) expect(stableStringify(siteData([...runs.slice(k), ...runs.slice(0, k)].reverse(), true))).toBe(want);
+  });
+
+  it('distinctLabels: unique by construction, and a chain of look-alike labels terminates', () => {
+    const h = (n: number) => n.toString(16).padStart(64, '0');
+    const labels = new Map([[h(1), 'L'], [h(2), 'L'], [h(3), `L [config ${h(1)}]`], [h(4), `L [config ${h(1)}] [config ${h(3)}]`], [h(5), `L [config ${h(9)}]`], [h(6), 'M']]);
+    const out = distinctLabels(labels, (k) => `config ${k}`, 'config', (k) => k);
+    expect(new Set(out.values()).size).toBe(6);
+    expect(out.get(h(6))).toBe('M');
+    expect(out.get(h(1))).toBe(`L [config ${h(1)}]`);
+    expect(out.get(h(3))).toBe(`L [config ${h(1)}] [config ${h(3)}]`);
+    const shuffled = new Map([...labels].reverse());
+    expect([...distinctLabels(shuffled, (k) => `config ${k}`, 'config', (k) => k)].sort()).toEqual([...out].sort());
+    expect(() => distinctLabels(new Map([['a', `x [config ${h(1)}]`]]), (k) => k, 'config', () => 'not hex')).toThrow('internal error');
+  });
+
+  it('keeps runtime labels distinct when the parts join the same, also against a look-alike label', () => {
+    const rt = (name: string, version: string) => { const r = good(); r.runtime = { ...r.runtime!, name, version }; return r; };
+    const first = siteData([sum(rt('a b', 'c'), 'b/t/1'), sum(rt('a', 'b c'), 'b/t/2')], true).provenance.find((f) => f.name === 'runtime version')!;
+    const generated = first.values[0].value!;
+    const runs = [sum(rt('a b', 'c'), 'b/t/1'), sum(rt('a', 'b c'), 'b/t/2'), sum(rt(generated.slice(0, generated.indexOf(' ')), generated.slice(generated.indexOf(' ') + 1)), 'b/t/3')];
+    const values = siteData(runs, true).provenance.find((f) => f.name === 'runtime version')!.values.map((v) => v.value);
+    expect(values).toHaveLength(3);
+    expect(new Set(values).size).toBe(3);
   });
 
   it('tells null, the empty string and the text null apart for effort and driver version', () => {
