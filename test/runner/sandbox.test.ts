@@ -534,3 +534,54 @@ describe.skipIf(process.platform !== 'darwin')('the sandbox and the leak check a
     }
   }, 60_000);
 });
+
+/** A probe runner that answers every probe with one result and never runs anything. */
+function fixedExec(r: { code: number | null; stderr?: string; error?: string | null }): typeof runTracked {
+  return async () => ({ code: r.code, stdout: '', stderr: r.stderr ?? '', error: r.error ?? null });
+}
+
+describe('three probe outcomes: expected, unexpected, and could not test', () => {
+  it('a deny probe that fails for another reason, or times out, could not test: it fails the gate and says why', async () => {
+    for (const exec of [fixedExec({ code: 1, stderr: 'cat: x: No such file or directory\n' }), fixedExec({ code: null, error: 'timed out after 30000 ms' }), fixedExec({ code: 1, stderr: "OSError: AF_UNIX path too long\n" })]) {
+      const probes = await runSandboxProbes(stubSetup(), { exec });
+      const denies = probes.filter((p) => p.name.includes('denies'));
+      expect(denies.length).toBe(8);
+      for (const p of denies) {
+        expect(p.ok, p.name).toBe(false);
+        expect(p.outcome, p.name).toBe('untested');
+        expect(p.detail, p.name).toMatch(/^could not test: /);
+      }
+      for (const p of probes.filter((x) => x.name.includes('allows') || x.name.includes('imports') || x.name.includes('--version'))) expect(p.ok, p.name).toBe(false);
+    }
+  }, 60_000);
+
+  it('an allow probe whose program is missing or times out could not test; one the sandbox denies is unexpected', async () => {
+    const missing = await runSandboxProbes(stubSetup(), { exec: fixedExec({ code: null, error: 'spawn /x ENOENT' }) });
+    expect(missing.find((p) => p.name === 'sandbox claude --version')!.outcome).toBe('untested');
+    expect(missing.find((p) => p.name === 'sandbox claude --version')!.detail).toMatch(/^could not test: /);
+    const denied = await runSandboxProbes(stubSetup(), { exec: fixedExec({ code: 1, stderr: 'Operation not permitted\n' }) });
+    expect(denied.find((p) => p.name === 'sandbox claude --version')!.outcome).toBe('unexpected');
+    expect(denied.find((p) => p.name === 'sandbox denies reading the checkout')!.outcome).toBe('expected');
+  }, 60_000);
+});
+
+describe.skipIf(process.platform !== 'darwin')('the probes under a long temp directory, and one with a space (macOS only)', () => {
+  const under = async (tmpVar: string) => {
+    mkdirSync(tmpVar, { recursive: true });
+    const saved = process.env.TMPDIR;
+    process.env.TMPDIR = tmpVar;
+    try { return await runSandboxProbes(stubSetup()); } finally { process.env.TMPDIR = saved; }
+  };
+  it('passes every probe with a temp directory whose socket path would exceed 104 bytes', async () => {
+    const long = join(tmp(), 'a-rather-long-directory-name', 'and-another-nested-one-below-it', 'and-one-more-level');
+    expect(join(long, 'ugas-bench-sandbox-sock-XXXXXX', 's').length).toBeGreaterThan(104);
+    const probes = await under(long);
+    expect(probes.filter((p) => !p.ok), JSON.stringify(probes)).toEqual([]);
+  }, 60_000);
+  it('passes every probe with a temp directory holding a space', async () => {
+    const spaced = tmp('u s-');
+    expect(join(spaced, 'ugas-bench-sandbox-sock-XXXXXX', 's').length).toBeLessThanOrEqual(103);
+    const probes = await under(spaced);
+    expect(probes.filter((p) => !p.ok), JSON.stringify(probes)).toEqual([]);
+  }, 60_000);
+});
