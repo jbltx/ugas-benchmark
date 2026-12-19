@@ -9,6 +9,7 @@ import { stubExecutable, tmp } from './helpers.ts';
 const HARNESS = fileURLToPath(new URL('./fixtures/interrupt-harness.ts', import.meta.url));
 const THROW_LAST = fileURLToPath(new URL('./fixtures/throw-last.ts', import.meta.url));
 const CLI = fileURLToPath(new URL('../../src/runner/cli.ts', import.meta.url));
+const SIGNAL_AT = fileURLToPath(new URL('./fixtures/signal-at.ts', import.meta.url));
 
 /** Every process group or pid this file started, stopped in `afterEach` whatever the test did. */
 const started: number[] = [];
@@ -66,8 +67,8 @@ setInterval(() => {}, 1000);
 }
 
 /** Starts `args` under Node in its own group, so cleanup can stop it and anything it left by one id. */
-function startNode(args: string[], cwd?: string): { child: ChildProcess; exit: Promise<{ code: number | null; stderr: string }> } {
-  const child = spawn(process.execPath, args, { cwd, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+function startNode(args: string[], cwd?: string, env?: NodeJS.ProcessEnv): { child: ChildProcess; exit: Promise<{ code: number | null; stderr: string }> } {
+  const child = spawn(process.execPath, args, { cwd, env: env ?? process.env, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
   started.push(-child.pid!);
   let stderr = '';
   child.stderr!.on('data', (d: Buffer) => { stderr += d.toString(); });
@@ -159,5 +160,32 @@ describe.skipIf(process.platform === 'win32')('runner interrupted, more paths', 
     const records = readdirSync(batch).filter((n) => existsSync(join(batch, n, 'record.json')));
     expect(records.length).toBeLessThan(total);
     expect(stderr).toMatch(/not started: the runner was interrupted \(SIGTERM\)/);
+  }, 60_000);
+
+  /** A one-run CLI batch with the fake driver, where the runner signals itself at step `at`. */
+  async function signalledBatch(at: 'agent' | 'grade') {
+    const runsRoot = tmp('ugas-bench-runs-');
+    const outRoot = tmp('ugas-bench-out-');
+    const { exit } = startNode(['--import', SIGNAL_AT, CLI, 'run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--repeat', '1',
+      '--run-id', 'one', '--runs-dir', runsRoot, '--out', outRoot], undefined, { ...process.env, UGAS_TEST_SIGNAL_AT: at });
+    const { code, stderr } = await exit;
+    const record = JSON.parse(readFileSync(join(outRoot, 'one', 'fireball', '1', 'record.json'), 'utf8'));
+    return { code, stderr, record, summary: existsSync(join(outRoot, 'one', 'summary.json')) };
+  }
+
+  it('a signal before the snapshot of the last run marks that run interrupted and exits 143', async () => {
+    const { code, stderr, record } = await signalledBatch('agent');
+    expect(code, stderr).toBe(143);
+    expect(record.run.exit).toBe('error');
+    expect(record.run.error).toMatch(/^interrupted \(SIGTERM\): before the output was snapshotted/);
+  }, 60_000);
+
+  it('a signal during the grading of the last run keeps its grade, notes the interruption and exits 143', async () => {
+    const { code, stderr, record, summary } = await signalledBatch('grade');
+    expect(code, stderr).toBe(143);
+    expect(record.run.exit).toBe('ok');
+    expect(record.grade.pass).toBe(true);
+    expect(record.run.error).toMatch(/the batch was interrupted \(SIGTERM\) after this run was snapshotted/);
+    expect(summary).toBe(true);
   }, 60_000);
 });
