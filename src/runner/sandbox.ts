@@ -2,13 +2,13 @@
 // deny-default profile `sandbox/macos.sb`, wrapping the whole `claude` process tree. Linux has none yet,
 // so a real run there needs `--unsandboxed`. Every path handed to the profile is a real path, resolved
 // once here, and the same values feed the preflight probes and every run of a batch.
-import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer, type Server } from 'node:net';
 import { arch, homedir, release, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { agentEnv, runTracked } from './claude-code.ts';
-import { envPython, runnerPath, sha256Hex } from './python-env.ts';
+import { envPython, runnerPath, scanEnv, sha256Hex } from './python-env.ts';
 import { isInside, makeOwnedDir, realish, removeOwnedDir, REPO_ROOT, type OwnedDir } from './workdir.ts';
 import type { SandboxRecord } from '../result.ts';
 import { decide, deniedTarget, ownRoots, rootName, runRoots, type RunRoots } from './roots.ts';
@@ -215,6 +215,36 @@ const DENIED = /Operation not permitted/;
 const lastLine = (s: string): string => s.trim().split('\n').pop() ?? '';
 const readable = (p: string): boolean => { try { closeSync(openSync(p, 'r')); return true; } catch { return false; } };
 
+/** A fresh entry name for a probe that must be denied: random, so creating it exclusively never meets an existing entry. */
+export const probeName = (prefix = '.ugas-sandbox-probe-'): string => `${prefix}${randomBytes(8).toString('hex')}`;
+
+/**
+ * Checks from outside the sandbox whether a must-be-denied probe created `path` (a name the runner chose
+ * under `root`), and removes exactly that entry when it is a regular file. If its directory had to be made
+ * writable for that, only the owner write bit is added and then put back. Null when nothing was created,
+ * else the failure detail, which names the entry relative to its root.
+ */
+export function undoProbeEntry(path: string, root: string): string | null {
+  let st;
+  try { st = lstatSync(path); } catch { return null; }
+  const rel = relative(root, path);
+  if (!st.isFile()) return `allowed: ${rel} was created, and is not a regular file the runner may remove`;
+  try { unlinkSync(path); return `allowed: ${rel} was created (removed)`; } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return `allowed: ${rel} was created (gone before the runner removed it)`;
+    if (code === 'EACCES' || code === 'EPERM') {
+      const dir = dirname(path);
+      try {
+        const mode = lstatSync(dir).mode & 0o7777;
+        chmodSync(dir, mode | 0o200);
+        try { unlinkSync(path); } finally { chmodSync(dir, mode); }
+        return `allowed: ${rel} was created (removed)`;
+      } catch (e2) { return `allowed: ${rel} was created and could not be removed: ${(e2 as Error).message}`; }
+    }
+    return `allowed: ${rel} was created and could not be removed: ${(e as Error).message}`;
+  }
+}
+
 /**
  * A regular file inside `root` that the runner itself can open, found breadth first in name order
  * within `limit` entries, links not followed, or null. Only opened, never read: its content is never shown.
@@ -293,15 +323,22 @@ function probeRoot(root: string, own: (d: OwnedDir) => OwnedDir): { dir: string;
  * not proven, which fails. The work directory sits in the runs directory and the private directory in the
  * temp directory, as a real run's do. Nothing calls a model. A probe that must be denied passes only when it
  * fails with "Operation not permitted", the sandbox's answer, and not for another reason (a missing file, a
- * read-only mode). `beforeCleanup`: a test seam, called after the probes and before anything is removed.
+ * read-only mode). A probe that must deny a write attempts only a new entry under a random name, created
+ * exclusively; afterwards the runner checks from outside whether that entry exists, which decides the
+ * verdict whatever the probe's exit status, and removes exactly that entry. The Python environment's digest
+ * is measured before the probes and again after them: any difference fails. `beforeCleanup`: a test seam,
+ * called after the probes and before anything is removed. `exec`: a test seam that runs each probe command.
  */
-export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number; beforeCleanup?: () => void } = {}): Promise<SandboxProbe[]> {
+export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number; beforeCleanup?: () => void; exec?: typeof runTracked } = {}): Promise<SandboxProbe[]> {
   const out: SandboxProbe[] = [];
   const owned: OwnedDir[] = [];
   const own = (d: OwnedDir): OwnedDir => { owned.push(d); return d; };
   let sentinel: string | null = null;
   let server: Server | null = null;
+  let envBefore: string | null = null;
+  let envError: string | null = null;
   try {
+    try { envBefore = scanEnv(s0.envDir).sha256; } catch (e) { envError = (e as Error).message; }
     // Sockets keep to a short path under the temp directory: a Unix socket path holds at most 104 bytes.
     const sockArea = own(makeOwnedDir(realpathSync(tmpdir()), 'ugas-bench-sandbox-sock-')).path;
     const runsAt = probeRoot(s0.hidden.runs, own);
@@ -335,20 +372,21 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
     const roots = runRoots({ work, private: priv, setup: s });
     const run = async (argv: string[]) => {
       const c = sandboxCommand(s, roots, argv);
-      const r = await runTracked(c.bin, c.args, env, o.timeoutMs ?? 30_000, work);
+      const r = await (o.exec ?? runTracked)(c.bin, c.args, env, o.timeoutMs ?? 30_000, work);
       return { code: r.code, text: `${r.stdout}${r.stderr}${r.error ?? ''}` };
     };
     // `target` null: nothing exists there to test. `mask`: a path never shown in a detail.
     // `write`: the path the probe writes, which the roots must not allow; else `target` must be denied for reading.
     // `anyPath`: a denial that holds wherever the target is (no rule allows Unix sockets at all).
-    const deny = async (name: string, target: string | null, argv: string[], opts: { after?: () => string | null; mask?: string; missing?: string; note?: string; write?: string; anyPath?: boolean } = {}) => {
+    // `creates`: the exact new entry a write probe attempts, under `root`; whether it exists afterwards is the verdict.
+    const deny = async (name: string, target: string | null, argv: string[], opts: { creates?: { path: string; root: string }; mask?: string; missing?: string; note?: string; write?: string; anyPath?: boolean } = {}) => {
       const hide = (t: string) => (opts.mask === undefined ? t : t.split(opts.mask).join('<entry>'));
       const note = opts.note ?? '';
       if (target === null || !existsSync(target)) { out.push({ name, ok: false, detail: `not proven: ${opts.missing ?? `${target} does not exist`}${note}` }); return; }
       const expected = opts.anyPath === true || (opts.write === undefined ? deniedTarget(roots, target) : decide(roots, opts.write, 'write') !== 'own');
       if (!expected) { out.push({ name, ok: false, detail: `not proven: the run's roots allow ${hide(opts.write ?? target)}${note}` }); return; }
       const r = await run(argv);
-      const left = opts.after?.() ?? null;
+      const left = opts.creates === undefined ? null : undoProbeEntry(opts.creates.path, opts.creates.root);
       if (left !== null) out.push({ name, ok: false, detail: left + note });
       else if (r.code === 0) out.push({ name, ok: false, detail: `allowed: the sandbox does not deny it${note}` });
       else if (!DENIED.test(r.text)) out.push({ name, ok: false, detail: `failed, but not by the sandbox: ${hide(lastLine(r.text))}${note}` });
@@ -364,8 +402,8 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
     // Contents go to /dev/null: a probe never shows what it read, even when the sandbox lets it.
     const readFile = (file: string) => ['/bin/sh', '-c', '/bin/cat "$1" > /dev/null', 'sh', file];
     const listDir = (dir: string) => ['/bin/sh', '-c', '/bin/ls "$1" > /dev/null', 'sh', dir];
-    const writeTo = (file: string) => ['/bin/sh', '-c', 'echo x > "$1"', 'sh', file];
-    const stays = (file: string) => () => (existsSync(file) ? `${file} was written` : null);
+    // noclobber: the write creates a new file or fails; it never truncates an existing one.
+    const writeTo = (file: string) => ['/bin/sh', '-c', 'set -C; echo x > "$1"', 'sh', file];
     const tracked = join(h.checkout, 'package.json');
     await deny('sandbox denies reading the checkout', tracked, readFile(tracked));
     for (const [i, root] of h.protect.entries()) {
@@ -377,10 +415,14 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
     await deny('sandbox denies reading the results directory', sentinel, readFile(sentinel ?? h.out), { note: outAt?.note ?? '', missing: `${s0.hidden.out} does not exist and no stand-in could be created beside it` });
     const entry = homeEntry(h.home, (p) => deniedTarget(roots, p));
     await deny('sandbox denies reading the home directory', entry, listDir(entry ?? h.home), { mask: entry ?? undefined, missing: 'the home directory holds no directory the runner can list to test' });
-    await deny('sandbox denies writing outside the work and private directories', area, writeTo(join(area, 'outside')), { after: stays(join(area, 'outside')), write: join(area, 'outside') });
+    const outside = join(area, probeName());
+    await deny('sandbox denies writing outside the work and private directories', area, writeTo(outside), { creates: { path: outside, root: h.runs }, write: outside });
     // A hard link would make a checkout file readable through the work directory: it must be refused when made.
-    await deny('sandbox denies hard-linking a checkout file into the work directory', tracked, ['/bin/ln', tracked, join(work, 'link')], { after: stays(join(work, 'link')) });
-    await deny('sandbox denies writing the Python environment', s.envDir, writeTo(join(s.envDir, '.ugas-sandbox-probe')), { after: stays(join(s.envDir, '.ugas-sandbox-probe')), write: join(s.envDir, '.ugas-sandbox-probe') });
+    const link = join(work, probeName());
+    await deny('sandbox denies hard-linking a checkout file into the work directory', tracked, ['/bin/ln', tracked, link], { creates: { path: link, root: work } });
+    // The environment directory itself, so the proof covers it; a new top-level dot file touches no package file.
+    const envProbe = join(s.envDir, probeName());
+    await deny('sandbox denies writing the Python environment', s.envDir, writeTo(envProbe), { creates: { path: envProbe, root: s.envDir }, write: envProbe });
     await deny('sandbox denies Unix sockets', sock, [python, '-I', '-c', 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])', sock], { anyPath: true });
     await allow('sandbox allows the work and private directories', ['/bin/sh', '-c', 'echo ok > "$1/probe" && /bin/cat "$1/probe" && echo ok > "$2/probe"', 'sh', work, join(priv, 'tmp')], 'ok', [join(work, 'probe'), join(priv, 'tmp', 'probe')]);
     await allow('sandbox python imports its packages', [python, '-I', '-c', 'import yaml, jsonschema, ssl; assert ssl.create_default_context().cert_store_stats()["x509_ca"] > 0; print("yaml, jsonschema, ssl with CA certificates")'], 'yaml');
@@ -393,6 +435,12 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
     // Innermost first: the probe area before a stand-in that holds it.
     for (const d of owned.reverse()) try { removeOwnedDir(d); } catch (e) { left.push((e as Error).message); }
     if (left.length > 0) out.push({ name: 'sandbox probe cleanup', ok: false, detail: `left behind: ${left.join('; ')}` });
+    let envAfter: string | null = null;
+    if (envError === null) try { envAfter = scanEnv(s0.envDir).sha256; } catch (e) { envError = (e as Error).message; }
+    const name = 'sandbox probes leave the Python environment unchanged';
+    if (envError !== null) out.push({ name, ok: false, detail: `not proven: the environment could not be measured: ${envError}` });
+    else if (envAfter !== envBefore) out.push({ name, ok: false, detail: `files in the Python environment changed during the probes; rebuild it with pnpm bench:python-env --rebuild` });
+    else out.push({ name, ok: true, detail: 'digest unchanged' });
   }
   return out;
 }

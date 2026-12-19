@@ -209,6 +209,7 @@ describe.skipIf(process.platform !== 'darwin')('sandbox-exec with the profile (m
       'sandbox denies reading the results directory', 'sandbox denies reading the home directory',
       'sandbox denies writing outside the work and private directories', 'sandbox denies hard-linking a checkout file into the work directory', 'sandbox denies writing the Python environment', 'sandbox denies Unix sockets',
       'sandbox allows the work and private directories', 'sandbox python imports its packages', 'sandbox claude --version',
+      'sandbox probes leave the Python environment unchanged',
     ]);
     expect(probes.find((p) => p.name === 'sandbox claude --version')!.detail).toBe('0.0.0 (stub)');
     // The sentinels and the probe's run directories are gone; the probes left the real roots as they found them.
@@ -305,7 +306,23 @@ describe.skipIf(process.platform !== 'darwin')('sandbox-exec with the profile (m
     for (const p of denies) expect(p.ok, p.name).toBe(false);
     expect(denies.find((p) => p.name.includes('checkout'))!.detail).toContain('allowed');
     // A write that went through is reported as such.
-    expect(denies.find((p) => p.name.includes('Python environment'))!.detail).toContain('was written');
+    expect(denies.find((p) => p.name.includes('Python environment'))!.detail).toMatch(/^allowed: \.ugas-sandbox-probe-[0-9a-f]+ was created \(removed\)$/);
+  }, 60_000);
+
+  it('leaves nothing behind when a write probe is not denied: a writable environment under a permissive profile', async () => {
+    const open = join(tmp(), 'open.sb');
+    writeFileSync(open, '(version 1)\n(allow default)\n');
+    const s = stubSetup(open);
+    const before = readdirSync(s.envDir).sort();
+    const probes = await runSandboxProbes(s);
+    for (const n of WRITE_PROBES) {
+      const p = probes.find((x) => x.name === n)!;
+      expect(p.ok, n).toBe(false);
+      expect(p.detail, n).toMatch(/was created \(removed\)$/);
+    }
+    expect(readdirSync(s.envDir).sort()).toEqual(before);
+    expect(readdirSync(s.hidden.runs)).toEqual([]);
+    expect(probes.find((p) => p.name === ENV_LINE)!.ok).toBe(true);
   }, 60_000);
 
   it('fails the work directory probe when the profile does not allow writing there', async () => {
@@ -356,6 +373,56 @@ function put(path: string): string {
   writeFileSync(path, 'x\n');
   return path;
 }
+
+const WRITE_PROBES = ['sandbox denies writing outside the work and private directories', 'sandbox denies hard-linking a checkout file into the work directory', 'sandbox denies writing the Python environment'];
+const ENV_LINE = 'sandbox probes leave the Python environment unchanged';
+
+/** A probe runner that runs the command without any sandbox, then claims the sandbox denied it: the exit status lies. */
+function lyingExec(effect?: (argv: string[]) => void): typeof runTracked {
+  return async (bin, args, env, timeoutMs, cwd) => {
+    let i = 2;
+    while (args[i] === '-D') i += 2;
+    const argv = args.slice(i);
+    if (effect) effect(argv); else await runTracked(argv[0]!, argv.slice(1), env, timeoutMs, cwd);
+    return { code: 1, stdout: '', stderr: 'Operation not permitted\n', error: null } as Awaited<ReturnType<typeof runTracked>>;
+  };
+}
+
+describe('must-be-denied write probes, judged from outside the sandbox', () => {
+  it('fail and remove exactly their entry when the write happened despite a denial message', async () => {
+    const s = stubSetup();
+    const before = readdirSync(s.envDir).sort();
+    const probes = await runSandboxProbes(s, { exec: lyingExec() });
+    for (const n of WRITE_PROBES) {
+      const p = probes.find((x) => x.name === n)!;
+      expect(p.ok, n).toBe(false);
+      expect(p.detail, n).toMatch(/^allowed: \S+ was created \(removed\)$/);
+    }
+    expect(readdirSync(s.envDir).sort()).toEqual(before);
+    expect(readdirSync(s.hidden.runs)).toEqual([]);
+    expect(probes.find((p) => p.name === ENV_LINE)!.ok).toBe(true);
+  }, 60_000);
+
+  it('fail the gate, naming the entry, when it cannot be removed, and the environment digest check fails', async () => {
+    const s = stubSetup();
+    // The probe leaves a directory where it should have written a file: the runner removes only regular files.
+    const probes = await runSandboxProbes(s, { exec: lyingExec((argv) => { const t = argv[argv.length - 1]!; if (t.startsWith(s.envDir)) mkdirSync(t); }) });
+    const p = probes.find((x) => x.name === 'sandbox denies writing the Python environment')!;
+    expect(p.ok).toBe(false);
+    expect(p.detail).toMatch(/^allowed: \.ugas-sandbox-probe-[0-9a-f]+ was created, and is not a regular file/);
+    const e = probes.find((x) => x.name === ENV_LINE)!;
+    expect(e.ok).toBe(false);
+    expect(e.detail).toMatch(/changed during the probes/);
+  }, 60_000);
+
+  it('never truncate an existing file: the shell write uses noclobber', async () => {
+    const f = join(tmp(), 'existing');
+    writeFileSync(f, 'keep\n');
+    const r = await runTracked('/bin/sh', ['-c', 'set -C; echo x > "$1"', 'sh', f], { PATH: '/usr/bin:/bin' }, 10_000);
+    expect(r.code).not.toBe(0);
+    expect(readFileSync(f, 'utf8')).toBe('keep\n');
+  });
+});
 
 describe('the private directory is the run\'s own in the leak check', () => {
   it('with the runs directory in the temp directory: its own files are clean, another run\'s private directory and a link out of it are leaks', () => {
