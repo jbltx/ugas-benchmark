@@ -164,12 +164,22 @@ const TABLE: Row[] = [
   { family: 6, prefix: '64:ff9b::', len: 96, label: 'NAT64', carries: [{ shift: 0n }] },
   { family: 6, prefix: '64:ff9b:1::', len: 48, label: 'local-use NAT64' },
   { family: 6, prefix: '100::', len: 64, label: 'discard-only' },
+  { family: 6, prefix: '100:0:0:1::', len: 64, label: 'dummy prefix' },
   { family: 6, prefix: '2001::', len: 32, label: 'Teredo', carries: [{ shift: 0n, invert: true }, { shift: 64n }] },
+  { family: 6, prefix: '2001:1::1', len: 128, label: 'PCP anycast' },
+  { family: 6, prefix: '2001:1::2', len: 128, label: 'TURN anycast' },
+  { family: 6, prefix: '2001:1::3', len: 128, label: 'DNS-SD SRP anycast' },
   { family: 6, prefix: '2001:2::', len: 48, label: 'benchmarking' },
-  { family: 6, prefix: '2001:db8::', len: 32, label: 'documentation' },
+  { family: 6, prefix: '2001:3::', len: 32, label: 'AMT' },
+  { family: 6, prefix: '2001:4:112::', len: 48, label: 'AS112' },
   { family: 6, prefix: '2001:10::', len: 28, label: 'ORCHID' },
   { family: 6, prefix: '2001:20::', len: 28, label: 'ORCHIDv2' },
+  { family: 6, prefix: '2001:30::', len: 28, label: 'drone remote ID' },
+  // The rest of the IETF protocol assignments block, whatever is assigned in it later.
+  { family: 6, prefix: '2001::', len: 23, label: 'IETF protocol assignments' },
+  { family: 6, prefix: '2001:db8::', len: 32, label: 'documentation' },
   { family: 6, prefix: '2002::', len: 16, label: '6to4', carries: [{ shift: 80n }] },
+  { family: 6, prefix: '2620:4f:8000::', len: 48, label: 'AS112' },
   { family: 6, prefix: '3fff::', len: 20, label: 'documentation' },
   { family: 6, prefix: '5f00::', len: 16, label: 'SRv6 SIDs' },
   { family: 6, prefix: 'fc00::', len: 7, label: 'unique local' },
@@ -227,10 +237,14 @@ export interface ProxyLogEntry { host: string; port: number | null; verdict: 'al
 
 /** The most distinct targets a record lists; the rest are counted under `<other>`. */
 export const MAX_CONTACTS = 50;
+/** The most distinct host, port and verdict keys a proxy counts while it runs; later new keys are counted under `<other>`. */
+export const MAX_TALLY_KEYS = 1_000;
+/** The host a contact has when it stands for every target past a cap. `recordedHost` never returns it. */
+export const OTHER = '<other>';
 
 /**
  * The target as a record may show it: a host name that `isHostName` takes, `<ip literal>` for any IP address
- * (so no address of this machine is ever recorded), or `<invalid>`.
+ * (so no address of this machine is ever recorded), or `<invalid>`. Never longer than 253 characters.
  */
 export function recordedHost(raw: string): string {
   const h = raw.toLowerCase();
@@ -238,24 +252,75 @@ export function recordedHost(raw: string): string {
   return isHostName(h) ? h : '<invalid>';
 }
 
-/** The log folded into the record's list: one item per host, port and verdict, counted, sorted, capped. */
-export function contacts(log: ProxyLogEntry[]): NetworkContact[] {
-  const map = new Map<string, NetworkContact>();
-  for (const e of log) {
-    const key = JSON.stringify([e.host, e.port, e.verdict]);
-    const c = map.get(key) ?? { host: e.host, port: e.port, verdict: e.verdict, count: 0, bytes_up: 0, bytes_down: 0 };
-    c.count += 1; c.bytes_up += e.bytes_up; c.bytes_down += e.bytes_down;
-    map.set(key, c);
+type Verdict = NetworkContact['verdict'];
+const keyOf = (host: string, port: number | null, verdict: Verdict): string => JSON.stringify([host, port, verdict]);
+const emptyContact = (host: string, port: number | null, verdict: Verdict): NetworkContact => ({ host, port, verdict, count: 0, bytes_up: 0, bytes_down: 0 });
+const addInto = (to: NetworkContact, c: NetworkContact): void => { to.count += c.count; to.bytes_up += c.bytes_up; to.bytes_down += c.bytes_down; };
+
+/**
+ * A proxy's running count of what it was asked, one bucket per host, port and verdict, so its memory stays bounded
+ * however many requests the agent makes: past `MAX_TALLY_KEYS` distinct keys, a new key is counted in its verdict's
+ * `<other>` bucket. Hosts are `recordedHost` values (at most 253 characters).
+ */
+export class ContactTally {
+  private readonly map = new Map<string, NetworkContact>();
+  private named = 0;
+  /** The bucket a request with this target and verdict is counted in, created when there is room. */
+  bucket(host: string, port: number | null, verdict: Verdict): NetworkContact {
+    const key = keyOf(host, port, verdict);
+    const found = this.map.get(key);
+    if (found !== undefined) return found;
+    if (this.named >= MAX_TALLY_KEYS) {
+      const ok = keyOf(OTHER, null, verdict);
+      const other = this.map.get(ok) ?? emptyContact(OTHER, null, verdict);
+      this.map.set(ok, other);
+      return other;
+    }
+    const c = emptyContact(host, port, verdict);
+    this.map.set(key, c);
+    this.named += 1;
+    return c;
   }
-  const all = [...map.values()].sort((a, b) => (a.host < b.host ? -1 : a.host > b.host ? 1 : (a.port ?? -1) - (b.port ?? -1) || (a.verdict < b.verdict ? -1 : a.verdict > b.verdict ? 1 : 0)));
-  if (all.length <= MAX_CONTACTS) return all;
-  const kept = all.slice(0, MAX_CONTACTS - 1);
-  const rest = all.slice(MAX_CONTACTS - 1);
-  const other = (v: 'allowed' | 'refused'): NetworkContact[] => {
+  /** Copies of every bucket with at least one request. */
+  list(): NetworkContact[] { return [...this.map.values()].filter((c) => c.count > 0).map((c) => ({ ...c })); }
+}
+
+const byTarget = (a: NetworkContact, b: NetworkContact): number => (a.host < b.host ? -1 : a.host > b.host ? 1 : (a.port ?? -1) - (b.port ?? -1) || (a.verdict < b.verdict ? -1 : a.verdict > b.verdict ? 1 : 0));
+
+/**
+ * Counted contacts folded into the record's list: one item per host, port and verdict, sorted, never more than
+ * `MAX_CONTACTS` items. Past the cap the remainder is counted under `<other>`, one item per verdict present in it,
+ * and room is kept for each of those items. `<other>` items given in are part of the remainder.
+ */
+export function capContacts(items: Iterable<NetworkContact>): NetworkContact[] {
+  const map = new Map<string, NetworkContact>();
+  const overflow: NetworkContact[] = [];
+  for (const c of items) {
+    if (c.host === OTHER) { overflow.push(c); continue; }
+    const key = keyOf(c.host, c.port, c.verdict);
+    const to = map.get(key) ?? emptyContact(c.host, c.port, c.verdict);
+    addInto(to, c);
+    map.set(key, to);
+  }
+  const all = [...map.values()].sort(byTarget);
+  const verdicts = (cs: NetworkContact[]): Set<Verdict> => new Set(cs.map((c) => c.verdict));
+  let keep = Math.min(all.length, MAX_CONTACTS);
+  // Shrink until the kept items plus one `<other>` per verdict left over fit.
+  while (keep + verdicts([...all.slice(keep), ...overflow]).size > MAX_CONTACTS) keep -= 1;
+  const rest = [...all.slice(keep), ...overflow];
+  const others = (['allowed', 'refused'] as const).flatMap((v) => {
     const r = rest.filter((c) => c.verdict === v);
-    return r.length === 0 ? [] : [{ host: '<other>', port: null, verdict: v, count: r.reduce((s, c) => s + c.count, 0), bytes_up: r.reduce((s, c) => s + c.bytes_up, 0), bytes_down: r.reduce((s, c) => s + c.bytes_down, 0) }];
-  };
-  return [...kept, ...other('allowed'), ...other('refused')];
+    if (r.length === 0) return [];
+    const o = emptyContact(OTHER, null, v);
+    for (const c of r) addInto(o, c);
+    return [o];
+  });
+  return [...all.slice(0, keep), ...others];
+}
+
+/** A log folded into the record's list (see `capContacts`). */
+export function contacts(log: ProxyLogEntry[]): NetworkContact[] {
+  return capContacts(log.map((e) => ({ host: e.host, port: e.port, verdict: e.verdict, count: 1, bytes_up: e.bytes_up, bytes_down: e.bytes_down })));
 }
 
 /** The spec site: the one host the network probes contact through the proxy (a TLS handshake, a public page). Never the model API. */

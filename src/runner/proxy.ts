@@ -10,7 +10,8 @@ import { connect, isIP, type Socket } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import type { Duplex } from 'node:stream';
 import { trackCloser } from './interrupt.ts';
-import { addressProblem, allowed, recordedHost, type AllowList, type ProxyLogEntry } from './network.ts';
+import { addressProblem, allowed, capContacts, ContactTally, recordedHost, type AllowList, type ProxyLogEntry } from './network.ts';
+import type { NetworkContact } from '../result.ts';
 
 /** The timer functions the proxy uses for its own deadlines (attempt, stagger, overall, refusal flush). */
 export interface ProxyTimers { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void }
@@ -51,8 +52,10 @@ export interface RunProxy {
   readonly url: string;
   /** True when ::1 is bound too, so nothing else can take the same port there. */
   readonly ipv6: boolean;
-  /** A copy of the log so far, in order. */
+  /** A copy of the first `LOG_LIMIT` requests' log lines, in order (for the probes); later requests are only counted. */
   log(): ProxyLogEntry[];
+  /** Every request so far, counted per host, port and verdict and capped for the record (`capContacts`). */
+  contacts(): NetworkContact[];
   /** What is still open, from the proxy's own bookkeeping. */
   handles(): ProxyHandles;
   /** Stops listening, destroys every socket it created (pending connections included) and resolves once none is left. Idempotent. */
@@ -61,6 +64,8 @@ export interface RunProxy {
 
 /** The most a client may send after its CONNECT head and before the proxy's answer; past it the connection is refused. */
 export const EARLY_LIMIT = 16 * 1024;
+/** The most log lines a proxy keeps; past it requests are still counted in its bounded tally, never kept one by one. */
+export const LOG_LIMIT = 256;
 /** The longest a refusal waits for its status line to be flushed before the socket is destroyed anyway. */
 const REFUSE_FLUSH_MS = 1_000;
 
@@ -152,6 +157,9 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
   const dial = o.dial ?? ((address: string, port: number) => connect({ host: address, port }));
   const clock = o.timers ?? defaultTimers;
   const entries: ProxyLogEntry[] = [];
+  // Every request is counted here as it happens; its line holds its bucket so later bytes and a late refusal land there too.
+  const tally = new ContactTally();
+  const buckets = new WeakMap<ProxyLogEntry, NetworkContact>();
   // Everything the proxy creates is entered here in the step that creates it, and leaves only when it is gone.
   const sockets = new Set<Duplex>();
   const upstreams = new Set<Duplex>();
@@ -165,8 +173,27 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
 
   const note = (host: string, port: number | null, verdict: ProxyLogEntry['verdict'], reason: string): ProxyLogEntry => {
     const e: ProxyLogEntry = { host, port, verdict, reason, bytes_up: 0, bytes_down: 0 };
-    entries.push(e);
+    const b = tally.bucket(host, port, verdict);
+    b.count += 1;
+    buckets.set(e, b);
+    if (entries.length < LOG_LIMIT) entries.push(e);
     return e;
+  };
+  /** Turns an allowed request into a refused one: its count and bytes move to the refused bucket. */
+  const reclassify = (e: ProxyLogEntry, reason: string): void => {
+    e.reason = reason;
+    if (e.verdict === 'refused') return;
+    const from = buckets.get(e)!;
+    from.count -= 1; from.bytes_up -= e.bytes_up; from.bytes_down -= e.bytes_down;
+    e.verdict = 'refused';
+    const to = tally.bucket(e.host, e.port, 'refused');
+    to.count += 1; to.bytes_up += e.bytes_up; to.bytes_down += e.bytes_down;
+    buckets.set(e, to);
+  };
+  const addBytes = (e: ProxyLogEntry, up: number, down: number): void => {
+    e.bytes_up += up; e.bytes_down += down;
+    const b = buckets.get(e)!;
+    b.bytes_up += up; b.bytes_down += down;
   };
   const own = <T extends Duplex>(s: T): T => {
     sockets.add(s);
@@ -233,8 +260,7 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     const refuseTunnel = (code: number, reason: string): void => {
       if (!preOpen()) return;
       state = { kind: 'refusing' };
-      entry.verdict = 'refused';
-      entry.reason = reason;
+      reclassify(entry, reason);
       stopDialling();
       dropEarly();
       release();
@@ -245,8 +271,8 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     const forward = (src: Duplex, dst: Duplex, d: Buffer, count: (n: number) => void): void => {
       if (!dst.write(d, (e) => { if (e == null) count(d.length); })) { src.pause(); dst.once('drain', () => src.resume()); }
     };
-    const countUp = (n: number): void => { entry.bytes_up += n; };
-    const countDown = (n: number): void => { entry.bytes_down += n; };
+    const countUp = (n: number): void => { addBytes(entry, n, 0); };
+    const countDown = (n: number): void => { addBytes(entry, 0, n); };
     const maybeDone = (): void => { if (toUpDone && toClientDone && relaying()) close(); };
 
     sock.on('data', (d: Buffer) => {
@@ -254,8 +280,7 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
       if (!preOpen()) return;
       // Past the limit nothing of the chunk is kept: the connection is refused and destroyed at once.
       if (held + d.length > EARLY_LIMIT) {
-        entry.verdict = 'refused';
-        entry.reason = 'client sent too much before the tunnel was open';
+        reclassify(entry, 'client sent too much before the tunnel was open');
         close();
         return;
       }
@@ -427,6 +452,7 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     url: `http://127.0.0.1:${port}`,
     ipv6: v6 !== null,
     log: () => entries.map((e) => ({ ...e })),
+    contacts: () => capContacts(tally.list()),
     handles: () => ({ sockets: sockets.size, tunnels, upstreams: upstreams.size, timers: timers.size, buffered, bufferedPeak }),
     close: async () => {
       closeNow();

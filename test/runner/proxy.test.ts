@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { connect, createServer, Socket, type Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EARLY_LIMIT, startProxy, type RunProxy } from '../../src/runner/proxy.ts';
+import { EARLY_LIMIT, LOG_LIMIT, startProxy, type RunProxy } from '../../src/runner/proxy.ts';
 import { trackedClosers } from '../../src/runner/interrupt.ts';
 
 const open: Array<{ close(): unknown }> = [];
@@ -82,6 +82,17 @@ describe('allow-list proxy', () => {
     const hosts = p.log().map((e) => [e.host, e.verdict]);
     expect(hosts).toEqual([['example.com', 'refused'], ['listed.test', 'refused'], ['<ip literal>', 'refused'], ['<ip literal>', 'refused'], ['<ip literal>', 'refused']]);
     expect(JSON.stringify(p.log())).not.toContain('127.0.0.1');
+  });
+
+  it('keeps a bounded log however many requests come, and still counts every one', async () => {
+    const p = await proxyFor(443);
+    const n = LOG_LIMIT + 20;
+    for (let i = 0; i < n; i += 1) expect((await ask(p, `CONNECT h${i}.test:443 HTTP/1.1\r\n\r\n`)).line).toBe('HTTP/1.1 403 Forbidden');
+    expect(p.log()).toHaveLength(LOG_LIMIT);
+    const c = p.contacts();
+    expect(c.reduce((s, x) => s + x.count, 0)).toBe(n);
+    expect(c.every((x) => x.verdict === 'refused')).toBe(true);
+    expect(c[c.length - 1]).toMatchObject({ host: '<other>', verdict: 'refused' });
   });
 
   it('refuses a plain HTTP request without keeping its target', async () => {
@@ -371,6 +382,7 @@ describe('tunnel life cycle', () => {
     await expect.poll(() => p.handles()).toMatchObject({ sockets: 0, tunnels: 0, upstreams: 0, buffered: 0 });
     expect(p.handles().bufferedPeak).toBeLessThanOrEqual(EARLY_LIMIT);
     expect(p.log()[0]).toMatchObject({ verdict: 'refused', reason: 'client sent too much before the tunnel was open' });
+    expect(p.contacts()).toEqual([{ host: 'listed.test', port: 443, verdict: 'refused', count: 1, bytes_up: 0, bytes_down: 0 }]);
   });
 
   it('closes a refused connection that keeps sending, reading nothing further and holding no slot', async () => {

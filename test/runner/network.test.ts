@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addressProblem, contacts, isHostName, loadAllowList, MAX_CONTACTS, parseAllowList, recordedHost, type ProxyLogEntry } from '../../src/runner/network.ts';
+import { addressProblem, capContacts, ContactTally, contacts, isHostName, MAX_TALLY_KEYS, loadAllowList, MAX_CONTACTS, parseAllowList, recordedHost, type ProxyLogEntry } from '../../src/runner/network.ts';
 
 const list = (allow: unknown[]): string => JSON.stringify({ format: 1, allow });
 
@@ -68,6 +68,37 @@ describe('address check', () => {
   ])('reads the spelling %s by its number: %s', (a, label) => {
     expect(addressProblem(a)).toBe(label);
   });
+  // Written out by hand from the IANA special-purpose registries, not from the table: each must be refused.
+  it.each([
+    '2001:1::1', '2001:1::2', '2001:1::3', '2001:1::4', '2001:2::1', '2001:2:0:ffff::1', '2001:3::1', '2001:3:ffff::1',
+    '2001:4:112::1', '2001:4:112:ffff::1', '2001:4::1', '2001:5::1', '2001:10::1', '2001:1f::1', '2001:20::1', '2001:2f::1',
+    '2001:30::1', '2001:3f::1', '2001:40::1', '2001:1ff:ffff::1', '2001:db8::1', '2001:db8:ffff::1', '2620:4f:8000::1',
+    '2620:4f:8000:ffff::1', '3fff::1', '3fff:fff::1', '5f00::1', '64:ff9b::a00:1', '64:ff9b:1::1', '100::1', '100:0:0:1::1',
+    '::ffff:192.168.0.1', '::192.168.0.1', 'fc00::1', 'fe80::1', 'ff00::1',
+  ])('refuses the special-purpose IPv6 address %s', (a) => {
+    expect(addressProblem(a)).not.toBeNull();
+  });
+  it.each([
+    ['2001:3::1', 'AMT'], ['2001:4:112::1', 'AS112'], ['2620:4f:8000::1', 'AS112'], ['2001:1::1', 'PCP anycast'],
+    ['2001:1::2', 'TURN anycast'], ['2001:1::3', 'DNS-SD SRP anycast'], ['2001:30::1', 'drone remote ID'],
+    ['2001:5::1', 'IETF protocol assignments'], ['100:0:0:1::1', 'dummy prefix'],
+  ])('names the range of %s: %s', (a, label) => {
+    expect(addressProblem(a)).toBe(label);
+  });
+  // Ordinary global unicast just outside the new ranges stays allowed.
+  it.each(['2001:200::1', '2001:4860::8888', '2620:4f:7fff:ffff::1', '2620:4f:8001::1', '2620:fe::fe', '2001:dbb::1', '2003::1', '3ffe:1000::1'])('takes the neighbouring global address %s', (a) => {
+    expect(addressProblem(a)).toBeNull();
+  });
+  it.each([
+    '0.0.0.1', '10.255.255.255', '100.127.255.255', '127.255.255.255', '169.254.255.255', '172.31.0.1', '192.0.0.9', '192.0.0.170',
+    '192.0.2.255', '192.31.196.255', '192.52.193.255', '192.88.99.255', '192.168.255.255', '192.175.48.255', '198.19.255.255',
+    '198.51.100.255', '203.0.113.255', '239.255.255.255', '255.255.255.254',
+  ])('refuses the special-purpose IPv4 address %s', (a) => {
+    expect(addressProblem(a)).not.toBeNull();
+  });
+  it.each(['1.1.1.1', '100.63.255.255', '100.128.0.1', '172.15.255.255', '172.32.0.1', '192.0.1.1', '192.31.197.1', '192.52.192.1', '192.88.98.1', '192.175.49.1', '198.17.255.255', '198.20.0.1', '223.255.255.254'])('takes the neighbouring public IPv4 address %s', (a) => {
+    expect(addressProblem(a)).toBeNull();
+  });
   it.each(['2001:0:4136:e378:8000:63bf:f7f7:f7f7', '2002:808:808::1', '64:ff9b::808:808', '[2606:4700::1]', '2606:4700:0000::0001'])('takes the public address %s carried in another form', (a) => {
     expect(addressProblem(a)).toBeNull();
   });
@@ -96,5 +127,37 @@ describe('recorded contacts', () => {
     const c = contacts(many);
     expect(c.length).toBe(MAX_CONTACTS);
     expect(c[c.length - 1]).toMatchObject({ host: '<other>', verdict: 'refused', count: 11 });
+  });
+  const hosts = (n: number, v: 'allowed' | 'refused', prefix = 'h'): ProxyLogEntry[] => Array.from({ length: n }, (_, i) => e(`${prefix}${String(i).padStart(3, '0')}.test`, v));
+  it('never lists more than the cap, whatever the mix', () => {
+    // Two allowed hosts and sixty refused ones: both verdicts overflow.
+    const mixed = contacts([...hosts(2, 'allowed', 'z'), ...hosts(60, 'refused')]);
+    expect(mixed.length).toBe(MAX_CONTACTS);
+    expect(mixed.slice(-2)).toMatchObject([{ host: '<other>', verdict: 'allowed', count: 2 }, { host: '<other>', verdict: 'refused', count: 12 }]);
+    expect(mixed.reduce((s, c) => s + c.count, 0)).toBe(62);
+    expect(contacts(hosts(MAX_CONTACTS, 'refused'))).toHaveLength(MAX_CONTACTS);
+    expect(contacts(hosts(MAX_CONTACTS, 'refused')).some((c) => c.host === '<other>')).toBe(false);
+    const one = contacts(hosts(MAX_CONTACTS + 1, 'refused'));
+    expect(one).toHaveLength(MAX_CONTACTS);
+    expect(one[one.length - 1]).toMatchObject({ host: '<other>', verdict: 'refused', count: 2 });
+    const oneMixed = contacts([...hosts(MAX_CONTACTS, 'refused'), e('zz.test', 'allowed')]);
+    expect(oneMixed).toHaveLength(MAX_CONTACTS);
+    expect(oneMixed.filter((c) => c.host === '<other>').map((c) => c.verdict)).toEqual(['allowed', 'refused']);
+    for (let a = 0; a <= 70; a += 7) for (let r = 0; r <= 70; r += 7) {
+      const c = contacts([...hosts(a, 'allowed', 'a'), ...hosts(r, 'refused', 'r')]);
+      expect(c.length).toBe(Math.min(a + r, MAX_CONTACTS));
+      expect(c.reduce((s, x) => s + x.count, 0)).toBe(a + r);
+    }
+  });
+  it('counts into a bounded tally and folds its overflow into <other>', () => {
+    const t = new ContactTally();
+    for (let i = 0; i < MAX_TALLY_KEYS + 500; i += 1) t.bucket(`h${i}.test`, 443, i % 2 === 0 ? 'refused' : 'allowed').count += 1;
+    const l = t.list();
+    expect(l.length).toBe(MAX_TALLY_KEYS + 2);
+    expect(l.filter((c) => c.host === '<other>').reduce((s, c) => s + c.count, 0)).toBe(500);
+    const c = capContacts(l);
+    expect(c).toHaveLength(MAX_CONTACTS);
+    expect(c.filter((x) => x.host === '<other>')).toHaveLength(2);
+    expect(c.reduce((s, x) => s + x.count, 0)).toBe(MAX_TALLY_KEYS + 500);
   });
 });

@@ -40,7 +40,6 @@ import type { SandboxRecord, TokenUsage } from '../result.ts';
 import { runRoots } from './roots.ts';
 import { sandboxCommand, type SandboxSetup } from './sandbox.ts';
 import { startProxy, type ProxyOptions, type RunProxy } from './proxy.ts';
-import { contacts } from './network.ts';
 import { envBin, inside, pythonEnvVars, runnerPath, type PythonEnvInfo } from './python-env.ts';
 
 export { runnerPath };
@@ -714,7 +713,7 @@ export class ClaudeCodeDriver implements AgentDriver {
       },
       unverifiedAccess: r === null ? [...parsed.unverified, 'transcript incomplete: no result message'] : parsed.unverified,
       // The proxy is still open here, but the agent's process group is gone: its log is complete.
-      network: proxy === null ? null : contacts(proxy.log()),
+      network: proxy === null ? null : proxy.contacts(),
     };
   }
 }
