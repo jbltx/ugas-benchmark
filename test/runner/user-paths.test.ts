@@ -123,7 +123,7 @@ describe.runIf(posix)('paths with .. after a symlink are refused at the edge, be
     expect(pre.status).toBe(2);
     expect(pre.stderr).toContain('--protect');
     expect(pre.stdout).toBe('');
-    const run = node('src/runner/cli.ts', ['run', '--driver', 'claude-code', '--model', 'm', '--skills-dir', fakeSkills(), '--protect', protect, '--runs-dir', runs, '--out', out, '--task', 'fireball', '--claude-bin', noBin, '--dry-run'], env);
+    const run = node('src/runner/cli.ts', ['run', '--driver', 'claude-code', '--max-cost-usd', '1', '--model', 'm', '--skills-dir', fakeSkills(), '--protect', protect, '--runs-dir', runs, '--out', out, '--task', 'fireball', '--claude-bin', noBin, '--dry-run'], env);
     expect(run.status).toBe(2);
     expect(run.stderr).toContain('--protect');
     expect(existsSync(runs)).toBe(false);

@@ -61,7 +61,8 @@ jobs:
       - name: Preflight probes with a stub agent binary
         run: |
           mkdir -p "$RUNNER_TEMP/stub" "$RUNNER_TEMP/spec"
-          printf '#!/bin/sh\necho "0.0.0 (stub)"\n' > "$RUNNER_TEMP/stub/claude"
+          # The stub lists --max-budget-usd in its --help, as the claude cost cap item requires; it calls no model.
+          printf '#!/bin/sh\nif [ "$1" = "--help" ]; then echo "  --max-budget-usd <amount>"; else echo "0.0.0 (stub)"; fi\n' > "$RUNNER_TEMP/stub/claude"
           chmod +x "$RUNNER_TEMP/stub/claude"
           echo hidden > "$RUNNER_TEMP/spec/reference.yaml"
           # The preflight's own exit status decides (non-zero when any item fails or is not proven); no line may

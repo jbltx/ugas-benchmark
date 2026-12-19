@@ -6,3 +6,5 @@ results/
 .DS_Store
 PLAN.md
 .python-env/
+.env
+.env.*

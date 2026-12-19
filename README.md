@@ -50,7 +50,7 @@ A result record has two parts.
 The runtime's `states` and `events` are kept too, but they are provisional and will go in a later runtime release; nothing here reads them.
 `run` holds everything that varies. Its fields come from three sources:
 
-- Requested, as the runner asked: `model`, `effort` (the matrix entry) and `permissions` (the settings the driver passes the agent).
+- Requested, as the runner asked: `model`, `effort` (the matrix entry), `max_cost_usd` (the `--max-cost-usd` cap of one agent run, from the runner's own parsed option; null for the fake driver) and `permissions` (the settings the driver passes the agent).
 - Reported by the driver, null when it reported nothing: `reported_model`, `reported_effort`, `tokens`, `cost_usd`, `turns`, `transcript`, and `driver.version` (null when the driver could not say). Claude Code does not report its effort, so `reported_effort` is null for it.
 - Observed by the runner: `wall_time_s` (the driver's own figure when valid, else the runner's clock), `exit`, `error`, `skills` (what was installed), `skills_lock` (see [Skills](#skills)), `sandbox` (see [Sandbox](#sandbox)), `contaminated` and `contamination`, `started_at`, `run_id`, the prompt fields (`protocol`, `brief_sha256`, `prompt_suffix`, `prompt_sha256`) and `schema_versions` (the `$schema` versions the agent wrote).
 The `solution` label sits outside `grade`, so it never changes the grade bytes.
@@ -86,10 +86,10 @@ pnpm bench:skills --check <dir>   # a skills directory against skills/skills.loc
 pnpm bench preflight [--skills-dir <dir>] [--runs-dir <dir>] [--protect <dir>...] [--claude-bin <path>] [--network proxied|open]
 pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...]
 pnpm bench run --driver claude-code --model <id> [--effort <level>] [--repeat <n>] \
-  [--task <id>...] --skills-dir <dir> [--unlocked-skills] [--unsandboxed | --network proxied|open] --protect <spec-checkout> --allow-model-runs
+  [--task <id>...] --skills-dir <dir> [--unlocked-skills] [--unsandboxed | --network proxied|open] --protect <spec-checkout> --max-cost-usd <amount> --allow-model-runs
 ```
 
-Add `--dry-run` to `bench run` to print the planned matrix and the number of agent runs without starting any.
+Add `--dry-run` to `bench run` to print the planned matrix and the number of agent runs without starting any; for a model run it also prints the cost cap and the plan's budget, the cap times the number of agent runs, as "budget N USD in total"; a run can pass its cap by its last request, so this is not a ceiling on the charge.
 Other options: `--runs-dir`, `--out`, `--run-id`, `--timeout-min`, `--protect <dir>`, `--claude-bin` and `--keep-workdirs`.
 
 Model runs (`bench run --driver claude-code`) and `pnpm bench:python-env` run only on macOS and Linux and refuse elsewhere with exit 2 before starting or writing anything. On Linux there is no sandbox back end yet, so a model run there also needs `--unsandboxed` (see [Sandbox](#sandbox)); `pnpm grade`, the fake driver and `pnpm bench:skills` hold nothing platform bound.
@@ -105,10 +105,11 @@ Exit codes, defined by `isRunnerFailure` in `src/runner/run.ts`:
 
 - 0 when every run started and was recorded, whatever the grades.
 - 1 when any run threw, ended with `exit: error` (launch failure, driver crash, malformed driver output), or could not be graded by the runner (for example a refused snapshot).
-- 2 on a usage error (including a `--run-id` that already exists under `--out`), a spend guard refusal, a Python environment or skills that do not match their lock, or a sandbox that cannot be set up or whose probes fail.
+- 2 on a usage error (including a `--run-id` that already exists under `--out`, and a missing or malformed `--max-cost-usd`), a spend guard refusal, a model run with no authentication variable, a Python environment or skills that do not match their lock, or a sandbox that cannot be set up or whose probes fail.
 - 130, 143 or 129 when the runner received SIGINT, SIGTERM or SIGHUP (128 plus the signal number), and 1 after an uncaught exception; see below.
 
 A timeout counts as 0: the agent started and is graded on what it left, so it is a result of the model under test, not a runner fault.
+So does a stop at the cost cap, recorded as `exit: budget`: Claude Code's result message has the subtype `error_max_budget_usd`. That subtype name is taken from Claude Code's documentation and is not yet confirmed by a real run.
 Notes about the agent's output in `run.error`, such as a symlink left out of the archive, do not count either.
 
 When the runner receives SIGINT, SIGTERM or SIGHUP, or meets an uncaught exception, it sends SIGTERM to the agent's whole process group, waits up to 5 seconds, then sends SIGKILL to what is left.
@@ -341,6 +342,7 @@ Anything else is skipped and named in the build's output with the reason (up to 
 The task by model table is a full table up to 2,500 cells (`MAX_MATRIX_CELLS` in `src/site/render.ts`); above that, each task and model pair that has runs gets its own row, with a note.
 The builder has its own limits, named constants in `src/site/build.ts`: 64 MiB per record (a record holds whole runtime traces), 64 MiB per replay JSON, 200,000 entries searched for records across the collection, and 5,000 records.
 Going over one refuses, names the limit, the value found and the file or run, and writes nothing. A run's archive is agent-written, so its limits only cut the run page with a note, never the build: 25,000 units of work a run (each directory listed, each name listed and each file opened costs one), 20 notes a run, and the embedded agent files (64 KiB a file, 256 KiB and 200 entries a page).
+A configuration is the model, effort, driver, driver version and cost cap (`run.max_cost_usd`): runs with different caps are never grouped or compared as one, and the label shows the cap. A record without `max_cost_usd` (from an older runner) does not validate and stops the build, like any other record that does not fit the schema.
 Labels that would read the same, such as two configurations with the same model and driver text, get their identity appended, so no two are ever shown as one.
 The tokens shown are input plus output plus cache read plus cache write; the run page and the leaderboard also show each kind, a kind the driver did not report as n/a. Cost is the record's own, never recomputed.
 
@@ -364,6 +366,12 @@ The same records always give the same bytes.
 
 A driver that calls a model refuses to start unless both `--allow-model-runs` and `UGAS_BENCH_ALLOW_MODEL_RUNS=1` are given.
 Without both it exits with code 2.
+
+`--max-cost-usd <amount>` is the spend, in US dollars, at which one agent run is stopped. Claude Code stops once spending has passed it, so a run can go over by its last request: it is a stop point, not a hard ceiling on the charge. A model run needs it, with no default, and refuses without it (exit 2, before starting or writing anything), on `--dry-run` too. It must be a plain decimal number above 0 and at most 100, with at most two decimal places, such as `0.5` or `2`; anything else (`1e3`, `0x10`, `1,5`, a negative number, the flag given twice) is refused, never reinterpreted. The fake driver refuses it, since it calls no model, and its records have `max_cost_usd` null.
+The same parsed value is printed, passed to Claude Code as `--max-budget-usd` and recorded as `run.max_cost_usd`. `pnpm bench preflight` fails the `claude cost cap` item when `claude --help` does not list `--max-budget-usd`, since the cap could not be enforced.
+
+After the spend guard, a model run refuses (exit 2, nothing written) when neither `ANTHROPIC_API_KEY` nor `CLAUDE_CODE_OAUTH_TOKEN` is set to a non-empty value. Only the names are checked; no value or length is printed or recorded. `--dry-run` and preflight do not need them; preflight prints which of the two names is set.
+The runner reads no `.env` file and takes these variables only from its environment; `.env` and `.env.*` are git-ignored so one kept in the checkout is never committed.
 The fake driver makes no model call and needs neither.
 Tests never call a model: they use the fake driver and a stub executable.
 

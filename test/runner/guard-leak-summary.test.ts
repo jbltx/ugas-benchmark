@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { emptyRunInfo, type ResultRecord } from '../../src/result.ts';
-import { spendGuard } from '../../src/runner/guard.ts';
+import { authVarsPresent, formatCents, parseCostCap, spendGuard } from '../../src/runner/guard.ts';
 import { findLeaks } from '../../src/runner/leak.ts';
 import { summarize } from '../../src/runner/summary.ts';
 import { REPO_ROOT } from '../../src/runner/workdir.ts';
@@ -16,6 +16,22 @@ describe('spend guard', () => {
     expect(spendGuard(true, false, { UGAS_BENCH_ALLOW_MODEL_RUNS: '1' })).toMatch(/--allow-model-runs/);
     expect(spendGuard(true, true, { UGAS_BENCH_ALLOW_MODEL_RUNS: 'yes' })).not.toBeNull();
     expect(spendGuard(true, true, { UGAS_BENCH_ALLOW_MODEL_RUNS: '1' })).toBeNull();
+  });
+
+  it('reads a cost cap only as a plain decimal above 0 and at most 100, with at most two decimal places', () => {
+    for (const [text, cents, shown] of [['0.5', 50, '0.5'], ['2', 200, '2'], ['0.01', 1, '0.01'], ['12.30', 1230, '12.3'], ['100', 10000, '100'], ['100.00', 10000, '100']] as const) {
+      expect(parseCostCap(text), text).toEqual({ cents, usd: cents / 100, text: shown });
+    }
+    for (const text of ['', ' 1', '1 ', '0', '0.00', '-1', '+1', '1e3', '0x10', '1,5', 'NaN', 'Infinity', '.5', '1.', '1.234', '01', '100.01', '101', '1000']) {
+      expect(parseCostCap(text), text).toMatch(/^--max-cost-usd must be a plain decimal/);
+    }
+    expect(formatCents(3 * 10)).toBe('0.3');
+  });
+
+  it('names the authentication variables that are set, never their values', () => {
+    expect(authVarsPresent({})).toEqual([]);
+    expect(authVarsPresent({ ANTHROPIC_API_KEY: '', CLAUDE_CODE_OAUTH_TOKEN: '' })).toEqual([]);
+    expect(authVarsPresent({ ANTHROPIC_API_KEY: 'v', CLAUDE_CODE_OAUTH_TOKEN: 'w' })).toEqual(['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN']);
   });
 });
 
