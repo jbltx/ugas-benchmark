@@ -8,6 +8,8 @@ import { Ajv } from 'ajv';
 import type { SkillInfo, SkillsLockRecord, SkillsSource } from '../result.ts';
 import { hashSkill, listSkills, readRegular, SkillError } from './skills.ts';
 import { REPO_ROOT } from './workdir.ts';
+import { canonical, fileTarget, publishOutputs } from '../outputs.ts';
+import { writeAtomic } from './files.ts';
 
 export const SKILLS_LOCK_FILE = join(REPO_ROOT, 'skills', 'skills.lock.json');
 export const SKILLS_LOCK_FORMAT = 'ugas-benchmark/skills-lock@1';
@@ -87,6 +89,21 @@ export function lockText(dir: string, source: SkillsSource): string {
 /** What a run record keeps: the source, the lock's sha256, and whether the installed skills matched. */
 export function lockRecord(loaded: LoadedSkillsLock, matches: boolean, unlocked: boolean): SkillsLockRecord {
   return { source: { ...loaded.lock.source }, lock_sha256: loaded.sha256, matches, unlocked };
+}
+
+/**
+ * Write a lock file. Without `force` it is published by hard link, which fails when any entry exists
+ * at `path`, also one another process created after an earlier check. With `force` it replaces the
+ * file by an atomic rename. Either way readers see the old file or the whole new one.
+ */
+export function publishLock(path: string, text: string, force: boolean): void {
+  if (force) { writeAtomic(path, text); return; }
+  try {
+    publishOutputs([{ path: fileTarget(canonical(path)), text }]);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`${path} exists; pass --force to replace it`, { cause: e });
+    throw e;
+  }
 }
 
 /** True when `path` exists in any form (a dangling symlink included). */

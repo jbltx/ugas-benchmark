@@ -63,7 +63,7 @@ export interface SkillsSource { repository: string; tag: string; commit: string;
 
 /**
  * `run.skills_lock`: the lock's source, the sha256 of `skills/skills.lock.json` (LF-normalised), whether
- * the installed skills matched it, and whether a difference was allowed (`--unlocked-skills`, or the fake driver). No path.
+ * the installed skills matched it, and whether the run was started with `--unlocked-skills`. No path.
  */
 export interface SkillsLockRecord { source: SkillsSource; lock_sha256: string; matches: boolean; unlocked: boolean }
 

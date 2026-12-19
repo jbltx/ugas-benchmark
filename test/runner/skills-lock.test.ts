@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { hashSkill, MAX_SKILL_FILE, readRegular } from '../../src/runner/skills.ts';
-import { checkSkillsDir, compareSkills, hashSkills, loadSkillsLock, lockText, parseSkillsLock, SKILLS_LOCK_FILE } from '../../src/runner/skills-lock.ts';
+import { checkSkillsDir, compareSkills, hashSkills, loadSkillsLock, lockText, parseSkillsLock, publishLock, SKILLS_LOCK_FILE } from '../../src/runner/skills-lock.ts';
 import { REPO_ROOT } from '../../src/runner/workdir.ts';
 import { fakeSkills, tmp } from './helpers.ts';
 
@@ -96,5 +96,18 @@ describe('pnpm bench:skills', () => {
     expect(cli('--write', fakeSkills(), '--lock', lock).status).toBe(2);
     expect(cli('--check', fakeSkills(), '--tag', 'x').status).toBe(2);
     expect(() => readFileSync(lock)).toThrow();
+  });
+
+  it('publishes a new lock without replacing a file created meanwhile, and replaces atomically only with force', () => {
+    const lock = join(tmp(), 'skills.lock.json');
+    // Another writer created the lock after any existence check: without force it must stay.
+    writeFileSync(lock, 'theirs\n');
+    expect(() => publishLock(lock, 'mine\n', false)).toThrow(/exists/);
+    expect(readFileSync(lock, 'utf8')).toBe('theirs\n');
+    publishLock(lock, 'mine\n', true);
+    expect(readFileSync(lock, 'utf8')).toBe('mine\n');
+    const fresh = join(tmp(), 'new.lock.json');
+    publishLock(fresh, 'new\n', false);
+    expect(readFileSync(fresh, 'utf8')).toBe('new\n');
   });
 });

@@ -5,8 +5,7 @@
 // lock without --force. No network and no git: the operator obtains the directory (see the README).
 // Exit 0 on a match or a written lock, 1 on a difference or refusal, 2 on usage.
 import { resolve } from 'node:path';
-import { writeAtomic } from './files.ts';
-import { checkSkillsDir, loadSkillsLock, lockText, pathExists, SKILLS_LOCK_FILE } from './skills-lock.ts';
+import { checkSkillsDir, loadSkillsLock, lockText, pathExists, publishLock, SKILLS_LOCK_FILE } from './skills-lock.ts';
 
 const USAGE = `usage:
   pnpm bench:skills --check <dir> [--lock <file>]
@@ -61,5 +60,6 @@ try {
   text = lockText(dir, { repository: opt['--repository']!, tag: opt['--tag']!, commit: opt['--commit']!, path: opt['--path']! });
 } catch (e) { fail(`not written: ${(e as Error).message}`); }
 if (pathExists(lockPath) && !force) fail(`not written: ${lockPath} exists; pass --force to replace it`);
-try { writeAtomic(lockPath, text); } catch (e) { fail(`not written: ${(e as Error).message}`); }
+// The check above only refuses early; publishLock is the guarantee, also against a lock created meanwhile.
+try { publishLock(lockPath, text, force); } catch (e) { fail(`not written: ${(e as Error).message}`); }
 process.stdout.write(`wrote ${lockPath}\n`);
