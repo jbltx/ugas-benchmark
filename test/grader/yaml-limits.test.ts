@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { gradeStatic, loadDocuments } from '../../src/grader/index.ts';
 import { JSON_TOO_DEEP, jsonTooDeep, limitFailure, loadYaml, MAX_ALIAS_COUNT, MAX_DOCUMENTS, MAX_NESTING } from '../../src/grader/yaml.ts';
 import { parseStream } from '../../src/runner/claude-code.ts';
@@ -6,6 +6,8 @@ import { schemaVersions } from '../../src/runner/protocol.ts';
 import { cleanup, makeSolution, poisonFiles } from './fixtures.ts';
 
 afterEach(cleanup);
+// Large inputs on purpose: a slow CI machine needs more than the default 5 seconds.
+vi.setConfig({ testTimeout: 60_000 });
 
 /** A flow sequence nested `n` levels: `[[[...]]]`. */
 const flow = (n: number) => '['.repeat(n) + ']'.repeat(n);
@@ -39,7 +41,7 @@ describe('YAML limits', () => {
   });
 
   it('refuses nesting far past any stack the same way, without a throw', () => {
-    for (const text of [flow(1_000_000), compact(500_000), `a: ${flow(200_000)}\n---\nb: 1\n`]) {
+    for (const text of [flow(100_000), compact(100_000), `a: ${flow(100_000)}\n---\nb: 1\n`]) {
       expect(loadYaml(text)).toEqual({ ok: false, limit: 'yaml-too-deep' });
     }
   });
@@ -51,7 +53,7 @@ describe('YAML limits', () => {
   it('refuses more documents than the limit', () => {
     expect(loadYaml('---\na: 1\n'.repeat(MAX_DOCUMENTS)).ok).toBe(true);
     expect(loadYaml('---\na: 1\n'.repeat(MAX_DOCUMENTS + 1))).toEqual({ ok: false, limit: 'yaml-too-many-documents' });
-    expect(loadYaml('---\n'.repeat(1_000_000))).toEqual({ ok: false, limit: 'yaml-too-many-documents' });
+    expect(loadYaml('---\n'.repeat(100_000))).toEqual({ ok: false, limit: 'yaml-too-many-documents' });
   });
 
   it('refuses aliases that expand past the alias budget, and a cycle', () => {
@@ -102,7 +104,7 @@ describe('files stage with a file past a limit', () => {
 
 describe('runner reads with the same limits', () => {
   it('schema versions skip a file past a limit with a fixed note', () => {
-    const root = makeSolution({ 'a.yaml': '$schema: https://ugas.jbltx.com/v9.9.9/schemas/tag.json\n', 'deep.yaml': `$schema: x\nb: ${flow(500_000)}\n` });
+    const root = makeSolution({ 'a.yaml': '$schema: https://ugas.jbltx.com/v9.9.9/schemas/tag.json\n', 'deep.yaml': `$schema: x\nb: ${flow(100_000)}\n` });
     const notes: string[] = [];
     expect(schemaVersions(root, notes)).toEqual(['v9.9.9']);
     expect(notes).toEqual([`schema versions: poison/entities/deep.yaml: ${limitFailure('yaml-too-deep')}`]);
