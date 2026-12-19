@@ -18,7 +18,8 @@ function baseRealish(p: string, cwd: string): string {
   while (!existsSync(p)) {
     const parent = dirname(p);
     if (parent === p) break;
-    tail.unshift(p.slice(parent.length).replace(/^[\\/]/, ''));
+    // `basename`: the base runner stripped a leading backslash from a name under `/`; that one shape is fixed now.
+    tail.unshift(basename(p));
     p = parent;
   }
   return join(realpathSync.native(p), ...tail);

@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { resolveAgentBin, runnerPath } from '../../src/runner/claude-code.ts';
 import { preflight } from '../../src/runner/preflight.ts';
@@ -159,7 +159,8 @@ function baseRealish(p: string, cwd: string): string {
   while (!existsSync(p)) {
     const parent = dirname(p);
     if (parent === p) break;
-    tail.unshift(p.slice(parent.length).replace(/^[\\/]/, ''));
+    // `basename`: the base runner stripped a leading backslash from a name under `/`; that one shape is fixed now.
+    tail.unshift(basename(p));
     p = parent;
   }
   return join(realpathSync.native(p), ...tail);
