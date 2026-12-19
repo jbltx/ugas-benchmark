@@ -1,0 +1,258 @@
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { loadUgasJsPlayer } from '../src/players/ugas-js.ts';
+import { stableStringify, validateResult, type ResultRecord } from '../src/result.ts';
+import { FakeDriver } from '../src/runner/fake.ts';
+import { runOne } from '../src/runner/run.ts';
+import { REPO_ROOT } from '../src/runner/workdir.ts';
+import { buildSite, MARKER, MAX_EMBED_FILE, SiteError } from '../src/site/build.ts';
+import { outcomeOf, passRate, PASS_RATE_RULE } from '../src/site/model.ts';
+import { PREVIEW_BANNER } from '../src/site/render.ts';
+import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
+import { listTasks } from '../src/task.ts';
+import { fakeSkills, tmp } from './runner/helpers.ts';
+
+const TASKS = fileURLToPath(new URL('../tasks/', import.meta.url));
+const HOSTILE = `fake-b/<script>alert("x")</script>'"../../etc/${'y'.repeat(5000)}`;
+let base: ResultRecord;
+
+function files(dir: string, prefix = ''): string[] {
+  return readdirSync(join(dir, prefix), { withFileTypes: true }).flatMap((e) => {
+    const rel = prefix ? `${prefix}/${e.name}` : e.name;
+    return e.isDirectory() ? files(dir, rel) : [rel];
+  }).sort();
+}
+const allText = (dir: string) => files(dir).map((f) => readFileSync(join(dir, f), 'utf8')).join('\n');
+const clone = (r: ResultRecord): ResultRecord => JSON.parse(JSON.stringify(r));
+
+/** A run that passes the publishing gate. */
+function good(model = 'fake-a'): ResultRecord {
+  const r = clone(base);
+  r.run.model = model;
+  r.run.reported_model = model;
+  r.run.driver = { name: 'claude-code', version: '1.0.0' };
+  r.run.tokens = { input: 1000, output: 250 };
+  r.run.cost_usd = 0.125;
+  r.run.wall_time_s = 42.5;
+  r.run.contaminated = false;
+  r.run.sandbox = {
+    backend: 'macos-sandbox-exec', profile_sha256: 'a'.repeat(64), os_version: '15.0', unsandboxed: false, probes: { write: true },
+    network: { mode: 'proxied', allow_list_sha256: 'b'.repeat(64), contacted: [] },
+  };
+  r.run.skills_lock = { source: { repository: 'owner/skills', tag: 'v1', commit: 'c'.repeat(40), path: 'skills' }, lock_sha256: 'd'.repeat(64), matches: true, unlocked: false };
+  return r;
+}
+const failed = (r: ResultRecord) => { r.grade.pass = false; r.grade.stages.behaviour = { status: 'fail', failures: ['G01: 1 of 4 checks failed'] }; return r; };
+const unsupported = (r: ResultRecord) => { r.grade.pass = false; r.grade.stages.behaviour = { status: 'unsupported', failures: ['G01: unsupported'] }; return r; };
+const crashed = (r: ResultRecord) => { r.run.exit = 'error'; r.run.error = 'interrupted: SIGINT'; return r; };
+
+/** Write records as `<root>/b/<task>/<n>/record.json`, each with an agent output folder. */
+function results(records: ResultRecord[], output: Record<string, string> = { 'fireball/entities/a.yaml': 'name: A\n' }): string {
+  const root = tmp('ugas-site-results-');
+  records.forEach((r, i) => {
+    expect(validateResult(r), JSON.stringify(validateResult.errors)).toBe(true);
+    const dir = join(root, 'b', r.task, String(i + 1));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'record.json'), stableStringify(r));
+    for (const [rel, text] of Object.entries(output)) { mkdirSync(join(dir, 'ugas', rel, '..'), { recursive: true }); writeFileSync(join(dir, 'ugas', rel), text); }
+  });
+  return root;
+}
+
+function build(res: string, opts: { preview?: boolean; viewer?: string | null; out?: string } = {}): string {
+  const out = opts.out ?? join(tmp('ugas-site-out-'), 'site');
+  buildSite({ results: res, out, preview: opts.preview ?? false, viewer: opts.viewer ?? null });
+  return out;
+}
+
+beforeAll(async () => {
+  const task = listTasks(TASKS).find((t) => t.task.id === 'fireball')!;
+  const b = tmp();
+  base = await runOne({ task, driver: new FakeDriver(task.reference), solution: 'reference', model: 'fake', effort: null, skillsDir: fakeSkills(), workdir: join(b, 'work'), runDir: join(b, 'out', 'r', 'fireball', '1'), runId: 'r', player: await loadUgasJsPlayer(), timeoutMs: 5000, keepWorkdir: false });
+}, 60_000);
+
+describe('pass rate and outcomes', () => {
+  it('leaves unsupported runs and runner failures out of the rate', () => {
+    expect(passRate({ pass: 4, fail: 2 })).toEqual({ numerator: 4, denominator: 6, rate: 4 / 6 });
+    expect(passRate({ pass: 0, fail: 0 }).rate).toBeNull();
+    expect(outcomeOf(good())).toBe('pass');
+    expect(outcomeOf(failed(good()))).toBe('fail');
+    expect(outcomeOf(unsupported(good()))).toBe('unsupported');
+    expect(outcomeOf(crashed(good()))).toBe('runner_failure');
+  });
+});
+
+describe('publishable build', () => {
+  it('shows every outcome, the rule, the denominator and provenance, with no preview mark', () => {
+    const recs = [good(), failed(good()), unsupported(good()), crashed(good()), good('fake-b')];
+    recs[4].run.sandbox!.network.contacted = [{ host: 'example.org', port: 443, verdict: 'refused', count: 1, bytes_up: 0, bytes_down: 0 }];
+    recs[4].run.sandbox!.os_version = '15.1';
+    const out = build(results(recs));
+    const index = readFileSync(join(out, 'index.html'), 'utf8');
+    expect(index).not.toContain('Preview');
+    expect(index).toContain(PASS_RATE_RULE);
+    expect(index).toContain('<td>1 / 2, 50%</td><td>1</td><td>1</td>');
+    expect(index).toContain('<strong>mixed</strong>');
+    expect(index).toContain('$0.1250');
+    const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'));
+    expect(data.leaderboard.map((r: { config: string; runs: number }) => [r.config, r.runs])).toEqual([['fake-a · claude-code 1.0.0', 4], ['fake-b · claude-code 1.0.0', 1]]);
+    expect(data.leaderboard[0]).toMatchObject({ pass: 1, fail: 1, unsupported: 1, runner_failure: 1, median_tokens: 1250, median_cost_usd: 0.125, median_wall_time_s: 42.5 });
+    const pages = files(out).filter((f) => f.startsWith('runs/'));
+    expect(pages).toHaveLength(5);
+    const all = allText(out);
+    for (const s of ['Runner failure', 'Unsupported', 'refused hosts: example.org:443', 'interrupted', 'network: proxied', 'Replay: not available yet', 'name: A']) expect(all).toContain(s);
+  });
+});
+
+describe('publishing gate', () => {
+  const cases: Array<[string, (r: ResultRecord) => void]> = [
+    ['fake driver', (r) => { r.run.driver = { name: 'fake', version: '0.0.0' }; }],
+    ['unsandboxed', (r) => { r.run.sandbox!.unsandboxed = true; }],
+    ['open network mode', (r) => { r.run.sandbox!.network = { mode: 'open', allow_list_sha256: null, contacted: null }; }],
+    ['skills off the lock', (r) => { r.run.skills_lock!.matches = false; }],
+    ['sandbox back end is none', (r) => { r.run.sandbox!.backend = null; }],
+  ];
+  for (const [reason, mutate] of cases) {
+    it(`refuses ${reason} and writes nothing`, () => {
+      const r = good(); mutate(r);
+      const res = results([good(), r]);
+      const out = join(tmp('ugas-site-out-'), 'site');
+      expect(() => buildSite({ results: res, out, preview: false, viewer: null })).toThrow(new RegExp(`b/fireball/2/record\\.json: .*${reason}`));
+      expect(existsSync(out)).toBe(false);
+    });
+  }
+
+  it('builds a marked preview with --preview: title, banner and every table caption', () => {
+    const out = build(results([base, failed(clone(base))]), { preview: true });
+    for (const f of files(out).filter((x) => x.endsWith('.html'))) {
+      const html = readFileSync(join(out, f), 'utf8');
+      expect(html).toMatch(/<title>Preview\./);
+      expect(html).toContain(`<strong>${PREVIEW_BANNER}</strong>`);
+      for (const cap of html.match(/<caption>.*?<\/caption>/g) ?? []) expect(cap).toContain(PREVIEW_BANNER);
+    }
+  });
+});
+
+describe('input', () => {
+  it('refuses a file that is not a valid record, naming it, and writes nothing', () => {
+    const res = results([good()]);
+    mkdirSync(join(res, 'b', 'x', '1'), { recursive: true });
+    writeFileSync(join(res, 'b', 'x', '1', 'record.json'), '{"format":"nope"}');
+    const out = join(tmp('ugas-site-out-'), 'site');
+    expect(() => buildSite({ results: res, out, preview: true, viewer: null })).toThrow(/b\/x\/1\/record\.json: not a valid result record/);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('never follows a symlink out of the results directory', () => {
+    const res = results([good()]);
+    const outside = tmp('ugas-site-outside-');
+    writeFileSync(join(outside, 'secret.txt'), 'TOP-SECRET-CONTENT');
+    symlinkSync(join(outside, 'secret.txt'), join(res, 'b', 'fireball', '1', 'ugas', 'link.yaml'));
+    const out = build(res);
+    expect(allText(out)).not.toContain('TOP-SECRET-CONTENT');
+    expect(allText(out)).toContain('symlink, not shown');
+    mkdirSync(join(res, 'c', 'fireball', '1'), { recursive: true });
+    symlinkSync(join(res, 'b', 'fireball', '1', 'record.json'), join(res, 'c', 'fireball', '1', 'record.json'));
+    expect(() => build(res)).toThrow(/c\/fireball\/1\/record\.json: not a regular file/);
+  });
+});
+
+describe('determinism', () => {
+  it('gives byte-identical output for the same records from two places, with no local path or name', () => {
+    const recs = [good(), failed(good()), unsupported(good('fake-b'))];
+    const a = build(results(recs), { viewer: 'viewer/' });
+    const b = build(results(recs), { viewer: 'viewer/' });
+    expect(files(a)).toEqual(files(b));
+    for (const f of files(a)) expect(readFileSync(join(b, f)).equals(readFileSync(join(a, f))), f).toBe(true);
+    const text = allText(a);
+    for (const s of [homedir(), userInfo().username, tmp('x'), REPO_ROOT]) expect(text).not.toContain(s);
+  });
+});
+
+describe('untrusted content', () => {
+  it('escapes hostile values, maps names to safe slugs and bounds long text', () => {
+    const r = good(HOSTILE);
+    r.run.error = '<img src=x onerror=alert(1)>';
+    const res = results([r], { 'fireball/entities/x.yaml': `<script>alert(1)</script>\n${'z'.repeat(MAX_EMBED_FILE + 10)}`, '../escape.yaml': 'no' });
+    const out = build(res);
+    for (const f of files(out)) {
+      expect(f).toMatch(/^(\.ugas-benchmark-site|style\.css|data\.json|index\.html|(runs|tasks)\/[a-z0-9-]+\.html)$/);
+      if (!f.endsWith('.html')) continue;
+      const html = readFileSync(join(out, f), 'utf8');
+      expect(html).not.toMatch(/<script|<img|onerror=alert\(1\)>/);
+    }
+    const all = allText(out);
+    expect(all).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(all).toContain('&quot;');
+    expect(all).toContain('[truncated: ');
+    expect(all).toMatch(/truncated: showing \d+ of \d+ bytes/);
+    expect(existsSync(join(out, '..', 'escape.yaml'))).toBe(false);
+  });
+});
+
+describe('hidden material', () => {
+  it('keeps scenarios, expected values and reference solutions off the task pages, and reference files off the site', () => {
+    const out = build(results([good()]));
+    const taskPages = files(out).filter((f) => f.startsWith('tasks/')).map((f) => readFileSync(join(out, f), 'utf8')).join('\n');
+    const all = allText(out);
+    for (const t of listTasks(TASKS)) {
+      for (const s of t.scenarios) expect(taskPages).not.toContain((s as unknown as { id: string }).id);
+      for (const f of files(join(TASKS, t.task.id, 'scenarios'))) expect(all).not.toContain(readFileSync(join(TASKS, t.task.id, 'scenarios', f), 'utf8'));
+      for (const f of files(join(TASKS, t.task.id, 'reference'))) expect(all).not.toContain(readFileSync(join(TASKS, t.task.id, 'reference', f), 'utf8').trim());
+    }
+    expect(taskPages).not.toMatch(/expect|"observed"|scenarios\//);
+    expect(taskPages).toContain('Give the mage a Fireball ability.');
+  });
+});
+
+describe('output directory', () => {
+  it('refuses a non-empty directory it did not write, and leaves it alone', () => {
+    const out = tmp('ugas-site-out-');
+    writeFileSync(join(out, 'keep.txt'), 'mine');
+    expect(() => build(results([good()]), { out })).toThrow(SiteError);
+    expect(readdirSync(out)).toEqual(['keep.txt']);
+  });
+
+  it('builds into an empty directory and rebuilds one that holds its marker', () => {
+    const out = tmp('ugas-site-out-');
+    build(results([good()]), { out });
+    writeFileSync(join(out, 'stale.html'), 'old');
+    build(results([good('fake-b')]), { out });
+    expect(existsSync(join(out, 'stale.html'))).toBe(false);
+    expect(existsSync(join(out, MARKER))).toBe(true);
+    expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('fake-b');
+    expect(readdirSync(join(out, '..')).filter((n) => n.includes('.new-') || n.includes('.old-'))).toEqual([]);
+  });
+
+  it('refuses --out inside --results, a task directory or the repository sources', () => {
+    const res = results([good()]);
+    for (const out of [join(res, 'site'), join(TASKS, 'fireball', 'site'), join(REPO_ROOT, 'src', 'site-out'), REPO_ROOT]) {
+      expect(() => build(res, { out })).toThrow(SiteError);
+      expect(existsSync(join(out, MARKER))).toBe(false);
+    }
+  });
+});
+
+describe('replay link', () => {
+  it('validates --viewer as a plain relative path', () => {
+    expect(parseViewerPath('viewer')).toBe('viewer/');
+    expect(parseViewerPath('a/b/')).toBe('a/b/');
+    for (const bad of ['', '/viewer', 'https://x.org/v', '../v', 'a/../b', 'a/./b', 'v?x=1', '//host/v']) expect(() => parseViewerPath(bad)).toThrow();
+    expect(replayLink(null, 'replays/a.json', 1)).toBeNull();
+    expect(replayLink('v/w/', 'replays/a b.json', 1)).toBe('../v/w/index.html?replay=1&result=..%2F..%2Freplays%2Fa%20b.json');
+  });
+
+  it('writes each whole scenario result and links to it only with --viewer', () => {
+    const out = build(results([good()]), { viewer: 'viewer' });
+    const json = files(out).filter((f) => f.startsWith('replays/'));
+    expect(json.length).toBe(base.grade.scenarios.length);
+    const first = JSON.parse(readFileSync(join(out, json[0]), 'utf8'));
+    for (const k of ['scenario', 'status', 'pass', 'checks', 'replay', 'runtime']) expect(first).toHaveProperty(k);
+    const page = readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
+    expect(page).toContain(`href="../viewer/index.html?replay=1&amp;result=${encodeURIComponent(`../${json[0]}`)}"`);
+    expect(page).not.toMatch(/https?:\/\//);
+  });
+});
