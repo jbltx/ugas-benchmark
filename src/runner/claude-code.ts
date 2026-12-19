@@ -27,11 +27,14 @@
  * `--strict-mcp-config` keep user skills, plugins, MCP servers and the global CLAUDE.md out
  * (read the init message's `skills`, `plugins`, `mcp_servers` and `tools`).
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { strictlyContains } from '../paths.ts';
+import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
+import { interruption, trackGroup, untrackGroup } from './interrupt.ts';
+import { platformRefusal } from './platform.ts';
 import { isInside } from './workdir.ts';
 import type { TokenUsage } from '../result.ts';
 import { envBin, inside, pythonEnvVars, realOr, runnerPath, type PythonEnvInfo } from './python-env.ts';
@@ -379,6 +382,8 @@ export function parseStream(text: string, workdir: string | null = null): Parsed
     if (!line.trim()) return;
     const where = `transcript line ${n + 1}`;
     let msg: Record<string, unknown>;
+    // Checked before JSON.parse: the transcript is written by the agent's process.
+    if (jsonTooDeep(line)) { unverified.push(`${where}: ${JSON_TOO_DEEP}`); return; }
     try {
       const v = JSON.parse(line);
       if (!isObject(v)) { unverified.push(`${where}: not a JSON object`); return; }
@@ -442,6 +447,63 @@ function modelFromUsage(modelUsage: unknown): string | null {
   return entries[0]?.[0] ?? null;
 }
 
+/**
+ * The only way this driver starts a process: in its own process group, registered for interrupt
+ * cleanup (see `interrupt.ts`) in the same synchronous step that starts it, so no exception handler
+ * or signal can run between the two. Throws, starting nothing, on a platform without process groups
+ * (see `platform.ts`). A child without a pid was never started; its `error` event follows.
+ */
+export function startTracked(bin: string, args: string[], options: Omit<SpawnOptions, 'detached'>, platform: NodeJS.Platform = process.platform): ChildProcess {
+  const refused = platformRefusal(`starting ${bin}`, platform);
+  if (refused !== null) throw new Error(refused);
+  const child = spawn(bin, args, { ...options, detached: true });
+  if (child.pid !== undefined) trackGroup(child.pid);
+  return child;
+}
+
+/** The most the driver's `--version` probe may take. */
+const VERSION_TIMEOUT_MS = 30_000;
+
+/**
+ * Runs a short command in its own process group, tracked like the agent's (see `interrupt.ts`), so an
+ * interrupted runner stops it and all it started at once instead of waiting for it. Never rejects.
+ */
+function probe(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string; error: string | null }> {
+  return new Promise((done) => {
+    if (interruption() !== null) { done({ code: null, stdout: '', stderr: '', error: 'not started: the runner was interrupted' }); return; }
+    let child: ChildProcess;
+    try { child = startTracked(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { done({ code: null, stdout: '', stderr: '', error: (e as Error).message }); return; }
+    const killTree = () => {
+      if (child.pid === undefined) return;
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    };
+    let stdout = '';
+    let stderr = '';
+    let finished = false;
+    const timers: NodeJS.Timeout[] = [];
+    const finish = (code: number | null, error: string | null) => {
+      if (finished) return;
+      finished = true;
+      for (const t of timers) clearTimeout(t);
+      killTree();
+      if (child.pid !== undefined) untrackGroup(child.pid);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      done({ code, stdout, stderr, error });
+    };
+    timers.push(setTimeout(() => finish(null, `timed out after ${timeoutMs} ms`), timeoutMs));
+    child.stdout!.on('data', (d: Buffer) => { stdout = (stdout + d.toString()).slice(-4000); });
+    child.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-4000); });
+    child.on('error', (e) => finish(null, e.message));
+    child.on('exit', (c, signal) => {
+      // Reap what it left in its group, then wait briefly for the pipes a leftover could hold open.
+      killTree();
+      timers.push(setTimeout(() => finish(c, signal ? `killed by ${signal}` : null), 1000));
+    });
+    child.on('close', (c, signal) => finish(c, signal ? `killed by ${signal}` : null));
+  });
+}
+
 export class ClaudeCodeDriver implements AgentDriver {
   readonly name = 'claude-code';
   readonly callsModel = true;
@@ -476,8 +538,10 @@ export class ClaudeCodeDriver implements AgentDriver {
   async version(): Promise<string> {
     if (this.binError !== null) throw new Error(this.binError);
     // The runner's own environment: its PATH holds nothing the agent can write.
-    const r = spawnSync(this.bin, ['--version'], { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', env: agentEnv(process.env, null, this.forbidden).env });
-    if (r.status !== 0) throw new Error(`${this.bin} --version failed: ${r.error?.message ?? r.stderr.trim()}`);
+    const r = await probe(this.bin, ['--version'], agentEnv(process.env, null, this.forbidden).env, VERSION_TIMEOUT_MS);
+    const stopped = interruption();
+    if (stopped !== null) throw new Error(`interrupted (${stopped.reason}): the runner stopped ${this.bin} --version`);
+    if (r.code !== 0) throw new Error(`${this.bin} --version failed: ${r.error ?? r.stderr.trim()}`);
     return r.stdout.trim().split(/\s+/)[0] ?? '';
   }
 
@@ -496,14 +560,16 @@ export class ClaudeCodeDriver implements AgentDriver {
       // Never a binary the agent could have written: none was found, or it lies in this work directory.
       const refused = this.binError ?? (inside(this.bin, realOr(req.workdir)) ? `${this.bin} lies inside the work directory` : null);
       if (refused !== null) { done({ code: null, timedOut: false, spawnError: refused }); return; }
-      // Its own process group, so a timeout or exit can signal every descendant, not only the agent.
-      const child = spawn(this.bin, claudeArgs(req), { cwd: req.workdir, env, stdio: ['ignore', out, 'pipe'], detached: process.platform !== 'win32' });
+      // An interrupted runner starts no agent.
+      if (interruption() !== null) { done({ code: null, timedOut: false, spawnError: null }); return; }
+      // Its own process group, so a timeout or exit can signal every descendant, not only the agent,
+      // and tracked so an interrupted runner stops the whole group. Not started where that is impossible.
+      let child: ChildProcess;
+      try { child = startTracked(this.bin, claudeArgs(req), { cwd: req.workdir, env, stdio: ['ignore', out, 'pipe'] }); } catch (e) { done({ code: null, timedOut: false, spawnError: (e as Error).message }); return; }
+      const group = child.pid;
       const killTree = (signal: NodeJS.Signals) => {
         if (child.pid === undefined) return;
-        try {
-          if (process.platform === 'win32') child.kill(signal);
-          else process.kill(-child.pid, signal);
-        } catch { /* already gone */ }
+        try { process.kill(-child.pid, signal); } catch { /* already gone */ }
       };
       let timedOut = false;
       let finished = false;
@@ -513,6 +579,7 @@ export class ClaudeCodeDriver implements AgentDriver {
         finished = true;
         for (const t of timers) clearTimeout(t);
         killTree('SIGKILL');
+        if (group !== undefined) untrackGroup(group);
         child.stderr?.destroy();
         done({ ...r, timedOut });
       };
@@ -540,7 +607,9 @@ export class ClaudeCodeDriver implements AgentDriver {
 
     let exit: AgentRunInfo['exit'] = 'ok';
     let error: string | null = null;
-    if (timedOut) { exit = 'timeout'; error = `timed out after ${req.timeoutMs} ms`; }
+    const stopped = interruption();
+    if (stopped !== null) { exit = 'error'; error = `interrupted (${stopped.reason}): the runner stopped the agent`; }
+    else if (timedOut) { exit = 'timeout'; error = `timed out after ${req.timeoutMs} ms`; }
     else if (spawnError) { exit = 'error'; error = `cannot start ${this.bin}: ${spawnError}`; }
     else if (code !== 0) { exit = 'error'; error = `exit code ${code}${stderr.trim() ? `: ${stderr.trim().split('\n').pop()}` : ''}`; }
     else if (r === null) { exit = 'error'; error = 'no result message in the output'; }

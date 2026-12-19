@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseAllDocuments } from 'yaml';
 import { decodeUtf8, kindOf, MAX_ENTRIES, MAX_FILE_BYTES, walkTree } from './tree.ts';
 import type { LoadedDocument } from './types.ts';
 import { compareStrings, isMapping } from './util.ts';
+import { loadFailure, loadYaml } from './yaml.ts';
 
 export interface FilesOutcome {
   documents: LoadedDocument[];
@@ -22,11 +22,6 @@ export function filesFailures(refused: string[], other: string[]): string[] {
   return [...new Set(refused.length > 0 ? refused : other)].sort(compareStrings);
 }
 
-function firstLine(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.split('\n')[0] ?? '';
-}
-
 /**
  * Stage `files`: `<solutionRoot>/<pack>/entities/` exists, holds at least one `.yaml`
  * document, every `.yaml` file parses and every document in it is a mapping.
@@ -35,7 +30,8 @@ function firstLine(error: unknown): string {
  * The solution is untrusted. No symlink is followed: the root, the pack or `entities` being a
  * link fails, and so does any link or special file (FIFO, socket, device) anywhere under the pack,
  * since the behaviour stage reads the pack. A pack deeper or larger than the walk reads, a file over
- * `MAX_FILE_BYTES` or a `.yaml` file that is not valid UTF-8 fails too. Nothing here throws on bad data.
+ * `MAX_FILE_BYTES`, a `.yaml` file that is not valid UTF-8, or one past a limit of `loadYaml` (see
+ * `yaml.ts`) fails too. Nothing here throws on bad data.
  */
 export function loadDocuments(solutionRoot: string, pack: string, maxEntries: number = MAX_ENTRIES): FilesOutcome {
   const relative = `${pack}/entities`;
@@ -78,6 +74,7 @@ export function loadDocuments(solutionRoot: string, pack: string, maxEntries: nu
     const label = `${relative}/${name}`;
     let loaded: unknown[];
     let bytes: Buffer;
+    let text: string;
     try {
       bytes = readFileSync(join(entities, name));
     } catch {
@@ -86,18 +83,18 @@ export function loadDocuments(solutionRoot: string, pack: string, maxEntries: nu
       continue;
     }
     try {
-      // yaml (pinned exact) is given text only, so its first line is a message with a line and column, never a path.
-      const text = decodeUtf8(bytes);
-      const parsed = parseAllDocuments(text);
-      const docs = Array.isArray(parsed) ? parsed : [parsed];
-      const error = docs.flatMap((doc) => doc.errors)[0];
-      if (error) throw error;
-      loaded = docs.map((doc) => doc.toJS({ maxAliasCount: 1000 }) as unknown);
-    } catch (error) {
-      failures.push(`${label}: cannot parse: ${firstLine(error)}`);
+      text = decodeUtf8(bytes);
+    } catch {
+      failures.push(`${label}: cannot parse: not valid UTF-8`);
       continue;
     }
-    loaded = loaded.filter((doc) => doc !== null && doc !== undefined);
+    // Every limit of `loadYaml` (nesting, documents, aliases) is checked before anything recursive reads the text.
+    const read = loadYaml(text);
+    if (!read.ok) {
+      failures.push(`${label}: ${loadFailure(read)}`);
+      continue;
+    }
+    loaded = read.values.filter((doc) => doc !== null && doc !== undefined);
     loaded.forEach((document, index) => {
       const where = loaded.length === 1 ? label : `${label}#${index + 1}`;
       if (isMapping(document)) documents.push({ label: where, document });

@@ -85,7 +85,8 @@ export type PythonRecord = PythonInfo & { matches_after_run: boolean | null };
  * every field is null (and `contamination` empty).
  */
 export interface RunInfo {
-  driver: { name: string; version: string } | null;
+  /** `version` is null when the driver could not say. */
+  driver: { name: string; version: string | null } | null;
   /** The model and effort the run asked for: the matrix entry, known even when the driver reports nothing. */
   model: string | null;
   effort: string | null;
