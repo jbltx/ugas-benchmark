@@ -332,7 +332,7 @@ function timelineSection(view: TimelineView): string {
   return `<p>${plural(c.tool_calls, 'tool call')} in ${plural(c.turns, 'model response')}${tl.duration_ms === null ? '' : ` over ${fmtMs(tl.duration_ms)}`}: ${plural(c.writes, 'file write')}, ${plural(c.errors, 'failed call')}, ${plural(c.denials, 'denied call')}. ${tl.clock === 'transcript' ? 'Times are the transcript\'s own, counted from its first line.' : 'The transcript carries no times, so steps are in order only.'} Tool output and the model's own text are not kept.</p>
 ${cuts.length > 0 ? `<p class="note">${esc(cuts.join('; '))}.</p>\n` : ''}<div class="scroll">${timelineStrip(tl)}</div>
 <ul class="legend" aria-label="How a tool call is marked">${used.map((k) => `<li><span class="swatch swatch-${k}"></span>${CATEGORY_LABEL[k].toLowerCase()}</li>`).join('')}<li><span class="swatch swatch-bad"></span>a cross under a mark: the call failed or was denied</li></ul>
-<div class="player" data-player>
+<div class="player" data-player${tl.cut.events + tl.cut.previews > 0 ? ' data-cut="1"' : ''}>
 <ol class="turns">
 ${items.join('\n')}
 </ol>
@@ -352,12 +352,12 @@ function scenarioSection(ctx: PageContext, s: ScenarioResult, caps: PageCaps, ch
   if (chart) {
     const view = scenarioView(s);
     const map = placementMap(view);
-    const frames = view.rows.length === 0 ? '' : `<details class="frames"><summary>Values at each change</summary><div class="scroll"><table class="plain frames-table">
+    const frames = view.rows.length === 0 ? '' : `<details class="frames"><summary>Values at each change</summary><div class="scroll"><table class="plain frames-table"${view.rowsUntil === null ? '' : ` data-until="${esc(String(view.rowsUntil))}"`}>
 ${caption(ctx, `Scenario ${name}: the charted values at each time one of them changes`)}
 <thead><tr><th scope="col">Time (s)</th>${view.columns.map((c) => `<th scope="col">${t(c, 120)}</th>`).join('')}</tr></thead>
 <tbody>
 ${view.rows.map((r) => `<tr data-t="${esc(String(r.t))}"><th scope="row">${esc(fmtValue(r.t))}</th>${r.cells.map((c) => `<td>${c === '' ? '' : t(c, 300)}</td>`).join('')}</tr>`).join('\n')}
-</tbody>
+${view.rowsUntil === null ? '' : `<tr class="not-listed"><th scope="row">${esc(fmtValue(view.rowsUntil))}</th><td colspan="${view.columns.length}">Values from this time on are not listed (a limit; see the note above).</td></tr>\n`}</tbody>
 </table></div></details>`;
     drawing = view.controllers.length === 0 && view.steps.length === 0
       ? ''

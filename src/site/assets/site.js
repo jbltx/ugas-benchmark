@@ -27,6 +27,8 @@
       return { t: Number(tr.getAttribute('data-t')), tr: tr };
     });
     if (rows.length === 0) return;
+    // From this time on the table lists no values (a limit), so the readout must not show any as current.
+    var until = table.hasAttribute('data-until') ? Number(table.getAttribute('data-until')) : NaN;
     var line = document.createElementNS(SVG, 'line');
     line.setAttribute('class', 'playhead');
     line.setAttribute('y1', svg.getAttribute('data-top'));
@@ -45,13 +47,18 @@
       line.setAttribute('x1', String(ux));
       line.setAttribute('x2', String(ux));
       line.setAttribute('visibility', 'visible');
-      var row = rows[0];
-      for (var i = 0; i < rows.length && rows[i].t <= t + 1e-9; i += 1) row = rows[i];
       if (current) current.classList.remove('is-now');
-      current = row.tr;
-      current.classList.add('is-now');
+      current = null;
       readout.textContent = '';
       readout.appendChild(el('b', '', t.toFixed(2) + ' s'));
+      if (isFinite(until) && t >= until - 1e-9) {
+        readout.appendChild(document.createTextNode('   values from ' + until + ' s on are not listed (a limit; see the note under the chart)'));
+        return;
+      }
+      var row = rows[0];
+      for (var i = 0; i < rows.length && rows[i].t <= t + 1e-9; i += 1) row = rows[i];
+      current = row.tr;
+      current.classList.add('is-now');
       var cells = row.tr.querySelectorAll('td');
       for (var c = 0; c < cells.length && c < heads.length; c += 1) {
         if (cells[c].textContent === '') continue;
@@ -67,6 +74,7 @@
   function player(root) {
     var calls = Array.prototype.filter.call(root.querySelectorAll('.call'), function (c) { return c.querySelector('.preview'); });
     if (calls.length === 0) return;
+    var cut = root.hasAttribute('data-cut');
     var pane = el('aside', 'pane');
     pane.setAttribute('aria-label', 'The file a step wrote');
     var bar = el('div', 'pane-bar');
@@ -101,7 +109,7 @@
       var tool = call.querySelector('.call-tool');
       title.textContent = 'Step ' + (n ? n.textContent : '') + ', ' + (tool ? tool.textContent : '') + ': ' + (preview.getAttribute('data-path') || '');
       var sub = preview.querySelector('summary .sub');
-      meta.textContent = 'Write ' + (i + 1) + ' of ' + calls.length + (sub ? '. ' + sub.textContent : '');
+      meta.textContent = 'Write ' + (i + 1) + ' of ' + calls.length + (cut ? ' kept (some files are not kept)' : '') + (sub ? '. ' + sub.textContent : '');
       body.textContent = '';
       for (var k = 0; k < preview.children.length; k += 1) {
         if (preview.children[k].tagName !== 'SUMMARY') body.appendChild(preview.children[k].cloneNode(true));

@@ -54,15 +54,21 @@ function axis(y: number, max: number, x: (t: number) => number, unit: string): s
 export function scenarioChart(view: ScenarioView, label: string): string {
   const D = view.duration > 0 ? view.duration : 1;
   const x = (t: number) => X0 + (Math.min(Math.max(t, 0), D) / D) * (X1 - X0);
+  /** Where what the frames say stops: the first frame not read, or the end. */
+  const knownEnd = view.known === null ? D : Math.min(view.known, D);
+  /** A short upright bar at time `t` over a lane, saying a limit stopped what is drawn there. */
+  const cutMark = (t: number, top: number, h: number, words: string) => `<g class="cut"><title>${esc(words)}</title><line x1="${n(x(t))}" x2="${n(x(t))}" y1="${n(top)}" y2="${n(top + h)}"/></g>`;
   const parts: string[] = [];
   const guides: number[] = [];
   let y = 4;
 
   if (view.steps.length > 0) {
     parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">Scenario steps</text>`);
+    if (view.stepsTotal > view.steps.length) parts.push(`<text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(`the first ${view.steps.length} of ${view.stepsTotal}; later steps not marked`)}</text>`);
     y += 16;
     const placed = placeRows(view.steps.map((s) => ({ ...s, x: x(s.t), w: textWidth(s.label) + 8 })), 4);
     const rows = Math.max(1, ...placed.map((p) => p.row + 1));
+    const unlabelled = placed.filter((p) => p.row === -1).length;
     for (const p of placed) {
       guides.push(p.x);
       if (p.row === -1) continue;
@@ -71,6 +77,7 @@ export function scenarioChart(view: ScenarioView, label: string): string {
       parts.push(`<path class="step-mark" d="M${n(p.x - 4)} ${n(y + p.row * 16 + 2)}h8l-4 7z"/><text class="step-label" x="${n(flip ? p.x - 7 : p.x + 7)}" y="${n(y + p.row * 16 + 10)}"${flip ? ' text-anchor="end"' : ''}>${esc(p.label)}</text>`);
     }
     y += rows * 16 + 4;
+    if (unlabelled > 0) { parts.push(`<text class="lane-kind" x="${X0}" y="${n(y + 6)}">${unlabelled} more steps at times already full are marked by a line only</text>`); y += 12; }
   }
   const top = y;
 
@@ -80,13 +87,18 @@ export function scenarioChart(view: ScenarioView, label: string): string {
       const H = 34;
       const span = a.max - a.min;
       const yv = (v: number) => (span === 0 ? y + 16 + H / 2 : y + 16 + 3 + (1 - (v - a.min) / span) * (H - 6));
-      const range = a.first === a.last ? fmtValue(a.first) : `${fmtValue(a.first)} → ${fmtValue(a.last)}`;
+      // Where the line stops: a limit on its points, the first frame not read, or the end.
+      const end = Math.min(a.cut ?? D, knownEnd);
+      const whole = end >= D;
+      const range = !whole ? `${fmtValue(a.first)} → … (not charted from ${fmtValue(end)} s)` : a.first === a.last ? fmtValue(a.first) : `${fmtValue(a.first)} → ${fmtValue(a.last)}`;
       parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${esc(shortName(a.name))}</text><text class="lane-value" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(range)}</text>`);
       parts.push(`<rect class="lane-bg" x="${X0}" y="${n(y + 16)}" width="${X1 - X0}" height="${H}"/>`);
       let d = '';
       a.points.forEach((p, i) => { d += i === 0 ? `M${n(x(p.t))} ${n(yv(p.v))}` : `H${n(x(p.t))}V${n(yv(p.v))}`; });
-      d += `H${n(x(D))}`;
-      parts.push(`<path class="line" d="${d}"/><circle class="line-end" cx="${n(x(D))}" cy="${n(yv(a.last))}" r="3"/>`);
+      d += `H${n(x(end))}`;
+      parts.push(whole
+        ? `<path class="line" d="${d}"/><circle class="line-end" cx="${n(x(D))}" cy="${n(yv(a.last))}" r="3"/>`
+        : `<path class="line" d="${d}"/>${cutMark(end, y + 16, H, `${shortName(a.name)}: not charted from ${fmtValue(end)} s (${a.cut !== null && a.cut <= knownEnd ? 'limit MAX_CHART_POINTS' : 'limit MAX_CHART_FRAMES'})`)}`);
       for (const e of a.expected) {
         const [cx, cy] = [x(e.t), yv(e.v)];
         const title = `<title>${esc(`Check ${e.index + 1} expects ${shortName(a.name)} = ${fmtValue(e.v)} at ${fmtValue(e.t)} s: ${e.pass ? 'pass' : 'fail'}`)}</title>`;
@@ -102,11 +114,13 @@ export function scenarioChart(view: ScenarioView, label: string): string {
       parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${esc(shortName(l.name))}</text><text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${kind}${most > 1 ? `, up to ×${esc(fmtValue(most))}` : ''}</text>`);
       for (const s of l.spans) {
         const w = Math.max(2, x(s.to) - x(s.from));
-        parts.push(`<rect class="span span-${kind}" x="${n(x(s.from))}" y="${n(y + 16)}" width="${n(w)}" height="8" rx="2"><title>${esc(`${shortName(l.name)}${s.n > 1 ? ` ×${fmtValue(s.n)}` : ''}: ${fmtValue(s.from)} s to ${fmtValue(s.to)} s`)}</title></rect>`);
+        const until = !s.held ? `to ${fmtValue(s.to)} s` : view.known === null ? 'on, still held at the end' : `on, still held in the last frame read (${fmtValue(s.to)} s on is not known)`;
+        parts.push(`<rect class="span span-${kind}" x="${n(x(s.from))}" y="${n(y + 16)}" width="${n(w)}" height="8" rx="2"><title>${esc(`${shortName(l.name)}${s.n > 1 ? ` ×${fmtValue(s.n)}` : ''}: ${fmtValue(s.from)} s ${until}`)}</title></rect>`);
         if (s.n > 1 && w > 22) parts.push(`<text class="span-n" x="${n(x(s.from) + 4)}" y="${n(y + 23.5)}">×${esc(fmtValue(s.n))}</text>`);
       }
       for (const t of l.executed) parts.push(`<line class="exec" x1="${n(x(t))}" x2="${n(x(t))}" y1="${n(y + 13)}" y2="${n(y + 27)}"/>`);
       for (const t of l.rejected) parts.push(`<path class="rejected" d="M${n(x(t) - 3)} ${n(y + 17)}l6 6M${n(x(t) + 3)} ${n(y + 17)}l-6 6"><title>${esc(`rejected at ${fmtValue(t)} s`)}</title></path>`);
+      if (l.cut !== null) parts.push(cutMark(l.cut, y + 12, 16, `${shortName(l.name)}: not every mark from ${fmtValue(l.cut)} s on is drawn (limit MAX_LANE_MARKS)`));
       y += 32;
     }
   }
@@ -114,8 +128,12 @@ export function scenarioChart(view: ScenarioView, label: string): string {
   const timed = view.checks.filter((c) => c.t !== null);
   const untimed = view.checks.filter((c) => c.t === null);
   if (view.checks.length > 0) {
-    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">Checks</text>`);
-    if (untimed.length > 0) parts.push(`<text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(`not tied to a time: ${untimed.map((c) => `${c.index + 1} ${c.pass ? '✓' : '✗'}`).join('  ')}`.slice(0, 90))}</text>`);
+    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${view.checksTotal > view.checks.length ? esc(`Checks (the first ${view.checks.length} of ${view.checksTotal})`) : 'Checks'}</text>`);
+    if (untimed.length > 0) {
+      const full = `not tied to a time: ${untimed.map((c) => `${c.index + 1} ${c.pass ? '✓' : '✗'}`).join('  ')}`;
+      const cps = Array.from(full);
+      parts.push(`<text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(cps.length <= 90 ? full : `${cps.slice(0, 80).join('').trimEnd()} … (${untimed.length} in all)`)}</text>`);
+    }
     y += 16;
     const placed = placeRows(timed.map((c) => ({ ...c, x: x(c.t!) - 9, w: 24 })), 4);
     const rows = Math.max(1, ...placed.map((p) => p.row + 1));
@@ -126,10 +144,12 @@ export function scenarioChart(view: ScenarioView, label: string): string {
     }
     const hidden = placed.filter((p) => p.row === -1).length;
     y += rows * 18 + 2;
-    if (hidden > 0) { parts.push(`<text class="lane-kind" x="${X0}" y="${n(y + 10)}">${hidden} more checks at times already full; the table lists them</text>`); y += 14; }
+    if (hidden > 0) { parts.push(`<text class="lane-kind" x="${X0}" y="${n(y + 10)}">${hidden} more checks at times already full; see the checks table</text>`); y += 14; }
   }
   const bottom = y + 2;
   const guideLines = [...new Set(guides.map((g) => n(g)))].map((g) => `<line class="guide" x1="${g}" x2="${g}" y1="${n(top)}" y2="${n(bottom)}"/>`).join('');
+  // Past the first frame not read, nothing is known: shade it and say so.
+  if (knownEnd < D) parts.push(`<g class="unknown"><title>${esc(`From ${fmtValue(knownEnd)} s on, the state frames are not read (limit MAX_CHART_FRAMES)`)}</title><rect x="${n(x(knownEnd))}" y="${n(top)}" width="${n(X1 - x(knownEnd))}" height="${n(Math.max(0, bottom - top))}"/></g>`);
   const height = bottom + 24;
   return `<svg class="trace" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}" data-x0="${X0}" data-x1="${X1}" data-max="${esc(String(D))}" data-top="${n(top)}" data-bottom="${n(bottom)}">${guideLines}${parts.join('')}${axis(bottom, D, x, ' s')}</svg>`;
 }
@@ -184,6 +204,10 @@ export function timelineStrip(tl: Timeline): string {
   const x = (t: number) => X0 + (Math.min(Math.max(t, 0), D) / D) * (X1 - X0);
   const parts: string[] = [];
   let y = 4;
+  // When later events were not kept, what is drawn stops at the last kept one.
+  const cut = tl.cut.events > 0;
+  const lastKept = Math.max(0, ...tl.events.map((e) => pos.get(e) ?? 0));
+  const shownEnd = cut ? Math.min(lastKept, D) : D;
 
   const context = turns.filter((t) => t.context_tokens !== null);
   if (context.length >= 2) {
@@ -194,7 +218,7 @@ export function timelineStrip(tl: Timeline): string {
     parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">Context given to the model, in tokens</text><text class="lane-value" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(`${fmtK(vs[0])} → ${fmtK(vs[vs.length - 1])}`)}</text><rect class="lane-bg" x="${X0}" y="${n(y + 16)}" width="${X1 - X0}" height="${H}"/>`);
     let d = '';
     context.forEach((t, i) => { d += i === 0 ? `M${n(x(pos.get(t)!))} ${n(yv(t.context_tokens!))}` : `H${n(x(pos.get(t)!))}V${n(yv(t.context_tokens!))}`; });
-    parts.push(`<path class="line line-quiet" d="${d}H${n(x(D))}"/>`);
+    parts.push(`<path class="line line-quiet" d="${d}H${n(x(shownEnd))}"/>`);
     for (const t of context) parts.push(`<circle class="turn-dot" cx="${n(x(pos.get(t)!))}" cy="${n(yv(t.context_tokens!))}" r="2"><title>${esc(`Response ${t.turn}: ${t.context_tokens} tokens of context`)}</title></circle>`);
     y += 16 + H + 8;
   }
@@ -204,7 +228,7 @@ export function timelineStrip(tl: Timeline): string {
   for (const cat of CATEGORY_ORDER) {
     const mine = tools.filter((e) => e.category === cat);
     if (mine.length === 0) continue;
-    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${CATEGORY_LABEL[cat]}</text><text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${mine.length} ${mine.length === 1 ? 'call' : 'calls'}</text><line class="rail" x1="${X0}" x2="${X1}" y1="${n(y + 23)}" y2="${n(y + 23)}"/>`);
+    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${CATEGORY_LABEL[cat]}</text><text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${mine.length} ${mine.length === 1 ? 'call' : 'calls'}${cut ? ' kept' : ''}</text><line class="rail" x1="${X0}" x2="${X1}" y1="${n(y + 23)}" y2="${n(y + 23)}"/>`);
     for (const e of mine) {
       const at = pos.get(e)!;
       const x0 = x(at);
@@ -218,8 +242,9 @@ export function timelineStrip(tl: Timeline): string {
   const end = tl.events.find((e) => e.kind === 'end');
   const endMark = end === undefined ? '' : `<line class="end-line" x1="${n(x(pos.get(end)!))}" x2="${n(x(pos.get(end)!))}" y1="2" y2="${n(bottom)}"><title>${esc(`End: ${end.outcome}`)}</title></line>`;
   const height = bottom + 24;
-  const label = `The agent's ${tools.length} tool calls ${byTime ? `over ${fmtMs(tl.duration_ms)}` : 'in order'}`;
-  return `<svg class="trace strip" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}">${endMark}${parts.join('')}${byTime ? axis(bottom, D, x, ' s') : `<line class="axis" x1="${X0}" x2="${X1}" y1="${n(bottom)}" y2="${n(bottom)}"/><text class="tick" x="${X0}" y="${n(bottom + 16)}">in order: the transcript carries no times</text>`}</svg>`;
+  const label = `The agent's ${cut ? `first ${tools.length} kept` : tools.length} tool calls ${byTime ? `over ${fmtMs(tl.duration_ms)}` : 'in order'}${cut ? `; ${tl.cut.events} later events are not kept` : ''}`;
+  const unknown = cut && shownEnd < D ? `<g class="unknown"><title>${esc(`${tl.cut.events} later events are not kept (limit MAX_TIMELINE_EVENTS)`)}</title><rect x="${n(x(shownEnd))}" y="2" width="${n(X1 - x(shownEnd))}" height="${n(Math.max(0, bottom - 2))}"/></g>` : '';
+  return `<svg class="trace strip" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}">${endMark}${unknown}${parts.join('')}${byTime ? axis(bottom, D, x, ' s') : `<line class="axis" x1="${X0}" x2="${X1}" y1="${n(bottom)}" y2="${n(bottom)}"/><text class="tick" x="${X0}" y="${n(bottom + 16)}">in order: the transcript carries no times</text>`}</svg>`;
 }
 
 /**

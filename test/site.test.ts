@@ -13,8 +13,8 @@ import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
 import { configId, configKey, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
-import { MAX_CHART_ATTRIBUTES, MAX_CHART_STEPS, scenarioView } from '../src/site/behaviour.ts';
-import { scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
+import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
+import { esc, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
 import { builtinsCell, CONTENT_POLICY, indexPage, leakCell, MAX_MATRIX_CELLS, PREVIEW_BANNER, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
@@ -1310,6 +1310,24 @@ describe('run timeline', () => {
     expect(timelineStrip(t)).not.toMatch(/NaN|Infinity|undefined/);
   });
 
+  it('stops the strip at the last kept event when later events were cut, and says so', () => {
+    const t = timeline();
+    const whole = timelineStrip(t);
+    expect(whole).not.toContain('class="unknown"');
+    expect(whole).not.toContain(' kept<');
+    t.cut = { events: 7, previews: 2, redacted: 0 };
+    t.duration_ms = 60_000;
+    const strip = timelineStrip(t);
+    expect(strip).toContain('class="unknown"');
+    expect(strip).toContain('7 later events are not kept (limit MAX_TIMELINE_EVENTS)');
+    expect(strip).toMatch(/aria-label="The agent&#39;s first \d+ kept tool calls over 60\.0 s; 7 later events are not kept"/);
+    expect(strip).toMatch(/\d+ calls? kept</);
+    expect(strip).not.toMatch(/NaN|Infinity|undefined/);
+    const res = results([good()]);
+    putTimeline(res, stableStringify(t));
+    expect(runHtml(build(res))).toContain('<div class="player" data-player data-cut="1">');
+  });
+
   it('gives the same bytes for the same timeline from two places', () => {
     const [a, b] = [0, 1].map(() => { const res = results([good()]); putTimeline(res, stableStringify(timeline())); return build(res); });
     for (const f of files(a)) expect(readFileSync(join(b, f)).equals(readFileSync(join(a, f))), f).toBe(true);
@@ -1362,6 +1380,88 @@ describe('behaviour chart', () => {
     expect(view.steps.length).toBeLessThanOrEqual(MAX_CHART_STEPS);
     expect(view.notes.join(' ')).toMatch(/the chart places the first \d+ of 500 checks \(limit MAX_CHART_STEPS\)/);
     expect(scenarioChart(view, 'x')).toBe(scenarioChart(scenarioView(JSON.parse(JSON.stringify(many))), 'x'));
+  });
+
+  /** A scenario result whose frames come from `frame(i)` at time i, for i from 0 to n - 1. */
+  const played = (n: number, frame: (i: number) => Record<string, unknown>, duration = n - 1) => ({
+    scenario: 'x', status: 'graded', pass: true, checks: [], events: [],
+    states: Array.from({ length: n }, (_, i) => ({ at: i, controllers: { [BAD]: frame(i) } })),
+    replay: { scenario: { duration, timeline: [], expect: [] } },
+  });
+
+  it('tells an effect gone at the last instant from one still held at the end', () => {
+    const at = (gone: boolean) => scenarioView(played(5, (i) => ({ current: { h: i }, effects: i >= 1 && !(gone && i === 4) ? [BAD] : [], tags: {} })) as never);
+    const gone = at(true);
+    const last = gone.rows[gone.rows.length - 1];
+    expect(last.t).toBe(4);
+    expect(last.cells[last.cells.length - 1]).toBe('');
+    expect(gone.controllers[0].spans[0].spans).toEqual([{ from: 1, to: 4, n: 1, held: false }]);
+    const chart = scenarioChart(gone, 'x');
+    expect(chart).toContain(`${esc(BAD)}: 1 s to 4 s`);
+    expect(chart).not.toContain('still held');
+    const held = at(false);
+    expect(held.rows[held.rows.length - 1].cells.at(-1)).toContain(BAD);
+    expect(held.controllers[0].spans[0].spans).toEqual([{ from: 1, to: 4, n: 1, held: true }]);
+    expect(scenarioChart(held, 'x')).toContain(`${esc(BAD)}: 1 s on, still held at the end`);
+    expect(chart).not.toContain(BAD);
+  });
+
+  it('says the values table stops, and gives the time to the page script, past MAX_FRAME_ROWS changes', () => {
+    const n = 101;
+    const view = scenarioView(played(n, (i) => ({ current: { [BAD]: i }, effects: [], tags: {} })) as never);
+    expect(view.rows).toHaveLength(MAX_FRAME_ROWS);
+    expect(view.rowsUntil).toBe(MAX_FRAME_ROWS);
+    expect(view.notes.join(' ')).toContain(`the values table shows the first ${MAX_FRAME_ROWS} of ${n} changes (limit MAX_FRAME_ROWS), so it lists no values from ${MAX_FRAME_ROWS} s on`);
+    expect(scenarioView(played(5, (i) => ({ current: { h: i }, effects: [], tags: {} })) as never).rowsUntil).toBeNull();
+    const r = good();
+    const s = r.grade.scenarios[0] as unknown as Record<string, unknown>;
+    Object.assign(s, { states: played(n, (i) => ({ current: { [BAD]: i }, effects: [], tags: {} })).states });
+    const html = noOwnScript(runHtml(build(results([r]))));
+    expect(html).toContain(`<table class="plain frames-table" data-until="${MAX_FRAME_ROWS}">`);
+    expect(html).toMatch(new RegExp(`<tr class="not-listed"><th scope="row">${MAX_FRAME_ROWS}</th><td colspan="\\d+">Values from this time on are not listed`));
+    expect(html).not.toMatch(/<img|<script/);
+    expect(html.match(/data-until=/g)).toHaveLength(1);
+  });
+
+  it('stops a line cut by MAX_CHART_POINTS where it was cut, with no end value', () => {
+    const n = 501;
+    const view = scenarioView(played(n, (i) => ({ current: { [BAD]: i }, effects: [], tags: {} })) as never);
+    const lane = view.controllers[0].attributes[0];
+    expect(lane.points).toHaveLength(MAX_CHART_POINTS);
+    expect(lane.cut).toBe(MAX_CHART_POINTS);
+    const chart = scenarioChart(view, 'x');
+    // 8 + 400 / 500 * 704
+    expect(chart).toMatch(/<path class="line" d="[^"]*H571\.2"\/>/);
+    expect(chart).not.toContain('line-end');
+    expect(chart).toContain('class="cut"');
+    expect(chart).toContain(`0 → … (not charted from ${MAX_CHART_POINTS} s)`);
+    expect(chart).not.toContain('→ 399');
+    expect(chart).not.toContain(BAD);
+    expect(view.notes.join(' ')).toContain('the line stops at 400 s, after 400 changes (limit MAX_CHART_POINTS); later values are not charted');
+    const whole = scenarioChart(scenarioView(played(5, (i) => ({ current: { h: i }, effects: [], tags: {} })) as never), 'x');
+    expect(whole).toContain('line-end');
+    expect(whole).not.toContain('class="cut"');
+  });
+
+  it('marks where MAX_LANE_MARKS and MAX_CHART_FRAMES cut, in the picture and in words', () => {
+    const flicker = scenarioView(played(2 * MAX_LANE_MARKS + 6, (i) => ({ current: { h: i }, effects: i % 2 === 0 ? [BAD] : [], tags: {} })) as never);
+    const lane = flicker.controllers[0].spans[0];
+    expect(lane.spans).toHaveLength(MAX_LANE_MARKS);
+    expect(lane.cut).toBe(2 * MAX_LANE_MARKS);
+    expect(flicker.notes.join(' ')).toContain(`spans are not drawn, the first at ${2 * MAX_LANE_MARKS} s (limit MAX_LANE_MARKS a lane)`);
+    expect(scenarioChart(flicker, 'x')).toContain('class="cut"');
+    // The table still reads what is held from the frames, past the lane's cut.
+    expect(flicker.rows.length).toBe(MAX_FRAME_ROWS);
+
+    const long = scenarioView(played(MAX_CHART_FRAMES + 10, (i) => ({ current: { h: i % 2 }, effects: [BAD], tags: {} }), MAX_CHART_FRAMES + 20) as never);
+    expect(long.known).toBe(MAX_CHART_FRAMES);
+    expect(long.controllers[0].spans[0].spans).toEqual([{ from: 0, to: MAX_CHART_FRAMES, n: 1, held: true }]);
+    expect(long.notes.join(' ')).toContain(`so nothing from ${MAX_CHART_FRAMES} s on is charted or listed`);
+    const chart = scenarioChart(long, 'x');
+    expect(chart).toContain('class="unknown"');
+    expect(chart).toContain('still held in the last frame read');
+    expect(chart).not.toContain('line-end');
+    expect(chart).toBe(scenarioChart(scenarioView(JSON.parse(JSON.stringify(played(MAX_CHART_FRAMES + 10, (i) => ({ current: { h: i % 2 }, effects: [BAD], tags: {} }), MAX_CHART_FRAMES + 20)))), 'x'));
   });
 
   it('marks YAML with spans only, whatever the text', () => {
