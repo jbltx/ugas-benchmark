@@ -422,27 +422,29 @@ const TOOL_RESULT_BLOCKS = new Set(['text', 'image', 'tool_reference']);
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 /**
- * Why a user message's content is not understood, or null. `message.content` is a string or a
- * list of `USER_BLOCKS`; a `tool_result`'s `content` is absent, a string, or a list of `TOOL_RESULT_BLOCKS`.
+ * Why a user message's content is not understood: every problem, none when it is. `message.content` is a string
+ * or a list of `USER_BLOCKS`; a `tool_result`'s `content` is absent, a string, or a list of `TOOL_RESULT_BLOCKS`.
+ * Every block is examined, nested ones included, so a known kind never hides a malformed block after it.
  */
-function userContentProblem(message: unknown): { why: string; kind: string | null } | null {
-  if (!isObject(message)) return { why: 'user message without a message object', kind: null };
+function userContentProblems(message: unknown): Array<{ why: string; kind: string | null }> {
+  if (!isObject(message)) return [{ why: 'user message without a message object', kind: null }];
   const content = message.content;
-  if (typeof content === 'string') return null;
-  if (!Array.isArray(content)) return { why: 'user message without a content string or list', kind: null };
+  if (typeof content === 'string') return [];
+  if (!Array.isArray(content)) return [{ why: 'user message without a content string or list', kind: null }];
+  const out: Array<{ why: string; kind: string | null }> = [];
   for (const block of content as unknown[]) {
-    if (!isObject(block)) return { why: 'user content block not recognised: not an object', kind: null };
-    if (typeof block.type !== 'string' || !USER_BLOCKS.has(block.type)) return { why: `user content block not recognised: ${String(block.type)}`, kind: accessKind('user', block.type) };
+    if (!isObject(block)) { out.push({ why: 'user content block not recognised: not an object', kind: null }); continue; }
+    if (typeof block.type !== 'string' || !USER_BLOCKS.has(block.type)) { out.push({ why: `user content block not recognised: ${String(block.type)}`, kind: accessKind('user', block.type) }); continue; }
     if (block.type !== 'tool_result') continue;
     const inner = block.content;
     if (inner === undefined || typeof inner === 'string') continue;
-    if (!Array.isArray(inner)) return { why: 'tool_result content is neither a string nor a list', kind: null };
+    if (!Array.isArray(inner)) { out.push({ why: 'tool_result content is neither a string nor a list', kind: null }); continue; }
     for (const b of inner as unknown[]) {
-      if (!isObject(b)) return { why: 'tool_result block not recognised: not an object', kind: null };
-      if (typeof b.type !== 'string' || !TOOL_RESULT_BLOCKS.has(b.type)) return { why: `tool_result block not recognised: ${String(b.type)}`, kind: accessKind('tool_result', b.type) };
+      if (!isObject(b)) out.push({ why: 'tool_result block not recognised: not an object', kind: null });
+      else if (typeof b.type !== 'string' || !TOOL_RESULT_BLOCKS.has(b.type)) out.push({ why: `tool_result block not recognised: ${String(b.type)}`, kind: accessKind('tool_result', b.type) });
     }
   }
-  return null;
+  return out;
 }
 
 /*
@@ -450,7 +452,7 @@ function userContentProblem(message: unknown): { why: string; kind: string | nul
  * object of one of these, and the transcript must hold a `result` message:
  * - `{type: "system", subtype: <one of NO_ACCESS_SYSTEM>}`;
  * - `{type: "result"}`;
- * - `{type: "user", message: {content}}` with content as `userContentProblem` accepts;
+ * - `{type: "user", message: {content}}` with content as `userContentProblems` accepts;
  * - `{type: "assistant", message: {content: [...]}}` whose blocks are each one of `NON_TOOL_BLOCKS`
  *   or a `tool_use` that `toolAccess` recognises and resolves with no unknown, with no path that leaks.
  * Anything else (another message type, such as `stream_event`, `tool_progress`, `tool_use_summary`
@@ -494,9 +496,10 @@ export function parseStream(text: string, workdir: string | null = null, home: s
         result = msg;
         return;
       case 'user': {
-        const problem = userContentProblem(msg.message);
-        if (problem !== null && problem.kind !== null) coverable.push({ kind: problem.kind, unrecognised: true, detail: `${where}: ${problem.why}` });
-        else if (problem !== null) unverified.push(`${where}: ${problem.why}`);
+        for (const problem of userContentProblems(msg.message)) {
+          if (problem.kind !== null) coverable.push({ kind: problem.kind, unrecognised: true, detail: `${where}: ${problem.why}` });
+          else unverified.push(`${where}: ${problem.why}`);
+        }
         return;
       }
       case 'assistant': {

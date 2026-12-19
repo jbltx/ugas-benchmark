@@ -58,6 +58,25 @@ describe('shapes seen in Claude Code 2.1.352', () => {
     expect(p.coverable).toEqual([]);
     expect(p.unverified).toHaveLength(3);
   });
+
+  it('examines every user block, nested ones included: an unknown block never hides a malformed one, and each unknown is counted', () => {
+    const user = (content: unknown[]) => line({ type: 'user', message: { content } });
+    const kinds = (p: ReturnType<typeof parseStream>) => p.coverable.map((c) => c.kind);
+    for (const content of [[{ type: 'future_block' }, null], [null, { type: 'future_block' }]]) {
+      const p = parseStream([init, user(content), result].join('\n'), W);
+      expect(p.unverified, JSON.stringify(content)).toEqual(['transcript line 2: user content block not recognised: not an object']);
+      expect(kinds(p)).toEqual(['user/future_block']);
+    }
+    const nested = (inner: unknown[]) => user([{ type: 'tool_result', tool_use_id: 't1', content: inner }, { type: 'later_block' }]);
+    for (const inner of [[{ type: 'future_block' }, 7], [7, { type: 'future_block' }]]) {
+      const p = parseStream([init, nested(inner), result].join('\n'), W);
+      expect(p.unverified, JSON.stringify(inner)).toEqual(['transcript line 2: tool_result block not recognised: not an object']);
+      expect(kinds(p)).toEqual(['tool_result/future_block', 'user/later_block']);
+    }
+    const two = parseStream([init, user([{ type: 'a_block' }, { type: 'tool_result', content: [{ type: 'b_block' }, { type: 'c_block' }] }]), result].join('\n'), W);
+    expect(two.unverified).toEqual([]);
+    expect(kinds(two)).toEqual(['user/a_block', 'tool_result/b_block', 'tool_result/c_block']);
+  });
 });
 
 const proven: SandboxRecord = {
