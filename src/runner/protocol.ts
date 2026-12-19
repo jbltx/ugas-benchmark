@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { parseAllDocuments } from 'yaml';
 import { VERSION } from '@ugas/spec';
 import { decodeUtf8, kindOf, MAX_FILE_BYTES, walkTree } from '../grader/tree.ts';
+import { limitFailure, MAX_ALIAS_COUNT, syntaxLimit } from '../grader/yaml.ts';
 
 export const PROTOCOL = 'ugas-benchmark/protocol@1';
 
@@ -48,9 +49,13 @@ export function schemaVersions(root: string, notes: string[] = []): string[] | n
     if (e.kind !== 'file' || !/\.ya?ml$/i.test(e.rel)) continue;
     if (e.size > MAX_FILE_BYTES) { notes.push(`schema versions: ${e.rel}: larger than ${MAX_FILE_BYTES} bytes, skipped`); continue; }
     try {
-      for (const doc of parseAllDocuments(decodeUtf8(readFileSync(join(root, e.rel))))) {
+      const text = decodeUtf8(readFileSync(join(root, e.rel)));
+      // The grader's limits, checked before the recursive parse; only the top level of a document is read after it.
+      const limit = syntaxLimit(text);
+      if (limit !== null) { notes.push(`schema versions: ${e.rel}: ${limitFailure(limit)}`); continue; }
+      for (const doc of parseAllDocuments(text)) {
         let v: unknown;
-        try { v = doc.toJS({ maxAliasCount: 1000 }); } catch { continue; }
+        try { v = doc.toJS({ maxAliasCount: MAX_ALIAS_COUNT }); } catch { continue; }
         const s = v !== null && typeof v === 'object' ? (v as Record<string, unknown>)['$schema'] : undefined;
         if (typeof s === 'string') found.add(SCHEMA_URL.exec(s)?.[1] ?? s);
       }

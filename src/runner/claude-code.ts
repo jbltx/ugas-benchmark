@@ -32,6 +32,7 @@ import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, 
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { strictlyContains } from '../paths.ts';
+import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
 import { isInside } from './workdir.ts';
 import type { TokenUsage } from '../result.ts';
 import { envBin, inside, pythonEnvVars, realOr, runnerPath, type PythonEnvInfo } from './python-env.ts';
@@ -379,6 +380,8 @@ export function parseStream(text: string, workdir: string | null = null): Parsed
     if (!line.trim()) return;
     const where = `transcript line ${n + 1}`;
     let msg: Record<string, unknown>;
+    // Checked before JSON.parse: the transcript is written by the agent's process.
+    if (jsonTooDeep(line)) { unverified.push(`${where}: ${JSON_TOO_DEEP}`); return; }
     try {
       const v = JSON.parse(line);
       if (!isObject(v)) { unverified.push(`${where}: not a JSON object`); return; }
