@@ -1,17 +1,18 @@
-import { join } from 'node:path';
-import { canonical, child, writeOutputs, type CanonicalPath, type Output } from './outputs.ts';
+import { canonical, child, typedChild, writeOutputs, type CanonicalPath, type Output } from './outputs.ts';
 import { stableStringify, type ScenarioResult } from './result.ts';
 
 /**
  * The replay files for `scenarios`: `<dir>/<scenario-id>.json`, the file the ugas-js viewer's replay
  * page loads, holding the result object as graded. `dir` is already canonical; each file name is
- * appended to it as one plain component. Throws when a scenario id cannot be a file name.
+ * appended to it as one plain component. The label is the typed directory plus the name, unnormalised,
+ * and is the path opened after publication, so a label that does not reach the written file fails the write. Throws when a scenario id cannot be a file name.
  */
 export function replayOutputs(dir: CanonicalPath, scenarios: ScenarioResult[], label: string = dir): Output[] {
   return scenarios.map((s) => {
     if (!/^[A-Za-z0-9._-]+$/.test(s.scenario) || s.scenario.startsWith('.')) throw new Error(`scenario id ${JSON.stringify(s.scenario)} cannot be a file name`);
     const name = `${s.scenario}.json`;
-    return { path: child(dir, name), label: join(label, name), text: stableStringify(s) };
+    const typed = typedChild(label, name);
+    return { path: child(dir, name), label: typed, typed, text: stableStringify(s) };
   });
 }
 

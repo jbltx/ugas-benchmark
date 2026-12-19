@@ -56,6 +56,8 @@ const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
 const absent = (e: unknown) => code(e) === 'ENOENT' || code(e) === 'ENOTDIR';
 /** `name` appended to the real directory `dir` as a raw string: no lexical normalisation, so the kernel sees `..` as typed. */
 const under = (dir: string, name: string) => (dir.endsWith(sep) ? dir + name : dir + sep + name);
+/** A file `name` inside the typed directory `dir`, for messages and the post-publication check: no normalisation, so it names what the kernel reaches. */
+export const typedChild = (dir: string, name: string) => under(dir, name);
 /** The path typed by the user, unnormalised, for the kernel to resolve against `cwd`. */
 const asTyped = (typed: string, cwd: string) => (isAbsolute(typed) ? typed : under(cwd, typed));
 

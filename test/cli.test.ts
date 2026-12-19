@@ -24,6 +24,25 @@ describe('cli outputs', () => {
     expect(readdirSync(d).filter((f) => f.endsWith('.tmp'))).toEqual([]);
   });
 
+  it('prints each replay path so that opening it reaches the file written, with a symlink then .. and a trailing slash', () => {
+    const d = tmp();
+    mkdirSync(join(d, 'real', 'nested'), { recursive: true });
+    symlinkSync(join(d, 'real', 'nested'), join(d, 'link'));
+    for (const typed of [`${d}/link/../replays`, `${d}/link/../slashed/`]) {
+      const r = grade('poison-dot', ref, '--replay-dir', typed);
+      expect(r.status, r.stderr).toBe(0);
+      const printed = [...r.stdout.matchAll(/^ {2}replay (.+)$/gm)].map((m) => m[1]);
+      expect(printed.length).toBeGreaterThan(0);
+      for (const p of printed) {
+        expect(p.startsWith(typed.endsWith('/') ? typed : `${typed}/`), p).toBe(true);
+        expect(p.slice(typed.length).replace(/^\//, '')).not.toContain('/');
+        expect(JSON.parse(readFileSync(p, 'utf8')).scenario).toBeTypeOf('string');
+      }
+    }
+    expect(existsSync(join(d, 'real', 'replays'))).toBe(true);
+    expect(existsSync(join(d, 'replays'))).toBe(false);
+  });
+
   it('refuses --out equal to a replay path, also through .. and a symlinked parent, writing nothing', () => {
     const d = tmp();
     mkdirSync(join(d, 'real'));
