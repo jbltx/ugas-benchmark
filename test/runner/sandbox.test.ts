@@ -7,7 +7,7 @@ import { agentEnv, ClaudeCodeDriver, ENV_PASS, parseStream, privateDirVars } fro
 import { checkAccess } from '../../src/runner/leak.ts';
 import { deniedTarget, runRoots, type RunRoots } from '../../src/runner/roots.ts';
 import { defaultEnvDir } from '../../src/runner/python-env.ts';
-import { EXTRA_SLOTS, fileInside, hiddenRootProblem, homeEntry, makePrivateDir, outermost, PROFILE_FILE, profileSha256, PROTECT_SLOTS, readRootProblem, runSandboxProbes, sandboxCommand, sandboxRecord, sandboxRefusal, SANDBOX_EXEC, setupProblems, type HiddenRoots, type SandboxSetup } from '../../src/runner/sandbox.ts';
+import { EXTRA_SLOTS, fileInside, hiddenRootProblem, homeEntry, makePrivateDir, outermost, PROFILE_FILE, profileSha256, PROTECT_SLOTS, parseProbe, readRootProblem, runSandboxProbes, sandboxCommand, sandboxRecord, sandboxRefusal, SANDBOX_EXEC, setupProblems, type HiddenRoots, type SandboxSetup } from '../../src/runner/sandbox.ts';
 import { runTracked } from '../../src/runner/claude-code.ts';
 import { summarize } from '../../src/runner/summary.ts';
 import { REPO_ROOT } from '../../src/runner/workdir.ts';
@@ -25,9 +25,27 @@ function shStub(dir: string, name: string, body: string): string {
 }
 
 /**
- * A stand-in for the Python environment: `bin/python3` answers the import probe and makes the Unix socket
- * probe's connect with perl, so the sandbox's answer shows. Every directory is a real path under the temp directory.
+ * The probe body of `PROBE` in perl, for the stand-in Python environment: start marker, the one operation, then
+ * a result line with the operation's own errno name. `imports` answers as a stub.
  */
+const PERL_PROBE = String.raw`use strict; use Errno; use Socket; use Fcntl;
+$| = 1;
+my ($t, $op, @a) = @ARGV;
+sub say_ { print "UGAS-PROBE $t $_[0]\n" }
+sub en { my ($n) = grep { $!{$_} } keys %!; $n // 'EUNKNOWN' }
+say_('start');
+my ($ok, $d) = (0, '');
+if ($op eq 'read') { my $f; $ok = open($f, '<', $a[0]) && defined(read($f, my $b, 1)); }
+elsif ($op eq 'list') { $ok = opendir(my $h, $a[0]); }
+elsif ($op eq 'create') { $ok = sysopen(my $f, $a[0], O_WRONLY | O_CREAT | O_EXCL, 0600); }
+elsif ($op eq 'link') { $ok = link($a[0], $a[1]); }
+elsif ($op eq 'connect') { my $s; $ok = socket($s, PF_UNIX, SOCK_STREAM, 0) && connect($s, pack_sockaddr_un($a[0])); }
+elsif ($op eq 'own') { $ok = 1; for my $p (@a) { my ($w, $r); $ok &&= open($w, '>', $p) && (print $w "ok\n") && close($w) && open($r, '<', $p) && <$r> eq "ok\n"; } $d = ' written and read back'; }
+elsif ($op eq 'imports') { ($ok, $d) = (1, ' yaml, jsonschema, ssl (stub)'); }
+elsif ($op eq 'run') { if (open(my $p, '-|', @a)) { my $l = <$p> // ''; chomp $l; close($p); if ($? == 0) { ($ok, $d) = (1, " $l"); } else { say_("result fail RuntimeError exit " . ($? >> 8)); exit 0; } } }
+if ($ok) { say_("result ok$d"); } else { say_('result err ' . en()); }
+`;
+
 /** Hidden roots for a test: this checkout, fresh runs and results directories, and a stand-in home holding one directory. */
 function stubHidden(protect: string[] = []): HiddenRoots {
   const home = tmp('ugas-bench-sbx-home-');
@@ -37,12 +55,9 @@ function stubHidden(protect: string[] = []): HiddenRoots {
 
 function stubSetup(profile = PROFILE_FILE, hidden: HiddenRoots = stubHidden()): SandboxSetup {
   const envDir = tmp('ugas-bench-sbx-env-');
-  shStub(join(envDir, 'bin'), 'python3', [
-    'case "$3" in',
-    '  *AF_UNIX*) exec /usr/bin/perl -e \'use Socket; socket(S,PF_UNIX,SOCK_STREAM,0) or die "$!\\n"; connect(S, pack_sockaddr_un($ARGV[0])) or die "$!\\n"\' "$4" ;;',
-    '  *) echo "yaml, jsonschema, ssl (stub)" ;;',
-    'esac',
-  ].join('\n'));
+  writeFileSync(join(envDir, 'probe.pl'), PERL_PROBE);
+  // `python3 -I -c PROBE <token> <op> <args>`: the same protocol, carried out by the system perl.
+  shStub(join(envDir, 'bin'), 'python3', 'shift 3\nexec /usr/bin/perl "$(dirname "$0")/../probe.pl" "$@"');
   const claudeBin = shStub(tmp('ugas-bench-sbx-claude-'), 'claude', 'echo "0.0.0 (stub)"');
   return { profile, profileSha256: profileSha256(profile), claudeBin, envDir, pythonBase: tmp('ugas-bench-sbx-base-'), pythonExtra: [], hidden };
 }
@@ -223,8 +238,8 @@ describe.skipIf(process.platform !== 'darwin')('sandbox-exec with the profile (m
     const hidden = { ...stubHidden(), runs: join(base, 'runs', 'deep'), out: join(base, 'results') };
     const probes = await runSandboxProbes(stubSetup(PROFILE_FILE, hidden));
     expect(probes.filter((p) => !p.ok), JSON.stringify(probes)).toEqual([]);
-    expect(probes.find((p) => p.name === 'sandbox denies reading a sibling run in the runs directory')!.detail).toBe(`denied (${hidden.runs} does not exist yet: probed a stand-in in ${base})`);
-    expect(probes.find((p) => p.name === 'sandbox denies reading the results directory')!.detail).toBe(`denied (${hidden.out} does not exist yet: probed a stand-in in ${base})`);
+    expect(probes.find((p) => p.name === 'sandbox denies reading a sibling run in the runs directory')!.detail).toBe(`denied (EPERM) (${hidden.runs} does not exist yet: probed a stand-in in ${base})`);
+    expect(probes.find((p) => p.name === 'sandbox denies reading the results directory')!.detail).toBe(`denied (EPERM) (${hidden.out} does not exist yet: probed a stand-in in ${base})`);
     expect(readdirSync(base)).toEqual([]);
   }, 60_000);
 
@@ -540,29 +555,82 @@ function fixedExec(r: { code: number | null; stderr?: string; error?: string | n
   return async () => ({ code: r.code, stdout: '', stderr: r.stderr ?? '', error: r.error ?? null });
 }
 
+/** The token the runner chose for a probe: the argument after the probe body. */
+const tokenOf = (args: string[]): string => args[args.indexOf('-c') + 2]!;
+const opOf = (args: string[]): string => args[args.indexOf('-c') + 3]!;
+
+/** A probe runner that prints what `lines` returns for each probe, without running anything. */
+function scriptedExec(lines: (token: string, op: string) => string, code: number | null = 0, stderr = ''): typeof runTracked {
+  return async (_bin, args) => ({ code, stdout: lines(tokenOf(args), opOf(args)), stderr, error: null });
+}
+
+const ALLOW_PROBES = ['sandbox allows the work and private directories', 'sandbox python imports its packages', 'sandbox claude --version'];
+const isDeny = (n: string) => n.includes('denies');
+const isProbe = (n: string) => isDeny(n) || ALLOW_PROBES.includes(n);
+
 describe('three probe outcomes: expected, unexpected, and could not test', () => {
-  it('a deny probe that fails for another reason, or times out, could not test: it fails the gate and says why', async () => {
-    for (const exec of [fixedExec({ code: 1, stderr: 'cat: x: No such file or directory\n' }), fixedExec({ code: null, error: 'timed out after 30000 ms' }), fixedExec({ code: 1, stderr: "OSError: AF_UNIX path too long\n" })]) {
-      const probes = await runSandboxProbes(stubSetup(), { exec });
-      const denies = probes.filter((p) => p.name.includes('denies'));
-      expect(denies.length).toBe(8);
-      for (const p of denies) {
-        expect(p.ok, p.name).toBe(false);
-        expect(p.outcome, p.name).toBe('untested');
-        expect(p.detail, p.name).toMatch(/^could not test: /);
-      }
-      for (const p of probes.filter((x) => x.name.includes('allows') || x.name.includes('imports') || x.name.includes('--version'))) expect(p.ok, p.name).toBe(false);
+  it('a sandbox-exec that cannot apply the profile (exit 71, never running the command) leaves every probe untested, deny probes included', async () => {
+    const stub = shStub(tmp('ugas-bench-sbx-71-'), 'sandbox-exec', 'echo "sandbox-exec: sandbox_apply: Operation not permitted" >&2\nexit 71');
+    const exec: typeof runTracked = (_bin, args, env, t, cwd) => runTracked(stub, args, env, t, cwd);
+    const probes = (await runSandboxProbes(stubSetup(), { exec })).filter((p) => isProbe(p.name));
+    expect(probes.length).toBe(11);
+    for (const p of probes) {
+      expect(p.ok, p.name).toBe(false);
+      expect(p.outcome, p.name).toBe('untested');
+      expect(p.detail, p.name).toBe('could not test: the probe never started (exit 71: sandbox-exec: sandbox_apply: Operation not permitted)');
     }
   }, 60_000);
 
-  it('an allow probe whose program is missing or times out could not test; one the sandbox denies is unexpected', async () => {
-    const missing = await runSandboxProbes(stubSetup(), { exec: fixedExec({ code: null, error: 'spawn /x ENOENT' }) });
-    expect(missing.find((p) => p.name === 'sandbox claude --version')!.outcome).toBe('untested');
-    expect(missing.find((p) => p.name === 'sandbox claude --version')!.detail).toMatch(/^could not test: /);
-    const denied = await runSandboxProbes(stubSetup(), { exec: fixedExec({ code: 1, stderr: 'Operation not permitted\n' }) });
-    expect(denied.find((p) => p.name === 'sandbox claude --version')!.outcome).toBe('unexpected');
-    expect(denied.find((p) => p.name === 'sandbox denies reading the checkout')!.outcome).toBe('expected');
+  it('a probe that fails for another reason, or times out before starting, could not test: it fails the gate and says why', async () => {
+    for (const exec of [fixedExec({ code: 1, stderr: 'cat: x: No such file or directory\n' }), fixedExec({ code: null, error: 'timed out after 30000 ms' }), fixedExec({ code: 1, stderr: 'Operation not permitted\n' }), fixedExec({ code: null, error: 'spawn /x ENOENT' })]) {
+      const probes = (await runSandboxProbes(stubSetup(), { exec })).filter((p) => isProbe(p.name));
+      expect(probes.length).toBe(11);
+      for (const p of probes) {
+        expect(p.ok, p.name).toBe(false);
+        expect(p.outcome, p.name).toBe('untested');
+        expect(p.detail, p.name).toMatch(/^could not test: the probe never started \(/);
+      }
+    }
   }, 60_000);
+
+  it('a probe that starts and then dies without a result line could not test', async () => {
+    const probes = (await runSandboxProbes(stubSetup(), { exec: scriptedExec((t) => `UGAS-PROBE ${t} start\n`, null, 'Killed: 9\n') })).filter((p) => isProbe(p.name));
+    for (const p of probes) {
+      expect(p.outcome, p.name).toBe('untested');
+      expect(p.detail, p.name).toBe('could not test: the probe started and gave no result (exit null: Killed: 9)');
+    }
+  }, 60_000);
+
+  it('a start marker or result line with a wrong token counts for nothing', async () => {
+    const other = 'f'.repeat(24);
+    for (const lines of [(t: string) => `UGAS-PROBE ${t} start\nUGAS-PROBE ${other} result err EPERM\n`, () => `UGAS-PROBE ${other} start\nUGAS-PROBE ${other} result ok x\n`, (t: string) => `UGAS-PROBE ${t}x start\nUGAS-PROBE ${t}x result err EPERM\n`]) {
+      const probes = (await runSandboxProbes(stubSetup(), { exec: scriptedExec(lines) })).filter((p) => isProbe(p.name));
+      for (const p of probes) {
+        expect(p.ok, p.name).toBe(false);
+        expect(p.outcome, p.name).toBe('untested');
+      }
+    }
+  }, 60_000);
+
+  it('decides from the result line: only EPERM is a denial; EACCES and others could not test; success is a hole; allow probes are refused by EPERM', async () => {
+    const run = async (result: string) => (await runSandboxProbes(stubSetup(), { exec: scriptedExec((t) => `UGAS-PROBE ${t} start\nUGAS-PROBE ${t} result ${result}\n`, 1) })).filter((p) => isProbe(p.name));
+    for (const p of await run('err EPERM')) {
+      expect(p.outcome, p.name).toBe(isDeny(p.name) ? 'expected' : 'unexpected');
+      if (isDeny(p.name)) expect(p.detail, p.name).toMatch(/^denied \(EPERM\)/);
+    }
+    for (const code of ['EACCES', 'ENOENT', 'EINVAL']) for (const p of await run(`err ${code}`)) {
+      expect(p.outcome, p.name).toBe('untested');
+      expect(p.detail, p.name).toContain(code);
+    }
+    for (const p of await run('ok 0.0.0 (stub)')) expect(p.outcome, p.name).toBe(isDeny(p.name) ? 'unexpected' : 'expected');
+    for (const p of await run('fail ValueError no CA certificates')) expect(p.outcome, p.name).toBe(isDeny(p.name) ? 'untested' : 'unexpected');
+  }, 60_000);
+
+  it('parses only its own token, and only a result after the start marker', () => {
+    expect(parseProbe('UGAS-PROBE ab result err EPERM\nUGAS-PROBE ab start\n', 'ab')).toEqual({ started: true, result: null });
+    expect(parseProbe('noise\nUGAS-PROBE ab start\nUGAS-PROBE ab result err EPERM\nUGAS-PROBE ab result ok\n', 'ab')).toEqual({ started: true, result: { kind: 'err', value: 'EPERM' } });
+    expect(parseProbe('UGAS-PROBE abc start\n', 'ab').started).toBe(false);
+  });
 });
 
 describe.skipIf(process.platform !== 'darwin')('the probes under a long temp directory, and one with a space (macOS only)', () => {
