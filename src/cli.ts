@@ -79,7 +79,11 @@ const text = stableStringify(record);
 let replays: Output[] = [];
 try {
   if (replayPath !== undefined) replays = replayOutputs(replayPath.path, record.grade.scenarios, replayPath.input);
-  writeOutputs(outPath === undefined ? replays : [...replays, { path: fileTarget(outPath), label: outPath.input, text }], replayPath === undefined ? [] : [replayPath.path]);
+  writeOutputs(
+    outPath === undefined ? replays : [...replays, { path: fileTarget(outPath), label: outPath.input, typed: outPath.input, text }],
+    replayPath === undefined ? [] : [replayPath.path],
+    { dirs: replayPath === undefined || replays.length === 0 ? [] : [{ path: replayPath.path, typed: replayPath.input }] },
+  );
 } catch (e) {
   usage((e as Error).message);
 }

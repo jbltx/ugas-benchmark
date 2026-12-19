@@ -1,4 +1,4 @@
-import { existsSync, linkSync, mkdirSync, unlinkSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, unlinkSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { realpathSync } from 'node:fs';
@@ -168,5 +168,58 @@ describe('temporary names', () => {
     const name = `${'n'.repeat(250)}.json`;
     publishOutputs([{ path: cp(join(d, name)), text: 'x' }]);
     expect(readdirSync(d)).toEqual([name]);
+  });
+});
+
+describe('native resolution', () => {
+  it('lets the filesystem resolve a symlink target that holds another symlink followed by ..', () => {
+    const d = realpathSync(tmp());
+    mkdirSync(join(d, 'real', 'nested'), { recursive: true });
+    mkdirSync(join(d, 'real', 'out'));
+    mkdirSync(join(d, 'out'));
+    symlinkSync('real/nested', join(d, 'p'));
+    symlinkSync('p/../out', join(d, 'alias'));
+    const c = canonical('alias/record.json', d);
+    expect(c.path).toBe(join(d, 'real', 'out', 'record.json'));
+    publishOutputs([{ path: c.path, text: 'x', typed: 'alias/record.json' }], { cwd: d });
+    expect(readFileSync(join(d, 'real', 'out', 'record.json'), 'utf8')).toBe('x');
+    expect(existsSync(join(d, 'out', 'record.json'))).toBe(false);
+  });
+
+  it('rolls back and fails when the path as typed does not reach the published file', () => {
+    const d = realpathSync(tmp());
+    mkdirSync(join(d, 'a'));
+    mkdirSync(join(d, 'b'));
+    writeFileSync(join(d, 'b', 'r.json'), 'other');
+    const outputs = [{ path: cp(join(d, 'a', 'r.json')), text: 'x', typed: 'b/r.json' }];
+    expect(() => publishOutputs(outputs, { cwd: d })).toThrow(/does not reach/);
+    expect(readdirSync(join(d, 'a'))).toEqual([]);
+    expect(readFileSync(join(d, 'b', 'r.json'), 'utf8')).toBe('other');
+  });
+
+  it('checks a required directory as typed too', () => {
+    const d = realpathSync(tmp());
+    mkdirSync(join(d, 'a'));
+    mkdirSync(join(d, 'b'));
+    const outputs = [{ path: cp(join(d, 'a', 'r.json')), text: 'x' }];
+    expect(() => publishOutputs(outputs, { cwd: d, dirs: [{ path: cp(join(d, 'a')), typed: 'b' }] })).toThrow(/does not reach/);
+    expect(readdirSync(join(d, 'a'))).toEqual([]);
+  });
+});
+
+describe('rollback errors', () => {
+  it('lists a published file whose metadata cannot be read as left behind', () => {
+    const d = realpathSync(tmp());
+    const outputs = [{ path: cp(join(d, 'a.json')), text: 'a' }, { path: cp(join(d, 'b.json')), text: 'b' }];
+    let calls = 0;
+    const link = (from: string, to: string) => { calls += 1; if (calls === 2) throw new Error('disk full'); linkSync(from, to); };
+    const lstat = (p: string) => { if (p.endsWith('a.json')) throw Object.assign(new Error('EIO'), { code: 'EIO' }); return lstatSync(p); };
+    expect(() => publishOutputs(outputs, { link, lstat })).toThrow(/disk full; rollback could not remove .*a\.json/);
+  });
+
+  it('refuses a non-directory that appears where a directory was to be created', () => {
+    const d = realpathSync(tmp());
+    const mkdir = (p: string) => { writeFileSync(p, ''); throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' }); };
+    expect(() => publishOutputs([{ path: cp(join(d, 'n', 'a.json')), text: 'a' }], { mkdir })).toThrow(/not a directory/);
   });
 });

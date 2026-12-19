@@ -20,6 +20,6 @@ export function writeReplays(dir: string, scenarios: ScenarioResult[]): string[]
   const c = canonical(dir);
   if (c.kind !== 'missing' && c.kind !== 'directory') throw new Error(`${dir} is not a directory`);
   const outputs = replayOutputs(c.path, scenarios, dir);
-  writeOutputs(outputs, [c.path]);
+  writeOutputs(outputs, [c.path], { dirs: outputs.length === 0 ? [] : [{ path: c.path, typed: dir }] });
   return outputs.map((o) => o.path);
 }

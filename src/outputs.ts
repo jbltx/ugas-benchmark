@@ -25,6 +25,14 @@ export interface Output {
   text: string;
   /** The path as the user typed it, for messages; defaults to `path`. */
   label?: string;
+  /** The path exactly as the user typed it; after publication, opening it from `cwd` must reach the same file. */
+  typed?: string;
+}
+
+/** A directory as typed by the user, with its canonical path, checked to be the same directory after publication. */
+export interface TypedDir {
+  path: CanonicalPath;
+  typed: string;
 }
 
 /** `linkSync`'s shape; a seam for tests. */
@@ -35,7 +43,7 @@ export type EntryKind = 'missing' | 'file' | 'directory' | 'other';
 export interface Canonical {
   /** The path as given, for messages. */
   input: string;
-  /** Absolute, every existing component resolved through symlinks, `..` applied to the real path reached so far. */
+  /** Absolute; the existing part resolved by the kernel (`realpathSync.native`), the missing tail appended as plain names. */
   path: CanonicalPath;
   /** What is at the final component. */
   kind: EntryKind;
@@ -44,11 +52,17 @@ export interface Canonical {
 }
 
 const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
+/** The error proves the entry does not exist. */
+const absent = (e: unknown) => code(e) === 'ENOENT' || code(e) === 'ENOTDIR';
+/** `name` appended to the real directory `dir` as a raw string: no lexical normalisation, so the kernel sees `..` as typed. */
+const under = (dir: string, name: string) => (dir.endsWith(sep) ? dir + name : dir + sep + name);
+/** The path typed by the user, unnormalised, for the kernel to resolve against `cwd`. */
+const asTyped = (typed: string, cwd: string) => (isAbsolute(typed) ? typed : under(cwd, typed));
 
 /**
  * The one place a path given by the user becomes a filesystem path. Walks `input` one component at a
- * time from the root, as the filesystem does: `..` is applied to the real path reached so far, never
- * lexically; an existing symlink is followed. Refuses a dangling symlink at any component, an existing
+ * time from the root only to find where the existing part ends; every existing component, `.` and `..`
+ * included, is resolved by the kernel (`realpathSync.native`), never by string logic. Refuses a dangling symlink at any component, an existing
  * non-directory with components after it, and `.` or `..` after the first missing component (they have
  * no meaning before the directories exist). Everything after the first missing component is appended
  * as plain names.
@@ -60,7 +74,7 @@ export function canonical(input: string, cwd: string = process.cwd()): Canonical
   const tail = all[all.length - 1];
   const dirOnly = tail === '' || tail === '.' || tail === '..';
   const parts = all.filter((c) => c !== '');
-  let cur = isAbsolute(input) ? sep : realpathSync(cwd);
+  let cur = isAbsolute(input) ? sep : realpathSync.native(cwd);
   let missing = false;
   for (let i = 0; i < parts.length; i += 1) {
     const c = parts[i];
@@ -71,23 +85,19 @@ export function canonical(input: string, cwd: string = process.cwd()): Canonical
       cur = join(cur, c);
       continue;
     }
-    if (c === '.') continue;
-    if (c === '..') { cur = dirname(cur); continue; }
-    const next = join(cur, c);
+    const next = under(cur, c);
     let st;
     try { st = lstatSync(next); } catch (e) {
       if (code(e) !== 'ENOENT') throw e;
       missing = true;
-      cur = next;
+      cur = join(cur, c);
       continue;
     }
-    if (st.isSymbolicLink()) {
-      try { cur = realpathSync(next); } catch (e) {
-        if (code(e) === 'ENOENT') throw new Error(`${input}: ${next} is a dangling symlink`);
-        throw e;
-      }
-      st = statSync(cur);
-    } else cur = next;
+    try { cur = realpathSync.native(next); } catch (e) {
+      if (code(e) === 'ENOENT' && st.isSymbolicLink()) throw new Error(`${input}: ${next} is a dangling symlink`);
+      throw e;
+    }
+    st = statSync(cur);
     if (!last && !st.isDirectory()) throw new Error(`${input}: ${cur} is not a directory`);
   }
   const path = cur as CanonicalPath;
@@ -148,7 +158,7 @@ export function checkOutputs(outputs: Output[], dirs: CanonicalPath[] = []): voi
  * each in `created` as soon as it exists. `lstatSync` only asks whether an entry exists: `canonical`
  * already resolved every existing component, so none of these names is a symlink.
  */
-function makeDirs(dir: CanonicalPath, created: string[], mkdir: (d: string) => void): void {
+function makeDirs(dir: CanonicalPath, created: string[], mkdir: (d: string) => void, lstat: (p: string) => { isDirectory(): boolean }): void {
   const missing: string[] = [];
   for (let d: string = dir; ; d = dirname(d)) {
     try { lstatSync(d); break; } catch (e) { if (code(e) !== 'ENOENT') throw e; }
@@ -159,7 +169,9 @@ function makeDirs(dir: CanonicalPath, created: string[], mkdir: (d: string) => v
     try {
       mkdir(d);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      // EEXIST proves only that some entry exists; continue only when it is a directory.
+      if (code(e) === 'EEXIST' && lstat(d).isDirectory()) continue;
+      if (code(e) === 'EEXIST') throw new Error(`${d} is not a directory`, { cause: e });
       throw e;
     }
     created.push(d);
@@ -192,6 +204,11 @@ export interface PublishFs {
   link?: LinkFn;
   mkdir?: (dir: string) => void;
   unlink?: (path: string) => void;
+  lstat?: (path: string) => { dev: number; ino: number; isDirectory(): boolean };
+  /** The directory a typed relative path is resolved against; defaults to the process cwd. */
+  cwd?: string;
+  /** Required directories as typed, checked like the outputs after publication. */
+  dirs?: TypedDir[];
 }
 
 /**
@@ -202,7 +219,13 @@ export interface PublishFs {
  * step that fails does not stop the others; the thrown error names what could not be removed.
  */
 export function publishOutputs(outputs: Output[], fs: PublishFs | LinkFn = {}): void {
-  const { link = linkSync, mkdir = mkdirSync, unlink = unlinkSync } = typeof fs === 'function' ? { link: fs } : fs;
+  const { link = linkSync, mkdir = mkdirSync, unlink = unlinkSync, lstat = lstatSync, cwd = process.cwd(), dirs = [] } = typeof fs === 'function' ? { link: fs } : fs;
+  // End-to-end guard, independent of `canonical`: the path as typed, resolved by the kernel, must reach the canonical entry.
+  const sameEntry = (typed: string, path: string) => {
+    const want = lstat(path);
+    const got = statSync(asTyped(typed, cwd));
+    if (got.dev !== want.dev || got.ino !== want.ino) throw new Error(`${typed} does not reach ${path}, where it was written`);
+  };
   const published: { path: string; dev: number; ino: number }[] = [];
   const createdDirs: string[] = [];
   const temps = new Set<string>();
@@ -214,13 +237,15 @@ export function publishOutputs(outputs: Output[], fs: PublishFs | LinkFn = {}): 
     for (const { path, text } of outputs) {
       const abs = canonical(path).path;
       const dir = dirname(abs) as CanonicalPath;
-      makeDirs(dir, createdDirs, mkdir);
+      makeDirs(dir, createdDirs, mkdir, lstat);
       const temp = writeTemp(dir, text, temps);
-      const { dev, ino } = lstatSync(temp);
+      const { dev, ino } = lstat(temp);
       link(temp, abs);
       published.push({ path: abs, dev, ino });
       removeTemp(temp);
     }
+    for (const o of outputs) if (o.typed !== undefined) sameEntry(o.typed, o.path);
+    for (const d of dirs) sameEntry(d.typed, d.path);
   } catch (e) {
     const left: string[] = [];
     for (const t of temps) {
@@ -228,7 +253,10 @@ export function publishOutputs(outputs: Output[], fs: PublishFs | LinkFn = {}): 
     }
     for (const p of published.reverse()) {
       let st;
-      try { st = lstatSync(p.path); } catch { continue; /* already gone */ }
+      try { st = lstat(p.path); } catch (le) {
+        if (!absent(le)) left.push(p.path); // only a proven absence means it is gone
+        continue;
+      }
       if (st.dev !== p.dev || st.ino !== p.ino) continue;
       try { unlink(p.path); } catch { left.push(p.path); }
     }
