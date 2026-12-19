@@ -13,8 +13,8 @@ catalogs:
       specifier: 24.4.0
       version: 24.4.0
     '@ugas/runtime':
-      specifier: 0.1.0
-      version: 0.1.0
+      specifier: 0.3.0
+      version: 0.3.0
     '@ugas/spec':
       specifier: 1.0.0-draft.17
       version: 1.0.0-draft.17
@@ -37,7 +37,7 @@ importers:
     dependencies:
       '@ugas/runtime':
         specifier: 'catalog:'
-        version: 0.1.0
+        version: 0.3.0
       '@ugas/spec':
         specifier: 'catalog:'
         version: 1.0.0-draft.17
@@ -401,8 +401,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@ugas/runtime@0.1.0':
-    resolution: {integrity: sha512-Vf/F9T0SpvNCKG6wIrg8q7/0Vw/lpispkCGyGbz9P3eDyJv9Hs+FA/PeyQi2VVypGA0Fh2GDeE/PpP9sY+4H+w==}
+  '@ugas/runtime@0.3.0':
+    resolution: {integrity: sha512-3JJiFclgtyAyY/u4dOd+jLG3pvUPNYAQ6ioy6OpNj0J4l6EZkrIM+aOfus2Z3sQnsVtQ9kIfWtwZ1JVQpzwYCg==}
     engines: {node: '>=24'}
     hasBin: true
 
@@ -1304,7 +1304,7 @@ snapshots:
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
 
-  '@ugas/runtime@0.1.0':
+  '@ugas/runtime@0.3.0':
     dependencies:
       '@ugas/spec': 1.0.0-draft.17
       ajv: 8.20.0
