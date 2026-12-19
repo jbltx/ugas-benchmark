@@ -340,3 +340,30 @@ describe('review round 3: the checker runs nothing unchecked, keeps its baseline
     expect(checkPythonEnv({ envDir: dir }).problems.join()).toContain('more than');
   }, 30_000);
 });
+
+describe('review round 4: every read inside the environment goes through one safe reader', () => {
+  const checkInChild = (dir: string) => spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { checkPythonEnv } from ${JSON.stringify(join(REPO_ROOT, 'src', 'runner', 'python-env.ts'))}; console.log(JSON.stringify(checkPythonEnv({ envDir: ${JSON.stringify(dir)} })));`],
+  { encoding: 'utf8', timeout: 10_000 });
+
+  for (const name of ['pyvenv.cfg', DIGEST_FILE, OWNER_FILE]) {
+    it(`finding 1: a FIFO in place of ${name} fails the check without blocking`, () => {
+      const dir = fakePythonEnv();
+      rmSync(join(dir, name));
+      expect(spawnSync('mkfifo', [join(dir, name)]).status).toBe(0);
+      const r = checkInChild(dir);
+      expect(r.error, 'the check blocked').toBeUndefined();
+      expect(r.status, r.stderr).toBe(0);
+      expect(JSON.parse(r.stdout).ok).toBe(false);
+    }, 20_000);
+  }
+
+  it('finding 1: the stored digest replaced by a link is refused', () => {
+    const dir = fakePythonEnv();
+    const copy = join(tmp(), 'digest.json');
+    writeFileSync(copy, readFileSync(join(dir, DIGEST_FILE)));
+    rmSync(join(dir, DIGEST_FILE));
+    symlinkSync(copy, join(dir, DIGEST_FILE));
+    expect(checkPythonEnv({ envDir: dir }).ok).toBe(false);
+  });
+});

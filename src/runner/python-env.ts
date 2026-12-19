@@ -2,7 +2,7 @@
 // (exact pins with hashes), so a result never depends on the host's Python packages.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
 import type { PythonInfo } from '../result.ts';
 import { REPO_ROOT } from './workdir.ts';
@@ -126,7 +126,8 @@ export const probePython: ProbeFn = (python) => {
 /** `digest`: what the check measured before the interpreter ran, when everything passed; the runner keeps it as its baseline. */
 export interface EnvCheck { ok: boolean; python: string; problems: string[]; info: PythonEnvInfo | null; digest: EnvDigest | null }
 
-const realOr = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
+const lexists = (p: string): boolean => { try { lstatSync(p); return true; } catch { return false; } };
+export const realOr = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
 
 /**
  * Proves that `p` (an `-I` probe of the interpreter) is the virtual environment in `envDir`: its
@@ -134,7 +135,7 @@ const realOr = (p: string): string => { try { return realpathSync(p); } catch { 
  * `requireCfg` is false (unit tests with an injected probe), `pyvenv.cfg` is there. Null when proven.
  */
 export function notOurVenv(envDir: string, p: Pick<Probe, 'prefix' | 'base_prefix'>, requireCfg = true): string | null {
-  if (requireCfg && !existsSync(join(envDir, 'pyvenv.cfg'))) return `${envDir} holds no pyvenv.cfg`;
+  if (requireCfg && cfgText(envDir) === null) return `${envDir} holds no pyvenv.cfg`;
   if (p.prefix === p.base_prefix) return `its interpreter is not in a virtual environment (sys.prefix ${p.prefix} equals sys.base_prefix)`;
   if (realOr(p.prefix) !== realOr(envDir)) return `its interpreter's sys.prefix ${p.prefix} is not the virtual environment in ${envDir}`;
   return null;
@@ -152,7 +153,8 @@ export function ownedByUs(envDir: string): boolean {
   try {
     if (!lstatSync(envDir).isDirectory()) return false;
     const m = join(envDir, OWNER_FILE);
-    return lstatSync(m).isFile() && readFileSync(m, 'utf8') === OWNER_TEXT;
+    // lstat first, then the safe reader, which checks the kind again on the open descriptor.
+    return lstatSync(m).isFile() && readEnvText(envDir, OWNER_FILE) === OWNER_TEXT;
   } catch { return false; }
 }
 
@@ -171,25 +173,42 @@ export const MAX_ENV_ENTRIES = 50_000;
 export const MAX_ENV_BYTES = 512 * 1024 * 1024;
 
 /**
- * Hashes a regular file without following a link and without blocking: opened with O_NOFOLLOW and
- * O_NONBLOCK, and its kind checked again on the open descriptor, since the entry can be swapped
- * between the lstat and the open. `budget` is the bytes still allowed.
+ * The one way the runner reads a file inside the environment directory: opened with O_NOFOLLOW and
+ * O_NONBLOCK (a link fails, a FIFO never blocks), the kind checked on the open descriptor (a FIFO,
+ * socket or device is refused before any read), at most `budget.bytes` read, each chunk given to
+ * `onChunk`. Everything below the environment directory is read through here.
  */
-function hashRegular(abs: string, rel: string, budget: { bytes: number }): string {
+export function readEnvFile(abs: string, rel: string, budget: { bytes: number }, onChunk: (b: Buffer) => void): void {
   const fd = openSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
   try {
     if (!fstatSync(fd).isFile()) throw new Error(`${rel} is not a regular file`);
-    const h = createHash('sha256');
     const buf = Buffer.alloc(1 << 16);
     for (;;) {
       const n = readSync(fd, buf, 0, buf.length, null);
       if (n === 0) break;
       budget.bytes -= n;
-      if (budget.bytes < 0) throw new Error(`the environment holds more than ${MAX_ENV_BYTES} bytes`);
-      h.update(buf.subarray(0, n));
+      if (budget.bytes < 0) throw new Error(`${rel === '' ? 'the environment' : rel} holds more bytes than allowed`);
+      onChunk(buf.subarray(0, n));
     }
-    return h.digest('hex');
   } finally { closeSync(fd); }
+}
+
+/** A small metadata file inside the environment (marker, pyvenv.cfg, stored digest) as text, through `readEnvFile`. */
+const SMALL_FILE = 64 * 1024;
+export function readEnvText(envDir: string, rel: string): string {
+  const parts: Buffer[] = [];
+  readEnvFile(join(envDir, rel), rel, { bytes: SMALL_FILE }, (b) => parts.push(Buffer.from(b)));
+  return Buffer.concat(parts).toString('utf8');
+}
+
+/** Hashes a regular file through `readEnvFile`; `budget` is the bytes still allowed for the whole walk. */
+function hashRegular(abs: string, rel: string, budget: { bytes: number }): string {
+  const h = createHash('sha256');
+  try { readEnvFile(abs, rel, budget, (b) => h.update(b)); } catch (e) {
+    if (budget.bytes < 0) throw new Error(`the environment holds more than ${MAX_ENV_BYTES} bytes`);
+    throw e;
+  }
+  return h.digest('hex');
 }
 
 /**
@@ -207,11 +226,12 @@ export function scanEnv(envDir: string): EnvDigest {
   let entries = 0;
   const walk = (dir: string, rel: string): void => {
     for (const name of readdirSync(dir).sort()) {
-      if (rel === '' && name === DIGEST_FILE) continue;
       if (++entries > MAX_ENV_ENTRIES) throw new Error(`the environment holds more than ${MAX_ENV_ENTRIES} entries`);
       const abs = join(dir, name);
       const r = rel === '' ? name : `${rel}/${name}`;
       const st = lstatSync(abs);
+      // The stored digest is checked for kind like any entry; its contents are not part of the digest.
+      if (rel === '' && name === DIGEST_FILE) { if (!st.isFile()) throw new Error(`${r} is not a regular file`); continue; }
       if (name.endsWith('.pth') && rel.split('/').pop() === 'site-packages') pth.push(r);
       if (st.isSymbolicLink()) lines.push(`l ${r} -> ${readlinkSync(abs)}`);
       else if (st.isDirectory()) { lines.push(`d ${r}`); walk(abs, r); }
@@ -239,7 +259,7 @@ const isDigest = (v: unknown): v is EnvDigest => typeof v === 'object' && v !== 
  * measured, null when it could not finish.
  */
 export function filesystemProblems(envDir: string, baseline?: EnvDigest): { problems: string[]; digest: EnvDigest | null } {
-  if (!existsSync(envDir)) return { problems: [`no environment at ${envDir}; run pnpm bench:python-env`], digest: null };
+  try { lstatSync(envDir); } catch { return { problems: [`no environment at ${envDir}; run pnpm bench:python-env`], digest: null }; }
   if (!ownedByUs(envDir)) return { problems: [`${envDir} holds no ${OWNER_FILE} marker, so pnpm bench:python-env did not make it`], digest: null };
   const out: string[] = [];
   const c = cfgProblem(envDir); if (c !== null) out.push(c);
@@ -248,7 +268,7 @@ export function filesystemProblems(envDir: string, baseline?: EnvDigest): { prob
   let want = baseline;
   if (want === undefined) {
     let stored: unknown;
-    try { stored = JSON.parse(readFileSync(join(envDir, DIGEST_FILE), 'utf8')); } catch { stored = null; }
+    try { stored = JSON.parse(readEnvText(envDir, DIGEST_FILE)); } catch { stored = null; }
     if (!isDigest(stored)) return { problems: [...out, `${envDir} holds no readable ${DIGEST_FILE}, so its build did not finish`], digest: now };
     want = stored;
   }
@@ -258,7 +278,7 @@ export function filesystemProblems(envDir: string, baseline?: EnvDigest): { prob
   return { problems: out, digest: now };
 }
 
-const inside = (p: string, root: string): boolean => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
+export const inside = (p: string, root: string): boolean => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 
 /**
  * Where code loads from: site-packages inside the environment, every distribution and locked module in
@@ -279,9 +299,13 @@ export function locationProblems(envDir: string, p: Probe): string[] {
   return out;
 }
 
+function cfgText(envDir: string): string | null {
+  try { return readEnvText(envDir, 'pyvenv.cfg'); } catch { return null; }
+}
+
 function cfgProblem(envDir: string): string | null {
-  let text: string;
-  try { text = readFileSync(join(envDir, 'pyvenv.cfg'), 'utf8'); } catch { return `${envDir} holds no pyvenv.cfg`; }
+  const text = cfgText(envDir);
+  if (text === null) return `${envDir} holds no pyvenv.cfg`;
   return /^\s*include-system-site-packages\s*=\s*false\s*$/m.test(text) ? null : `${envDir}/pyvenv.cfg does not say include-system-site-packages = false`;
 }
 
@@ -335,7 +359,8 @@ export function checkPythonEnv(options: { envDir?: string; lockFile?: string; pr
     if (fs.problems.length > 0) return { ok: false, python, problems: fs.problems, info: null, digest: null };
     before = fs.digest;
   }
-  if (!options.probe && !existsSync(python)) return { ok: false, python, problems: [`no interpreter at ${python}; run pnpm bench:python-env`], info: null, digest: null };
+  // lstat only (never opens or follows): whether the interpreter entry is there. It is a link to the host interpreter.
+  if (!options.probe && !lexists(python)) return { ok: false, python, problems: [`no interpreter at ${python}; run pnpm bench:python-env`], info: null, digest: null };
   let p: Probe;
   try { p = (options.probe ?? probePython)(python); } catch (e) { return { ok: false, python, problems: [(e as Error).message], info: null, digest: null }; }
   const minor = p.version.split('.').slice(0, 2).join('.');
