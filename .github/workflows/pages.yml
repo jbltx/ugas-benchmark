@@ -1,12 +1,8 @@
 name: pages
 on:
   push:
+    # No paths filter: the builder reads tasks, schemas and shared code too. An unchanged site makes no commit.
     branches: [main]
-    paths:
-      - 'published/**'
-      - 'src/site/**'
-      - '.github/workflows/pages.yml'
-      - 'pnpm-lock.yaml'
   workflow_dispatch:
 # Never on pull_request: the repo is public and a fork must not be able to deploy.
 permissions:

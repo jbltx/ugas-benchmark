@@ -365,7 +365,7 @@ The same records always give the same bytes.
 ### Publishing the results page
 
 Commit the chosen records under `published/`, in the results root layout: each run's `record.json` and `ugas/` folder, no transcripts (see `published/README.md`).
-On a push to `main` that changes `published/`, `src/site/` or the lock file, the `pages` workflow builds with `pnpm bench:site --results published`, never `--preview`, so the publishing gate applies: a refused record fails the job and nothing is deployed. With no record under `published/` it skips the deploy.
+On every push to `main`, the `pages` workflow builds with `pnpm bench:site --results published`, never `--preview`, so the publishing gate applies: a refused record fails the job and nothing is deployed. With no record under `published/` it skips the deploy, and when the built site matches `gh-pages` it makes no commit.
 The built site replaces the content of the `gh-pages` branch, with a `.nojekyll` file. Nothing is deployed from pull requests.
 GitHub Pages must be enabled once in the repository settings, with the `gh-pages` branch as source.
 
