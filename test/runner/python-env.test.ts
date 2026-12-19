@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { agentEnv } from '../../src/runner/claude-code.ts';
@@ -157,6 +157,45 @@ else if (a.includes(' -c ')) { const d = fs.realpathSync(path.dirname(path.dirna
     const re = cli(dir, ['--python', hostStub(log), '--rebuild']);
     expect(re.stdout).toContain('removed');
     expect(pipCalls(log)).toHaveLength(2);
+  });
+
+  it('round 6, finding 2: a directory created between the existence check and the claim is never claimed or touched', () => {
+    const dir = join(tmp(), 'env');
+    const log = join(tmp(), 'argv.log');
+    const stub = hostStub(log);
+    // The race: the host interpreter's version probe runs after the existence check; it creates the directory.
+    writeFileSync(stub, readFileSync(stub, 'utf8').replace("else if (a.includes('version_info[:2]')) console.log('3.13');",
+      `else if (a.includes('version_info[:2]')) { fs.mkdirSync(${JSON.stringify(dir)}); fs.writeFileSync(path.join(${JSON.stringify(dir)}, 'keep.txt'), 'x'); console.log('3.13'); }`));
+    const r = cli(dir, ['--python', stub]);
+    expect(r.status).toBe(1);
+    expect(existsSync(join(dir, OWNER_FILE)), 'marker written into a foreign directory').toBe(false);
+    expect(readFileSync(join(dir, 'keep.txt'), 'utf8')).toBe('x');
+    expect(pipCalls(log)).toHaveLength(0);
+    expect(readFileSync(log, 'utf8')).not.toContain('-m venv');
+  });
+
+  it('round 6, finding 2: --rebuild removes by renaming first and needs a well-formed marker; a build stops when the root is swapped', () => {
+    const parent = tmp();
+    const dir = join(parent, 'env');
+    const log = join(tmp(), 'argv.log');
+    expect(cli(dir, ['--python', hostStub(log)]).status).toBe(1); // failed build: marker, no digest
+    expect(readFileSync(join(dir, OWNER_FILE), 'utf8')).toMatch(/^made by pnpm bench:python-env\ntoken [0-9a-f]{32}\n$/);
+    // A malformed marker is not proof.
+    chmodSync(join(dir, OWNER_FILE), 0o644);
+    writeFileSync(join(dir, OWNER_FILE), 'made by pnpm bench:python-env\ntoken nope\n');
+    const bad = cli(dir, ['--python', hostStub(log), '--rebuild']);
+    expect(bad.status).toBe(1);
+    expect(existsSync(dir)).toBe(true);
+    // A build whose root is swapped after the claim (here by its own venv step) stops before pip and writes nothing.
+    const dir2 = join(parent, 'env2');
+    const stub = hostStub(log);
+    writeFileSync(stub, readFileSync(stub, 'utf8').replace("if (a.includes('-m venv')) {", `if (a.includes('-m venv')) { fs.renameSync(argv[argv.length - 1], argv[argv.length - 1] + '.moved'); fs.mkdirSync(argv[argv.length - 1]); fs.writeFileSync(path.join(argv[argv.length - 1], 'keep.txt'), 'x'); process.exit(0);`));
+    const before = pipCalls(log).length;
+    const r = cli(dir2, ['--python', stub]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('no longer the directory');
+    expect(pipCalls(log)).toHaveLength(before);
+    expect(readdirSync(dir2)).toEqual(['keep.txt']);
   });
 });
 

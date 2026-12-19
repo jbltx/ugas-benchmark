@@ -1,14 +1,15 @@
 // pnpm bench:python-env [--python <host python3>] [--rebuild] [--check]
 // Two paths only. No directory: build the agent's Python virtual environment from nothing, from
 // python/requirements.lock with hash checking, and write its marker first and its digest last. A
-// directory: verify it, change nothing, and refuse on any difference. Pip never runs on an existing
+// directory: verify it, change nothing, and refuse on any difference. The root is created with one
+// non-recursive mkdir; if it exists by then, it is only verified. Before each later write the build
+// confirms the root is still the directory it created and holds its token. Pip never runs on an existing
 // environment and an existing digest is never rewritten. --rebuild removes the directory first, only
 // when its marker proves this command made it. --check only verifies (also when nothing exists).
 // Exit 0 when the environment matches, 1 when it does not or on refusal, 2 on usage.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { checkPythonEnv, envPython, LOCK_FILE, notOurVenv, OWNER_FILE, OWNER_TEXT, ownedByUs, probePython, pythonEnvDir, REBUILD_HINT, removeOwnedEnv, setEnvWritable, SUPPORTED_PYTHON, writeEnvDigest } from './python-env.ts';
+import { existsSync, lstatSync } from 'node:fs';
+import { checkPythonEnv, claimEnvDir, claimLost, envPython, LOCK_FILE, notOurVenv, OWNER_FILE, ownedByUs, probePython, pythonEnvDir, REBUILD_HINT, removeOwnedEnv, runnerPath, setEnvWritable, SUPPORTED_PYTHON, writeEnvDigest } from './python-env.ts';
 
 const USAGE = 'usage: pnpm bench:python-env [--python <python3>] [--rebuild | --check]';
 const args = process.argv.slice(2);
@@ -29,10 +30,10 @@ if (checkOnly && rebuild) {
   process.exit(2);
 }
 
-// Only PATH and HOME, plus switches that keep pip off user config and the user site, and make pip refuse
+// Only PATH (without the environment directory, nor any empty or relative entry) and HOME, plus switches that keep pip off user config and the user site, and make pip refuse
 // to run outside a virtual environment (a second lock beside the proof below).
-const env = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', PIP_CONFIG_FILE: '/dev/null', PYTHONNOUSERSITE: '1', PIP_DISABLE_PIP_VERSION_CHECK: '1', PIP_REQUIRE_VIRTUALENV: '1' };
 const envDir = pythonEnvDir();
+const env = { PATH: runnerPath(process.env.PATH, [envDir]), HOME: process.env.HOME ?? '', PIP_CONFIG_FILE: '/dev/null', PYTHONNOUSERSITE: '1', PIP_DISABLE_PIP_VERSION_CHECK: '1', PIP_REQUIRE_VIRTUALENV: '1' };
 
 function fail(text: string): never {
   process.stderr.write(`${text}\n`);
@@ -77,10 +78,15 @@ if (rebuild && exists()) {
 // --rebuild; the digest goes in last, so such a build is never taken for a finished environment.
 const minor = minorOf(host);
 if (!(SUPPORTED_PYTHON as readonly string[]).includes(minor)) fail(`${host} is Python ${minor}; supported: ${SUPPORTED_PYTHON.join(', ')}. Pass --python <path>.`);
-mkdirSync(envDir, { recursive: true });
-writeFileSync(join(envDir, OWNER_FILE), OWNER_TEXT, { flag: 'wx' });
+let claim;
+try { claim = claimEnvDir(envDir); } catch (e) { fail(`cannot create ${envDir}: ${(e as Error).message}`); }
+// Created by someone else since the check above: verify only, touch nothing.
+if (claim === null) verify();
+const still = (): void => { const lost = claimLost(claim); if (lost !== null) fail(`${lost}; stopped, nothing more was written`); };
 // No --system-site-packages: the check requires include-system-site-packages = false.
+still();
 step(host, ['-I', '-m', 'venv', envDir]);
+still();
 const py = envPython(envDir);
 if (!existsSync(py)) fail(`no interpreter at ${py} after creating the environment`);
 let probe;
@@ -88,6 +94,7 @@ try { probe = probePython(py); } catch (e) { fail((e as Error).message); }
 const why = notOurVenv(envDir, probe);
 if (why !== null) fail(`${envDir} is not a virtual environment: ${why}`);
 // Hashes required, wheels only (nothing is built), no dependency resolution beyond the lock, public PyPI only.
+still();
 step(py, ['-I', '-m', 'pip', 'install', '--require-hashes', '--only-binary', ':all:', '--no-deps', '--no-input', '--index-url', 'https://pypi.org/simple', '-r', LOCK_FILE]);
 const built = checkPythonEnv({ building: true });
 if (!built.ok) {
@@ -95,6 +102,8 @@ if (!built.ok) {
   fail(`the new environment does not match ${LOCK_FILE}; it holds no digest, so it is not trusted. ${REBUILD_HINT}`);
 }
 // The digest, once, then no write permission: a speed bump against changes, not a barrier.
+still();
 writeEnvDigest(envDir);
+still();
 setEnvWritable(envDir, false);
 verify();

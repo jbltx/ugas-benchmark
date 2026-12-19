@@ -1,9 +1,9 @@
 // The Python environment agent runs use: a virtual environment built from `python/requirements.lock`
 // (exact pins with hashes), so a result never depends on the host's Python packages.
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { PythonInfo } from '../result.ts';
 import { REPO_ROOT } from './workdir.ts';
 
@@ -117,7 +117,8 @@ export interface Probe {
 export type ProbeFn = (python: string) => Probe;
 
 export const probePython: ProbeFn = (python) => {
-  const r = spawnSync(python, ['-I', '-c', PROBE, ...MODULES], { encoding: 'utf8', timeout: 60_000, env: { PATH: process.env.PATH ?? '', PYTHONDONTWRITEBYTECODE: '1' } });
+  // The runner's PATH: without the environment the interpreter belongs to (`<env>/bin/python3`).
+  const r = spawnSync(python, ['-I', '-c', PROBE, ...MODULES], { encoding: 'utf8', timeout: 60_000, env: { PATH: runnerPath(process.env.PATH, [dirname(dirname(python))]), PYTHONDONTWRITEBYTECODE: '1' } });
   if (r.error) throw new Error(`${python}: ${r.error.message}`);
   if (r.status !== 0) throw new Error(`${python} failed: ${r.stderr.trim().split('\n').pop() ?? ''}`);
   return JSON.parse(r.stdout) as Probe;
@@ -144,25 +145,61 @@ export function notOurVenv(envDir: string, p: Pick<Probe, 'prefix' | 'base_prefi
 /** Written first, into the empty directory this command just created: the proof that it made it. */
 export const OWNER_FILE = '.ugas-bench-owner';
 export const OWNER_TEXT = 'made by pnpm bench:python-env\n';
+/** The marker with the random token of the call that wrote it. The token-less text of earlier builds is still accepted. */
+export const ownerText = (token: string): string => `${OWNER_TEXT}token ${token}\n`;
+const WELL_FORMED_OWNER = /^made by pnpm bench:python-env\n(?:token [0-9a-f]{32}\n)?$/;
 /** Written once, last, at the end of a build from nothing: the digest of every other entry and the .pth files. */
 export const DIGEST_FILE = '.ugas-bench-digest.json';
 export const REBUILD_HINT = 'rebuild it with pnpm bench:python-env --rebuild';
 
-/** True when `envDir` is a real directory (not a link) holding the marker this command writes. */
+/** True when `envDir` is a real directory (not a link) holding a well-formed marker this command writes. */
 export function ownedByUs(envDir: string): boolean {
   try {
     if (!lstatSync(envDir).isDirectory()) return false;
     const m = join(envDir, OWNER_FILE);
     // lstat first, then the safe reader, which checks the kind again on the open descriptor.
-    return lstatSync(m).isFile() && readEnvText(envDir, OWNER_FILE) === OWNER_TEXT;
+    return lstatSync(m).isFile() && WELL_FORMED_OWNER.test(readEnvText(envDir, OWNER_FILE));
   } catch { return false; }
 }
 
-/** Removes an environment this command made: write permission back first (links skipped), then the tree. Refuses anything without the marker. */
+/** What one build call created: the directory's identity right after its `mkdir`, and the token it wrote. */
+export interface EnvClaim { dir: string; dev: number; ino: number; token: string }
+
+/**
+ * Claims `envDir` for a build: parents first, then the root with one non-recursive `mkdir`. Null when
+ * it exists already (verify only, touch nothing). The marker goes only into the directory this call created.
+ */
+export function claimEnvDir(envDir: string): EnvClaim | null {
+  mkdirSync(dirname(envDir), { recursive: true });
+  try { mkdirSync(envDir); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') return null; throw e; }
+  const st = lstatSync(envDir);
+  const claim = { dir: envDir, dev: st.dev, ino: st.ino, token: randomBytes(16).toString('hex') };
+  writeFileSync(join(envDir, OWNER_FILE), ownerText(claim.token), { flag: 'wx' });
+  return claim;
+}
+
+/** Null when `envDir` is still the directory this claim created and holds its token; otherwise why not. */
+export function claimLost(claim: EnvClaim): string | null {
+  try {
+    const st = lstatSync(claim.dir);
+    if (!st.isDirectory() || st.dev !== claim.dev || st.ino !== claim.ino) return `${claim.dir} is no longer the directory this command created`;
+    if (readEnvText(claim.dir, OWNER_FILE) !== ownerText(claim.token)) return `${claim.dir} no longer holds this command's marker`;
+    return null;
+  } catch (e) { return `${claim.dir} is no longer the directory this command created: ${(e as Error).message}`; }
+}
+
+/**
+ * Removes an environment this command made. The directory is first renamed to a fresh sibling name,
+ * so one created meanwhile under the original name is never touched; the renamed one must still hold a
+ * well-formed marker, then gets write permission back (links skipped) and is deleted.
+ */
 export function removeOwnedEnv(envDir: string): void {
   if (!ownedByUs(envDir)) throw new Error(`${envDir} holds no ${OWNER_FILE} marker from pnpm bench:python-env; it is left as it is`);
-  setEnvWritable(envDir, true);
-  rmSync(envDir, { recursive: true });
+  const aside = join(dirname(envDir), `.${basename(envDir)}.removing-${randomBytes(8).toString('hex')}`);
+  renameSync(envDir, aside);
+  if (!ownedByUs(aside)) throw new Error(`${envDir} changed while it was being removed; it is left at ${aside}`);
+  setEnvWritable(aside, true);
+  rmSync(aside, { recursive: true });
 }
 
 /** What the digest file holds, and what the runner keeps in memory as its baseline. */
@@ -391,9 +428,21 @@ export function checkPythonEnv(options: { envDir?: string; lockFile?: string; pr
 }
 
 /**
- * The agent's Python variables: the environment's `bin` first on PATH, `VIRTUAL_ENV` set, and user
- * site-packages off. PYTHONPATH and PYTHONHOME are never passed (see ENV_PASS).
+ * The only way a PATH is built for a process the runner starts. Keeps the host entries that are
+ * absolute and whose real path lies outside every `forbidden` directory (the Python environment, the
+ * runs root, work directories); an empty or relative entry would mean the current directory.
  */
-export function pythonEnvVars(envDir: string, path: string | undefined): Record<string, string> {
-  return { PATH: path ? `${envBin(envDir)}${delimiter}${path}` : envBin(envDir), VIRTUAL_ENV: envDir, PYTHONNOUSERSITE: '1' };
+export function runnerPath(path: string | undefined, forbidden: string[]): string {
+  const roots = forbidden.map((d) => realOr(d));
+  return (path ?? '').split(delimiter).filter((d) => d !== '' && isAbsolute(d) && !roots.some((r) => inside(realOr(d), r))).join(delimiter);
+}
+
+/**
+ * The agent's Python variables: the environment's `bin` first on PATH, exactly once, before the clean
+ * host PATH (`runnerPath`, which drops every other entry inside the environment), `VIRTUAL_ENV` set,
+ * and user site-packages off. PYTHONPATH and PYTHONHOME are never passed (see ENV_PASS).
+ */
+export function pythonEnvVars(envDir: string, path: string | undefined, forbidden: string[] = []): Record<string, string> {
+  const rest = runnerPath(path, [envDir, ...forbidden]);
+  return { PATH: rest ? `${envBin(envDir)}${delimiter}${rest}` : envBin(envDir), VIRTUAL_ENV: envDir, PYTHONNOUSERSITE: '1' };
 }
