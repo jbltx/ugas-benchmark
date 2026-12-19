@@ -10,6 +10,13 @@ import { lockText } from '../../src/runner/skills-lock.ts';
 import { fakePythonEnv, fakeSkills, stubExecutable, tmp } from './helpers.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
+
+/** A built-ins file with one entry for `version`: one skill and one plugin. */
+function builtinsFile(version: string, skill = 'builtin-skill'): string {
+  const f = join(tmp(), 'builtins.json');
+  writeFileSync(f, JSON.stringify({ format: 'ugas-driver-builtins/1', driver: 'claude-code', versions: { [version]: { skills: [skill], plugins: ['builtin-plugin'] } } }));
+  return f;
+}
 const env = { ...process.env };
 delete env.UGAS_BENCH_ALLOW_MODEL_RUNS;
 // Checked by name only: a placeholder that only the stub executables ever receive. Tests of the refusal unset it.
@@ -310,6 +317,12 @@ describe('bench cli refusals before any run', () => {
     expect(r.stderr).toContain('SKILL.md: symlink');
   }, 15_000);
 
+  it('refuses an installed skill whose name a driver built-in also uses, with exit 2, starting and writing nothing', () => {
+    const r = start(['--driver-builtins', builtinsFile('1.2.3', 'ugas-author'), '--unsandboxed'], tmp());
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('installed skill names also built into claude-code: ugas-author');
+  }, 15_000);
+
   it('refuses a skills dir with a folder that has no SKILL.md, with exit 2', () => {
     const skills = fakeSkills();
     mkdirSync(join(skills, 'half-skill'));
@@ -329,9 +342,9 @@ describe('preflight', () => {
     const skills = fakeSkills();
     const skillsLock = join(tmp(), 'skills.lock.json');
     writeFileSync(skillsLock, lockText(skills, { repository: 'o/r', tag: 't', commit: 'f'.repeat(40), path: 'skills' }));
-    const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: claude, python, skillsDir: skills, skillsLock, fetchImpl: okFetch });
+    const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: claude, python, skillsDir: skills, skillsLock, fetchImpl: okFetch, builtinsFile: builtinsFile('2.0.0') });
     expect(items.map((i) => [i.name, i.ok])).toEqual([
-      ['claude binary', true], ['claude cost cap', true], ['authentication variable', true], ['python 3', true], ['python module yaml', true], ['python module jsonschema', true], ['python env matches lock', true], ['sandbox', false], ['spec site', true], ['spec latest', true], ['skills dir', true], ['skills match lock', true],
+      ['claude binary', true], ['claude cost cap', true], ['claude driver built-ins', true], ['authentication variable', true], ['python 3', true], ['python module yaml', true], ['python module jsonschema', true], ['python env matches lock', true], ['sandbox', false], ['spec site', true], ['spec latest', true], ['skills dir', true], ['skills match lock', true],
     ]);
     expect(items.find((i) => i.name === 'skills match lock')!.detail).toBe(`o/r t (${'f'.repeat(40)}) skills`);
     // Against the repository lock, the fake skill is listed as a difference.
@@ -339,6 +352,20 @@ describe('preflight', () => {
     expect(other.find((i) => i.name === 'skills match lock')).toMatchObject({ ok: false, detail: expect.stringContaining('ugas-author: not in the lock') });
     expect(items[0]!.detail).toBe('2.0.0 (Claude Code)');
     expect(items.find((i) => i.name === 'spec latest')!.detail).toBe('latest v1.0.0-draft.17 equals pinned v1.0.0-draft.17');
+  });
+
+  it('passes the driver built-ins item only for a version with an exact entry, and fails a skill name collision', async () => {
+    const claude = stubExecutable("console.log('2.0.0 (Claude Code)');");
+    const item = async (o: { builtinsFile?: string; skillsDir?: string }) => (await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: claude, python: join(tmp(), 'none'), fetchImpl: okFetch, ...o })).find((i) => i.name === 'claude driver built-ins')!;
+    expect(await item({ builtinsFile: builtinsFile('2.0.0') })).toMatchObject({ ok: true, detail: expect.stringContaining('claude-code 2.0.0: 1 skills, 1 plugins') });
+    // No prefix match: 2.0 is not 2.0.0. The tracked file has no entry for the stub's version either.
+    for (const f of [builtinsFile('2.0'), undefined]) {
+      const got = await item({ builtinsFile: f });
+      expect(got.ok).toBe(false);
+      expect(got.detail).toContain('2.0.0 has no entry in');
+    }
+    expect((await item({})).detail).toContain('drivers/claude-code.builtins.json');
+    expect(await item({ builtinsFile: builtinsFile('2.0.0', 'ugas-author'), skillsDir: fakeSkills() })).toMatchObject({ ok: false, detail: expect.stringContaining('ugas-author') });
   });
 
   it('fails each missing item', async () => {
@@ -349,7 +376,7 @@ describe('preflight', () => {
       fetchImpl: (async () => new Response(JSON.stringify({ versions: [{ version: 'v0.1' }] }))) as unknown as typeof fetch,
     });
     expect(items.map((i) => [i.name, i.ok])).toEqual([
-      ['claude binary', false], ['claude cost cap', false], ['authentication variable', true], ['python 3', false], ['python module yaml', false], ['python module jsonschema', false], ['python env matches lock', false], ['sandbox', false], ['spec site', false], ['spec latest', true], ['skills dir', false], ['skills match lock', false],
+      ['claude binary', false], ['claude cost cap', false], ['claude driver built-ins', false], ['authentication variable', true], ['python 3', false], ['python module yaml', false], ['python module jsonschema', false], ['python env matches lock', false], ['sandbox', false], ['spec site', false], ['spec latest', true], ['skills dir', false], ['skills match lock', false],
     ]);
     // Nothing from an environment that failed its file checks runs.
     expect(items.find((i) => i.name === 'python 3')!.detail).toContain('not run');
@@ -386,8 +413,8 @@ describe('preflight', () => {
     process.env.PYTHONPATH = tmp();
     try {
       const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: claude, python, fetchImpl: okFetch });
-      expect(items.slice(0, 6).map((i) => [i.name, i.ok])).toEqual([['claude binary', true], ['claude cost cap', false], ['authentication variable', true], ['python 3', true], ['python module yaml', true], ['python module jsonschema', true]]);
-      expect(items[3]!.detail).toBe('Python 3.12.0 (/opt/agent/bin/python3)');
+      expect(items.slice(0, 7).map((i) => [i.name, i.ok])).toEqual([['claude binary', true], ['claude cost cap', false], ['claude driver built-ins', false], ['authentication variable', true], ['python 3', true], ['python module yaml', true], ['python module jsonschema', true]]);
+      expect(items[4]!.detail).toBe('Python 3.12.0 (/opt/agent/bin/python3)');
     } finally {
       for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }

@@ -172,7 +172,7 @@ export interface RunInfo {
   skills_lock: SkillsLockRecord | null;
   /** The sandbox the agent ran in; null when the driver gives none (the fake driver, `pnpm grade`). */
   sandbox: SandboxRecord | null;
-  context: { requested: Record<string, unknown>; env: string[]; installed_skills: string[]; loaded: Record<string, unknown> | null; unexpected: string[] } | null;
+  context: { requested: Record<string, unknown>; env: string[]; installed_skills: string[]; loaded: Record<string, unknown> | null; unexpected: string[]; driver_builtins?: { file_sha256: string; skills: string[]; plugins: string[] } | null } | null;
 }
 
 export function emptyRunInfo(): RunInfo {

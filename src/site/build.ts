@@ -74,7 +74,7 @@ const MAX_TASK_FILE_BYTES = 1 << 20;
 /** Most entries read in an existing --out to see whether it is empty. */
 const MAX_OUT_PROBE_ENTRIES = 1000;
 /** Directories of the repository whose tracked files a build must never land in. */
-export const TRACKED_DIRS = ['.changeset', '.github', 'python', 'sandbox', 'schemas', 'skills', 'src', 'tasks', 'test'];
+export const TRACKED_DIRS = ['.changeset', '.github', 'drivers', 'python', 'sandbox', 'schemas', 'skills', 'src', 'tasks', 'test'];
 
 export class SiteError extends Error {}
 

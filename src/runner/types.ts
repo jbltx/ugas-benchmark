@@ -49,7 +49,15 @@ export interface AgentContext {
   installed_skills: string[];
   loaded: Record<string, unknown> | null;
   unexpected: string[];
+  /**
+   * The driver's own bundled skills and plugins the init message listed, matched by exact name against
+   * its version's entry in the built-ins file (`file_sha256`); null when that version has no entry.
+   * Absent in records made before it existed, and from drivers that give none.
+   */
+  driver_builtins?: DriverBuiltinsRecord | null;
 }
+
+export interface DriverBuiltinsRecord { file_sha256: string; skills: string[]; plugins: string[] }
 
 export interface AgentDriver {
   readonly name: string;

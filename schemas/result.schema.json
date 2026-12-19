@@ -98,7 +98,11 @@
             "env": { "type": "array", "items": { "type": "string" }, "description": "Names (never values) of the environment variables the agent was started with." },
             "installed_skills": { "type": "array", "items": { "type": "string" } },
             "loaded": { "type": ["object", "null"], "description": "Skills, plugins, MCP servers and output style the init message listed; null when no init message was read." },
-            "unexpected": { "type": "array", "items": { "type": "string" }, "description": "Anything loaded beyond the installed skills. Non-empty makes the run a runner failure." }
+            "unexpected": { "type": "array", "items": { "type": "string" }, "description": "Anything loaded beyond the installed skills and the driver's built-ins. Non-empty makes the run a runner failure." },
+            "driver_builtins": {
+              "description": "The driver's own bundled skills and plugins the init message listed, matched by exact name against its version's entry in drivers/claude-code.builtins.json (by the file's sha256). null when the version has no entry; absent in older records.",
+              "oneOf": [{ "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["file_sha256", "skills", "plugins"], "properties": { "file_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }, "skills": { "type": "array", "items": { "type": "string" } }, "plugins": { "type": "array", "items": { "type": "string" } } } }]
+            }
           }
         },
         "python": {
