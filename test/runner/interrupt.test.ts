@@ -9,6 +9,7 @@ import { stubExecutable, tmp } from './helpers.ts';
 const HARNESS = fileURLToPath(new URL('./fixtures/interrupt-harness.ts', import.meta.url));
 const THROW_LAST = fileURLToPath(new URL('./fixtures/throw-last.ts', import.meta.url));
 const CLI = fileURLToPath(new URL('../../src/runner/cli.ts', import.meta.url));
+const CHECKPOINT_FROM = fileURLToPath(new URL('./fixtures/checkpoint-from.ts', import.meta.url));
 const SIGNAL_AT = fileURLToPath(new URL('./fixtures/signal-at.ts', import.meta.url));
 
 /** Every process group or pid this file started, stopped in `afterEach` whatever the test did. */
@@ -163,14 +164,15 @@ describe.skipIf(process.platform === 'win32')('runner interrupted, more paths', 
   }, 60_000);
 
   /** A one-run CLI batch with the fake driver, where the runner signals itself at step `at`. */
-  async function signalledBatch(at: 'agent' | 'grade') {
+  async function signalledBatch(at: 'agent' | 'grade' | 'summary') {
     const runsRoot = tmp('ugas-bench-runs-');
     const outRoot = tmp('ugas-bench-out-');
     const { exit } = startNode(['--import', SIGNAL_AT, CLI, 'run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--repeat', '1',
       '--run-id', 'one', '--runs-dir', runsRoot, '--out', outRoot], undefined, { ...process.env, UGAS_TEST_SIGNAL_AT: at });
     const { code, stderr } = await exit;
     const record = JSON.parse(readFileSync(join(outRoot, 'one', 'fireball', '1', 'record.json'), 'utf8'));
-    return { code, stderr, record, summary: existsSync(join(outRoot, 'one', 'summary.json')) };
+    const path = join(outRoot, 'one', 'summary.json');
+    return { code, stderr, record, summary: existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null };
   }
 
   it('a signal before the snapshot of the last run marks that run interrupted and exits 143', async () => {
@@ -186,6 +188,28 @@ describe.skipIf(process.platform === 'win32')('runner interrupted, more paths', 
     expect(record.run.exit).toBe('ok');
     expect(record.grade.pass).toBe(true);
     expect(record.run.error).toMatch(/the batch was interrupted \(SIGTERM\) after this run was snapshotted/);
-    expect(summary).toBe(true);
+    expect(summary.interrupted).toEqual({ signal: 'SIGTERM', reason: 'SIGTERM' });
   }, 60_000);
+
+  it('a signal just after the summary is published still exits 143', async () => {
+    const { code, stderr, record, summary } = await signalledBatch('summary');
+    expect(code, stderr).toBe(143);
+    expect(record.run.exit).toBe('ok');
+    expect(summary.interrupted).toBe(null);
+  }, 60_000);
+});
+
+describe.skipIf(process.platform === 'win32')('checkpoint', () => {
+  // Its guarantee holds whatever phase of the event loop it is awaited from.
+  for (const from of ['microtask', 'timer', 'immediate', 'io']) {
+    it(`sees a signal sent just before it, awaited from ${from === 'io' ? 'an I/O continuation' : `a ${from}`}`, async () => {
+      const child = spawn(process.execPath, [CHECKPOINT_FROM, from], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      started.push(-child.pid!);
+      let out = '';
+      child.stdout!.on('data', (d: Buffer) => { out += d.toString(); });
+      const code = await new Promise<number | null>((done) => child.on('close', done));
+      expect(out.trim()).toBe('seen');
+      expect(code).toBe(0);
+    }, 30_000);
+  }
 });

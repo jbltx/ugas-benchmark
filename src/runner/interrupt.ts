@@ -4,7 +4,7 @@
 // its record as an interrupted runner failure, start no other run, and exit with the conventional
 // status. SIGKILL of the runner cannot be handled: the agent's group then survives.
 import { constants } from 'node:os';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate as nextImmediate, setTimeout as nextTimer } from 'node:timers/promises';
 
 /** Why the runner is stopping, once it is: the signal, or an uncaught exception. */
 export interface Interruption {
@@ -23,12 +23,20 @@ export function interruption(): Interruption | null {
 }
 
 /**
- * The interruption, after one turn of the event loop. A signal's handler runs only when the loop
- * turns, and a chain of resolved promises never lets it: call this, not `interruption`, wherever the
- * runner decides whether to go on, so a signal that arrived during synchronous work is seen.
+ * The interruption, once every signal delivered before the call has had its handler run. A signal's
+ * handler runs only in the poll phase of the event loop (libuv reads its signal pipe there), and a
+ * chain of resolved promises never reaches it: call this, not `interruption`, wherever the runner
+ * decides whether to go on, so a signal that arrived during synchronous work is seen.
+ *
+ * One immediate is not enough: awaited from a poll-phase callback (an I/O continuation), it runs in
+ * the check phase of the same iteration, after a poll that may have ended before the signal came.
+ * So: a timer, then an immediate. A timer callback runs in a timers phase that begins after this
+ * call, whatever phase the call came from; the loop then runs a whole poll phase, which handles the
+ * pending signal, before the check phase where an immediate set from that timer runs.
  */
 export async function checkpoint(): Promise<Interruption | null> {
-  await nextTurn();
+  await nextTimer(0);
+  await nextImmediate();
   return current;
 }
 
