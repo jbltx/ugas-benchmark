@@ -12,10 +12,10 @@ import { runnerFailureReasons, runOne } from '../src/runner/run.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
-import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
+import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
 import { chartLegend, esc, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
-import { bound, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, STYLE, tokenSourceCell } from '../src/site/render.ts';
+import { bound, briefExcerpt, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, STYLE, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -34,6 +34,8 @@ function files(dir: string, prefix = ''): string[] {
     return e.isDirectory() ? files(dir, rel) : [rel];
   }).sort();
 }
+/** An index page without its example of one run, which shows the start of a file the agent wrote: what is left holds the counts and numbers alone. */
+const noExample = (html: string) => html.replace(/<section class="example">[\s\S]*?<\/section>\n/, '');
 const allText = (dir: string) => files(dir).map((f) => readFileSync(join(dir, f), 'utf8')).join('\n');
 const clone = (r: ResultRecord): ResultRecord => JSON.parse(JSON.stringify(r));
 
@@ -107,7 +109,7 @@ describe('publishable build', () => {
     expect(index).toContain('<strong>mixed</strong>');
     expect(index).toContain('$0.1250');
     const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'));
-    expect(data.leaderboard.map((r: { config: string; runs: number }) => [r.config, r.runs])).toEqual([['fake-a · claude-code 1.0.0', 4], ['fake-b · claude-code 1.0.0', 1]]);
+    expect(data.leaderboard.map((r: { config: string; runs: number }) => [r.config, r.runs])).toEqual([['fake-a, claude-code 1.0.0', 4], ['fake-b, claude-code 1.0.0', 1]]);
     expect(data.leaderboard[0]).toMatchObject({ pass: 1, fail: 1, unsupported: 1, runner_failure: 1, median_tokens: 1250, median_cost_usd: 0.125, median_wall_time_s: 42.5 });
     const pages = files(out).filter((f) => f.startsWith('runs/'));
     expect(pages).toHaveLength(5);
@@ -458,7 +460,7 @@ describe('run archives never refuse the build', () => {
     fill(src);
     expect(copyOutput(src, archive).failed).toEqual([]);
   };
-  const same = (s: { index: string; data: string }) => { expect(s.index).toBe(empty.index); expect(s.data).toBe(empty.data); };
+  const same = (s: { index: string; data: string }) => { expect(noExample(s.index)).toBe(noExample(empty.index)); expect(s.data).toBe(empty.data); };
 
   it('a runner archive with an empty directory at the depth cap builds without a note', () => {
     const s = site(runnerCopy((src) => mkdirSync(join(src, ...Array.from({ length: MAX_DEPTH + 3 }, (_, i) => `d${i}`)), { recursive: true })));
@@ -909,7 +911,7 @@ describe('record discovery follows the runner layout', () => {
       const before = results([good(), good('fake-b')], { 'fireball/entities/a.yaml': 'name: A\n', 'record.json': text(), 'x/record.json': text() });
       const archived = site(build(before));
       // An archive's files are shown on the run page as agent files; the runs, leaderboard and matrix are unchanged.
-      for (const f of ['index.html', 'data.json']) expect(archived[f]).toBe(plain[f]);
+      for (const f of ['index.html', 'data.json']) expect(noExample(archived[f])).toBe(noExample(plain[f]));
       expect(Object.keys(archived)).toEqual(Object.keys(plain));
       for (const dir of ['b/fireball/.snapshot-abc123', 'b/fireball/.snapshot-abc123/ugas', 'b/fireball/.snapshot-abc123/ugas/x', 'b/fireball/9/ugas', 'b/fireball/9/ugas/y', 'b/.hidden']) {
         mkdirSync(join(res, dir), { recursive: true });
@@ -1116,7 +1118,7 @@ describe('identities never collide and never split', () => {
     const b = good('x'); b.run.max_cost_usd = 2.5;
     const c = good('x'); c.run.max_cost_usd = null;
     expect(new Set([configId(a), configId(b), configId(c)]).size).toBe(3);
-    expect(configKey(b)).toContain('cap 2.5 USD');
+    expect(configKey(b)).toContain('cost cap $2.50');
     expect(configKey(c)).not.toContain('cap');
     const data = siteData([sum(a, 'b/t/1'), sum(b, 'b/t/2'), sum(c, 'b/t/3')], true);
     expect(data.leaderboard).toHaveLength(3);
@@ -1136,9 +1138,9 @@ describe('identities never collide and never split', () => {
       const data = siteData(runs, true);
       expect(data.leaderboard).toHaveLength(3);
       const labels = data.leaderboard.map((r) => r.config);
-      expect(labels.some((l) => l.endsWith('· shell: any command in the sandbox'))).toBe(true);
-      expect(labels.some((l) => l.endsWith('· shell: python3 only'))).toBe(true);
-      expect(labels.some((l) => l.endsWith('· permissions: not recorded'))).toBe(true);
+      expect(labels.some((l) => l.endsWith(', shell: any command in the sandbox'))).toBe(true);
+      expect(labels.some((l) => l.endsWith(', shell: python3 only'))).toBe(true);
+      expect(labels.some((l) => l.endsWith(', permissions: not recorded'))).toBe(true);
       expect(new Set(labels).size).toBe(3);
       expect(stableStringify(siteData([...runs].reverse(), true))).toBe(stableStringify(data));
       const page = permissionsCell(b);
@@ -1695,11 +1697,13 @@ describe('what a page may load', () => {
     for (const [f, html] of htmlPages(out)) {
       expect(html, f).toContain(`<meta http-equiv="Content-Security-Policy" content="${CONTENT_POLICY}">`);
       expect(html.match(/<script/g), f).toHaveLength(1);
-      expect(html.match(/<link /g), f).toHaveLength(1);
+      // Two links: the style sheet, and an empty icon so that the browser asks the host for none.
+      expect(html.match(/<link /g), f).toHaveLength(2);
+      expect(html, f).toContain('<link rel="icon" href="data:,">');
       expect(html, f).not.toMatch(/\sstyle="|<style|\son[a-z]+="|javascript:|@import|url\(/);
       // Nothing is loaded from another origin: the only absolute links are the project's two, on the index.
       const urls = [...html.matchAll(/(?:href|src)="([^"]*)"/g)].map((m) => m[1]).filter((u) => /^[a-z][a-z0-9+.-]*:|^\/\//i.test(u));
-      expect(urls, f).toEqual(f === 'index.html' ? ['https://github.com/jbltx/ugas-benchmark', 'https://ugas.jbltx.com'] : []);
+      expect(urls, f).toEqual(f === 'index.html' ? ['data:,', 'https://github.com/jbltx/ugas-benchmark', 'https://ugas.jbltx.com'] : ['data:,']);
     }
     const css = readFileSync(join(out, 'style.css'), 'utf8');
     expect(css).not.toMatch(/url\(|@import|https?:|expression\(/);
@@ -1725,7 +1729,7 @@ describe('a site with no result yet', () => {
     expect(index).not.toContain('Preview');
     expect(index).not.toContain('<table');
     // Every link of the page leads somewhere: no link to a section the empty page does not have.
-    expect([...index.matchAll(/href="([^"]*)"/g)].map((m) => m[1])).toEqual(['style.css', '#main', 'index.html', 'https://github.com/jbltx/ugas-benchmark', 'https://ugas.jbltx.com']);
+    expect([...index.matchAll(/href="([^"]*)"/g)].map((m) => m[1])).toEqual(['data:,', 'style.css', '#main', 'index.html', 'https://github.com/jbltx/ugas-benchmark', 'https://ugas.jbltx.com']);
     expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'))).toMatchObject({ preview: false, leaderboard: [], runs: [], tasks: [] });
     const again = emptyBuild(res);
     for (const f of files(out)) expect(readFileSync(join(again.out, f)).equals(readFileSync(join(out, f))), f).toBe(true);
@@ -1903,5 +1907,107 @@ describe('reaching and reading every part', () => {
     expect(page).toContain('<pre dir="ltr" class="clip" tabindex="0" role="group" aria-label="Value, scrolls">');
     expect(page).toMatch(/<td><pre dir="ltr">[^<]{1,80}<\/pre><\/td>/);
     expect(STYLE).toMatch(/pre\.clip \{ max-height: 14rem; overflow: auto; \}/);
+  });
+});
+
+describe('the index says what a run is before it counts them', () => {
+  const index = (out: string) => readFileSync(join(out, 'index.html'), 'utf8');
+  const example = (html: string) => (/<section class="example">[\s\S]*?<\/section>/.exec(html) ?? [''])[0];
+  const LONG = Array.from({ length: 30 }, (_, i) => `line${i}: ${i}`).join('\n');
+
+  it('shows one run from its brief to its grade: the first by folder, its longest YAML file, bounded', () => {
+    const res = results([failed(good('fake-z')), good()], { 'fireball/entities/a.yaml': `${LONG}\n`, 'fireball/entities/b.yaml': 'name: B\n', 'notes.txt': `${'x\n'.repeat(200)}` });
+    const out = build(res);
+    const ex = example(index(out));
+    expect(ex).toContain('<h2 id="example">One run, from the brief to the grade</h2>');
+    expect(ex).not.toContain('Preview');
+    // The brief is the task's public one, and it is the one this run was given.
+    expect(ex).toContain('<p class="ask-head">My mage has 100 Health of 100 MaxHealth, and 100 Mana of 100 MaxMana. Health stays between 0 and MaxHealth, Mana between 0 and MaxMana.</p>');
+    expect(ex).toMatch(/\d+ more lines? in the brief\. <a href="tasks\/fireball\.html">Read the brief of <bdi>fireball<\/bdi><\/a>/);
+    // Run 1 comes first by its folder, whatever it found.
+    expect(ex).toContain('<span class="result result-fail">fail</span>');
+    expect(ex).toContain('Stopped at the behaviour stage: 4 of 5 stages passed');
+    expect(ex).toMatch(/<a href="runs\/b-fireball-1[a-z0-9-]*\.html">See every step of this run<\/a>/);
+    expect(ex).toContain('The first 14 of 30 lines of <code>fireball/entities/a.yaml</code>, the longest YAML file of the 3 that <bdi>fake-z</bdi> wrote.');
+    expect(ex).toContain('<span class="k">line13</span>');
+    expect(ex).not.toContain('line14');
+    expect(ex).toMatch(/<dl class="figures"><div><dt>Cost<\/dt><dd>\$0\.1250<\/dd><\/div><div><dt>Time<\/dt><dd>42\.5 s<\/dd><\/div><div><dt>Tokens<\/dt><dd>1,250<\/dd><\/div><\/dl>/);
+    // The same records in another place give the same page.
+    expect(index(build(results([failed(good('fake-z')), good()], { 'fireball/entities/a.yaml': `${LONG}\n`, 'fireball/entities/b.yaml': 'name: B\n', 'notes.txt': `${'x\n'.repeat(200)}` })))).toBe(index(out));
+    // A preview marks the example as it marks a table.
+    expect(example(index(build(res, { preview: true })))).toContain('<p class="note"><span class="preview-mark">Preview. Not a benchmark result.</span> An example: the first run the grader could grade, in the order of the run folders.</p>');
+  });
+
+  it('cuts a long line of the example with a note, escapes it, and says when the brief is not the one the run was given', () => {
+    const r = good();
+    r.run.brief_sha256 = 'f'.repeat(64);
+    const out = build(results([r], { 'fireball/entities/a.yaml': `key: <script>alert(1)</script>${'y'.repeat(5000)}\n` }));
+    const ex = example(index(out));
+    expect(ex).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(ex).toMatch(/\[truncated: \d+ more characters\]/);
+    expect(ex.length).toBeLessThan(6000);
+    expect(ex).toContain('All 1 line of <code>fireball/entities/a.yaml</code>, the one file <bdi>fake-a</bdi> wrote.');
+    expect(ex).toContain('<p class="none">The brief this run was given is not in this checkout.</p>');
+    expect(ex).not.toContain('ask-head');
+  });
+
+  it('says in the example that a runner failure is not counted and why, and shows none when no run can be one', () => {
+    const held = good();
+    held.run.context = { requested: {}, env: [], installed_skills: [], loaded: null, unexpected: ['plugin: a', 'plugin: b'] };
+    const ex = example(index(build(results([held, good()]))));
+    expect(ex).toContain('<span class="result result-pass">pass</span>');
+    expect(ex).toContain('<p>This run is not counted. It is a runner failure: the benchmark itself went wrong, not the model. Here, the agent started with context the runner did not give it (2 items in run.context.unexpected).</p>');
+    // No file kept as text: no example, and the page is whole without it.
+    const bare = index(build(results([good()], {})));
+    expect(bare).not.toContain('class="example"');
+    expect(bare).toContain('<h2 id="leaderboard">Leaderboard</h2>');
+  });
+
+  it('takes the start of a brief by whole lines and counts the rest', () => {
+    expect(briefExcerpt('First line.\nStill the first.\n\n- a\n- b\n\n- c\n- d\n- e\n')).toEqual({ head: 'First line. Still the first.', rest: ['- a', '- b', '- c'], more: 2 });
+    expect(briefExcerpt('Only this.\n')).toEqual({ head: 'Only this.', rest: [], more: 0 });
+    const long = briefExcerpt(`${'w'.repeat(1000)}\n\n${'v'.repeat(300)}\n${'u'.repeat(300)}\n`);
+    expect(long.head).toBe(`${'w'.repeat(MAX_EXAMPLE_HEAD_CHARS)} [truncated: ${1000 - MAX_EXAMPLE_HEAD_CHARS} more characters]`);
+    expect(long.rest).toEqual(['v'.repeat(300)]);
+    expect(long.more).toBe(1);
+  });
+
+  it('draws a bar under each median when there are rows to compare, and none for one row', () => {
+    const cheap = good();
+    const dear = good('fake-b');
+    dear.run.cost_usd = 0.25;
+    dear.run.wall_time_s = 85;
+    dear.run.tokens = { input: 4000, output: 1000 };
+    const two = index(build(results([cheap, dear])));
+    const bars = [...two.matchAll(/<td data-label="Median (cost|time|tokens \(all kinds\))">[^<]*<svg class="bar" dir="ltr" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect class="bar-bg" width="100" height="4"\/><rect class="bar-fill" width="([0-9.]+)" height="4"\/><\/svg>/g)].map((m) => [m[1], m[2]]);
+    expect(bars).toEqual([['cost', '50'], ['time', '50'], ['tokens (all kinds)', '25'], ['cost', '100'], ['time', '100'], ['tokens (all kinds)', '100']]);
+    expect(two).toContain('The bar under a median compares it with the largest in its column.');
+    const one = index(build(results([cheap])));
+    expect(one).not.toContain('class="bar"');
+    expect(one).not.toContain('The bar under a median');
+  });
+
+  it('says what a runner failure and an unsupported run are before the table that counts them, in plain names', () => {
+    const res = results([good(), failed(good('fake-b'))]);
+    putTimeline(res, stableStringify(timeline()));
+    const out = build(res);
+    const html = index(out);
+    expect(html).toContain(`<h1>How well do coding agents write gameplay data?</h1>`);
+    expect(html.indexOf(esc(RUNNER_FAILURE_MEANS))).toBeGreaterThan(html.indexOf('<h2 id="leaderboard">'));
+    expect(html.indexOf(esc(RUNNER_FAILURE_MEANS))).toBeLessThan(html.indexOf('<table class="board">'));
+    expect(html).toContain(esc(UNSUPPORTED_MEANS));
+    expect(html).toContain('<th scope="col">Model and agent</th>');
+    expect(html).toContain('<th scope="col">Median time</th>');
+    expect(html).toContain('<h2 id="provenance">What the runs were made with</h2>');
+    expect(html).toContain('<title>UGAS benchmark: Results</title>');
+    expect(html).toContain('<span class="cfg-model">fake-a</span> <span class="cfg-rest">claude-code 1.0.0</span>');
+    // A version is plain text; a digest is code.
+    expect(html).toMatch(/<tr><th scope="row">spec version<\/th><td><bdi>[^<]+<\/bdi><\/td><\/tr>/);
+    expect(html).toMatch(/<tr><th scope="row">skills lock sha256<\/th><td><code>d{64}<\/code><\/td><\/tr>/);
+    expect(runHtml(out)).toContain('<title>UGAS benchmark: fireball with fake-a, claude-code 1.0.0</title>');
+    expect(readFileSync(join(out, 'tasks', 'fireball.html'), 'utf8')).toContain('<title>UGAS benchmark: task fireball</title>');
+    // No label is strung together with middle dots, and no link or label ends in an arrow.
+    for (const [f, page] of htmlPages(out)) expect(page, f).not.toMatch(/ · |→|—/);
+    expect(configKey(good())).toBe('fake-a, claude-code 1.0.0');
   });
 });

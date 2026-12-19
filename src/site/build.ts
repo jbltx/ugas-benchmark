@@ -13,7 +13,7 @@ import { ARCHIVE_DIR, isRunNumber, layoutNameProblem, RECORD_FILE, SUMMARY_FILE 
 import { REPO_ROOT } from '../runner/workdir.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, timelineProblem, type Timeline } from '../timeline.ts';
 import { behaviourChecks, configKey, flagsOf, gateReasons, groupBy, outcomeOf, siteData, summarise, type RunEntry, type RunSummary } from './model.ts';
-import { emptyPage, indexPage, MAX_MATRIX_CELLS, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, SCRIPT, STYLE, taskPage, type AgentFile, type PageCaps, type ReplayRef, type TimelineView } from './render.ts';
+import { briefExcerpt, emptyPage, exampleOf, indexPage, MAX_MATRIX_CELLS, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, SCRIPT, STYLE, taskPage, type AgentFile, type IndexExample, type PageCaps, type ReplayRef, type TimelineView } from './render.ts';
 import { parseViewerPath, replayable, replayLink } from './viewer.ts';
 
 export const MARKER = '.ugas-benchmark-site';
@@ -243,6 +243,11 @@ const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 export interface RecordRef { path: string; rel: string; slug: string; sha256: string; replays: number }
 /** One run as kept in memory after its page is written: its bounded summary and where its replay JSON comes from. */
 export interface Loaded { run: RunSummary; record: RecordRef }
+/**
+ * The one run the index shows as an example, chosen while the runs are read: of the runs that can be one
+ * (`exampleOf`), the first by its folder, whatever order they are read in. Only this one is kept.
+ */
+export interface ExamplePick { best: IndexExample | null }
 
 /** The path of scenario `i`'s replay JSON in run `runSlug`: unique by construction, under the run's own directory. */
 function replayPath(runSlug: string, i: number, name: string): string {
@@ -449,7 +454,7 @@ export function listArchive(root: string, rel: string, lim: SiteLimits): { entri
  * `files` as its record is read, so that only a RunSummary of each stays in memory. Without `preview`,
  * a record the publishing gate refuses is named and not rendered. Throws a SiteError naming each bad run.
  */
-export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: SkipReport; allowEmpty?: boolean }): Loaded[] {
+export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: SkipReport; allowEmpty?: boolean; example?: ExamplePick }): Loaded[] {
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   const bad: string[] = [];
   const refused: string[] = [];
@@ -498,6 +503,7 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     const full: RunEntry = { rel, slug: runSlug, record: r, checks: behaviourChecks(r), outcome: outcomeOf(r), config: configKey(r), flags: flagsOf(r) };
     const caps: PageCaps = { scenarios: lim.pageScenarios, checks: lim.pageChecks, failures: lim.pageFailures };
     opts.files.set(`runs/${runSlug}.html`, runPage({ preview: opts.preview, depth: 1 }, full, taskSlug(run.task), files.files, files.filesNote, refs, caps, timeline), `run ${rel}`);
+    if (opts.example !== undefined && (opts.example.best === null || compareStrings(rel, opts.example.best.rel) < 0)) opts.example.best = exampleOf(full, files.files) ?? opts.example.best;
     out.push({ run, record: { path, rel: recordRel, slug: runSlug, sha256: sha256(read.bytes), replays } });
   }
   if (bad.length > 0) throw new SiteError(`not valid result records, nothing written:\n${bad.map((b) => `  ${b}`).join('\n')}`);
@@ -576,7 +582,7 @@ function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: 
 }
 
 /** The public brief and title of a task, read from the repository's task folder; never anything else in it. */
-function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title: string | null; brief: string | null; note: string | null } {
+function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title: string | null; brief: string | null; note: string | null; sha?: string } {
   // The folder name is the repository's, so the layout's source-name rule applies, not MAX_NAME_BYTES.
   if (!PLAIN_TASK.test(id) || layoutNameProblem(id) !== null) return { title: null, brief: null, note: 'The task id is not a task folder name.' };
   const dir = join(tasksDir, id);
@@ -602,7 +608,7 @@ function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title:
   try { brief = STRICT.decode(bytes); } catch { return { title, brief: null, note: withTitleNote('brief.md is not UTF-8 text.') }; }
   const sha = createHash('sha256').update(bytes).digest('hex');
   const note = briefSha.size === 0 || (briefSha.size === 1 && briefSha.has(sha)) ? null : 'This brief differs from the one at least one run was given (brief_sha256).';
-  return { title, brief, note: withTitleNote(note) };
+  return { title, brief, note: withTitleNote(note), sha };
 }
 
 /** Whether `e` is a file system error that proves the path absent (`fsFailure`). */
@@ -622,7 +628,7 @@ export function taskSlug(id: string): string {
 }
 
 /** The index, data and task pages, written to `files`; run pages are already there. */
-export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles; matrixCells?: number }): void {
+export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles; matrixCells?: number; example?: IndexExample | null }): void {
   const files = opts.files;
   const runs = loaded.map((l) => l.run);
   const data = siteData(runs, opts.preview);
@@ -632,9 +638,17 @@ export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir:
   files.set('style.css', STYLE, 'the style sheet');
   files.set('site.js', SCRIPT, 'the script');
   files.set('data.json', stableStringify(data), 'the site data');
-  files.set('index.html', runs.length === 0 ? emptyPage({ preview: opts.preview, depth: 0 }) : indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs, opts.matrixCells ?? MAX_MATRIX_CELLS), 'the index page');
-  const labels = new Map(data.leaderboard.map((c) => [c.config_id, c.config]));
   const byTask = groupBy(runs, (r) => r.task);
+  // The example's brief is shown only when it is the one that run was given: its digest in the record is this file's.
+  const ex = opts.example ?? null;
+  let example: { run: IndexExample; brief: ReturnType<typeof briefExcerpt> | null } | null = null;
+  if (ex !== null && byTask.has(ex.task)) {
+    const given = bySlug.get(ex.slug)?.brief_sha256 ?? null;
+    const info = taskInfo(opts.tasksDir, ex.task, new Set());
+    example = { run: ex, brief: info.brief !== null && given !== null && info.sha === given ? briefExcerpt(info.brief) : null };
+  }
+  files.set('index.html', runs.length === 0 ? emptyPage({ preview: opts.preview, depth: 0 }) : indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs, opts.matrixCells ?? MAX_MATRIX_CELLS, example), 'the index page');
+  const labels = new Map(data.leaderboard.map((c) => [c.config_id, c.config]));
   for (const task of data.tasks) {
     const shas = new Set(byTask.get(task)!.flatMap((r) => (r.brief_sha256 ? [r.brief_sha256] : [])));
     const info = taskInfo(opts.tasksDir, task, shas);
@@ -842,8 +856,9 @@ function build(opts: BuildOptions): string[] {
   let runs = 0;
   const skipped = new SkipReport(lim.skippedShown);
   const staged = stage(out, (files) => {
-    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped, allowEmpty: opts.allowEmpty });
-    renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells });
+    const example: ExamplePick = { best: null };
+    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped, allowEmpty: opts.allowEmpty, example });
+    renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells, example: example.best });
     writeReplays(files, loaded.map((l) => l.record), lim);
     runs = loaded.length;
   });
