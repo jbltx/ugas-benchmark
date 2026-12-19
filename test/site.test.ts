@@ -12,7 +12,7 @@ import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
 import { configId, configKey, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
-import { indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
+import { builtinsCell, indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
 import { MAX_DEPTH, readDirBounded } from '../src/grader/tree.ts';
@@ -1090,6 +1090,18 @@ describe('identities never collide and never split', () => {
     expect(data.leaderboard).toHaveLength(2);
     expect(new Set(data.configs).size).toBe(2);
     expect(new Set(data.leaderboard.map((r) => r.config_id)).size).toBe(2);
+  });
+
+  it('shows the driver built-ins on the run page and leaves them out of the configuration identity', () => {
+    const a = good('x');
+    const ctx = { requested: {}, env: [], installed_skills: [], loaded: null, unexpected: [] };
+    a.run.context = { ...ctx, driver_builtins: { file_sha256: 'a'.repeat(64), skills: ['run', 'loop'], plugins: ['<p>'] } };
+    const b = good('x'); b.run.context = { ...ctx, driver_builtins: null };
+    const c = good('x'); c.run.context = ctx;
+    expect(builtinsCell(a)).toBe('skills: run, loop<br>plugins: &lt;p&gt;');
+    expect(builtinsCell(b)).toContain('no entry for this driver version');
+    expect(builtinsCell(c)).toContain('not recorded');
+    expect(new Set([configId(a), configId(b), configId(c)]).size).toBe(1);
   });
 
   it('keeps runs with different cost caps apart and shows the cap in the label', () => {
