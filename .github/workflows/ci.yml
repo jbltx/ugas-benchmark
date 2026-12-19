@@ -52,7 +52,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sw_vers && python3 --version
       - run: pnpm vitest run test/runner/sandbox.test.ts
-      - run: pnpm bench:python-env
+      # The image's default python3 may be newer than the lock supports: take the newest supported one installed.
+      - run: |
+          py="$(command -v python3.14 || command -v python3.13 || command -v python3.12)"
+          test -n "$py" && "$py" --version
+          pnpm bench:python-env --python "$py"
       - name: Preflight probes with a stub agent binary
         run: |
           mkdir -p "$RUNNER_TEMP/stub" "$RUNNER_TEMP/spec"
