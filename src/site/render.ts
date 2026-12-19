@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import type { ResultRecord, ScenarioResult } from '../result.ts';
 import type { Timeline, TimelineEvent, ToolEvent } from '../timeline.ts';
 import { scenarioView, shortName, fmtValue, type ScenarioView } from './behaviour.ts';
-import { CATEGORY_LABEL, chartLegend, esc, fmtMs, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from './charts.ts';
+import { CATEGORY_LABEL, chartLegend, esc, fmtMs, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from './charts.ts';
 import { compareStrings } from '../grader/util.ts';
 import { allowedTools, capText, cutPoint, failedStage, fmtCap, GRADED, GRADED_LABEL, gradedOf, groupBy, NOT_COUNTED_RULE, notCountedReasons, RUNNER_FAILURE_MEANS, UNSUPPORTED_MEANS, OUTCOME_LABEL, OUTCOMES, pairKey, PASS_RATE_RULE, shellWords, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, tokenSourcesNote, type Counts, type Graded, type MatrixCell, type TokenBreakdown, type Outcome, type RunEntry, type RunSummary, type SiteData } from './model.ts';
 
@@ -488,7 +488,7 @@ function timelineSection(view: TimelineView): string {
     const status = [e.status === 'ok' ? '' : e.status === 'error' ? 'failed' : e.status === 'denied' ? 'denied: the run did not allow it' : 'no result in the transcript', took].filter((x) => x !== '').join(', ');
     const preview = p === null
       ? (e.preview_cut ? '<p class="note">The file after this step is not kept in the timeline (a limit, or text that looked like a credential).</p>' : '')
-      : `<details class="preview" data-path="${esc(p.path)}"><summary>The file after this step <span class="sub">${plural(p.lines, 'line')}, ${fmtNum(p.bytes)} bytes${view.finals.get(p.path) === p.sha256 ? ', the same as the final file' : ''}</span></summary>${p.cut ? `<p class="note">truncated: showing the first ${fmtNum(Buffer.byteLength(p.text))} of ${fmtNum(p.bytes)} bytes</p>` : ''}${p.scrubbed ? '<p class="note">Paths outside the work directory in this file are replaced by &lt;path&gt;.</p>' : ''}${codeBlock(p.path, p.text)}</details>`;
+      : `<details class="preview" data-path="${esc(p.path)}"><summary>The file after this step <span class="sub">${plural(p.lines, 'line')}, ${fmtNum(p.bytes)} bytes${view.finals.get(p.path) === p.sha256 ? ', the same as the final file' : ''}</span></summary>${p.cut ? `<p class="note">truncated: showing the first ${fmtNum(Buffer.byteLength(p.text))} of ${fmtNum(p.bytes)} bytes</p>` : ''}${p.scrubbed ? `<p class="note">Paths outside the work directory in this file are replaced by &lt;path&gt;${p.text.includes('[redacted]') ? ', and values of keys named like a credential by [redacted]' : ''}.</p>` : ''}${codeBlock(p.path, p.text)}</details>`;
     return `<li id="step-${step}" class="call call-${e.category} is-${e.status}"><div class="call-line"><span class="call-n">${step}</span><span class="call-t">${esc(fmtMs(e.t_ms))}</span><span class="call-tool">${esc(e.tool)}</span>${where}${status === '' ? '' : `<span class="call-status">${esc(status)}</span>`}${p === null ? '' : `<button type="button" class="call-open" aria-pressed="false" aria-label="Show file after step ${step}">Show file</button>`}</div>${e.detail === null ? '' : `<code class="call-detail">${t(e.detail, 400)}</code>`}${preview}</li>`;
   };
   const each = (e: TimelineEvent) => {
@@ -560,7 +560,7 @@ ${view.rowsUntil === null ? '' : `<tr class="not-listed"><th scope="row">${esc(f
     const drawn = view.controllers.length > 0 || view.steps.length > 0;
     drawing = !drawn
       ? ''
-      : `<div class="scene${map === null ? '' : ' has-map'}">${scrollBox(`Chart of scenario ${shortName(name)}`, scenarioChart(view, `Scenario ${shortName(name)} over ${fmtValue(view.duration)} seconds: attribute values, effects held and checks. The table under the chart lists the same values.`))}${map === null ? '' : `<figure class="map">${map}<figcaption>Where the scenario places its controllers, seen from above: ${esc(placementWords(view))}. Round and square marks are different teams.</figcaption></figure>`}</div>`;
+      : `<div class="scene${map === null ? '' : ' has-map'}">${scrollBox(`Chart of scenario ${shortName(name)}`, scenarioChart(view, `Scenario ${shortName(name)} over ${fmtValue(view.duration)} seconds: attribute values, effects held and checks. The table under the chart lists the same values.`))}${map === null ? '' : `<figure class="map">${map}${placementLegend(view)}<figcaption>Where the scenario places its controllers, seen from above: ${esc(placementWords(view))}.</figcaption></figure>`}</div>`;
     drawing += `${drawn ? readoutHtml(view, name) : ''}${view.notes.length > 0 ? `<p class="note">${esc(view.notes.join('; '))}.</p>` : ''}${frames}`;
   } else drawing = `<p class="note">No chart for this scenario: this page draws the first ${MAX_PAGE_CHARTS} (limit MAX_PAGE_CHARTS). Its checks are below.</p>`;
   const table = `${scrollBox(`Checks of scenario ${shortName(name)}`, `<table class="plain checks">
