@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contains } from '../paths.ts';
 
@@ -11,6 +11,8 @@ export function defaultRunsRoot(): string {
   return join(tmpdir(), 'ugas-benchmark-runs');
 }
 
+/** The path rules Node loaded for this host (a test may fake `process.platform`, never these). */
+const WINDOWS = sep === win32.sep;
 const errCode = (e: unknown) => (e as NodeJS.ErrnoException).code;
 /** The codes that prove the kernel cannot reach an entry; the old `existsSync` walk took each as "not there". */
 const UNREACHABLE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES']);
@@ -36,8 +38,11 @@ function realTail(p: string): string {
  * points, never `base`. From the first component the kernel cannot reach (missing, a dangling symlink, a
  * non-directory with more after it, a loop, no search permission), the rest is cleaned as text and resolved as above: there `..` cannot
  * follow a symlink the kernel would take. Never throws for those shapes; any other file-system error is thrown.
+ * Contract: for every path with no `..` after a symlink the kernel can enter, the result is the base
+ * runner's `realTail(path.resolve(cwd, path))`. On Windows it is exactly that, for the reason given at `namedPath`.
  */
 export function realish(path: string, cwd: string = process.cwd()): string {
+  if (WINDOWS) return realTail(resolve(cwd, path));
   const parts = path.split(sep).filter((c) => c !== '');
   let cur = isAbsolute(path) ? sep : realpathSync.native(cwd);
   for (let i = 0; i < parts.length; i += 1) {
@@ -54,16 +59,36 @@ export type NamedPath = string & { readonly __named: unique symbol };
 
 /**
  * For a check about the name the user gave, not the place it leads to (a symlinked solution root is
- * refused, a symlinked environment directory is not ours): the parents resolved like `realish`, the
- * final component kept as typed, not followed. A trailing separator is dropped, as `path.resolve` does.
- * A final `.` or `..` names a directory, not an entry, so such a path is resolved whole.
+ * refused, a symlinked environment directory is not ours). The contract: the result names what
+ * `path.resolve(cwd, path)` names, its parents resolved like `realish` and its final component kept as
+ * typed, never followed; so `link`, `link/`, `link/.` and `link//` all end on `link`. The one exception is
+ * a `..` that follows a symlink the kernel can enter: it is taken from where the symlink points, as the
+ * kernel does. Every other `.`, `..`, empty or trailing component is read as `path.resolve` reads it.
+ * On Windows it is exactly `path.resolve`: Windows itself removes `.` and `..` as text before it looks
+ * at the file system, so there is no kernel reading to follow.
  */
-export function namedPath(path: string, cwd: string = process.cwd()): NamedPath {
-  const parts = path.split(sep).filter((c) => c !== '');
-  const last = parts[parts.length - 1];
-  if (last === undefined || last === '.' || last === '..') return realish(path, cwd) as NamedPath;
-  const parent = (isAbsolute(path) ? sep : '') + parts.slice(0, -1).join(sep);
-  return join(realish(parent === '' ? '.' : parent, cwd), last) as NamedPath;
+export function namedPath(path: string, cwd: string = process.cwd(), windows: boolean = WINDOWS): NamedPath {
+  if (windows) return win32.resolve(cwd, path) as NamedPath;
+  let anchor = isAbsolute(path) ? sep : realpathSync.native(cwd);
+  // Names after `anchor` (a directory the kernel resolved), read as text until a `..` meets a symlink.
+  const names: string[] = [];
+  const parentOf = (dir: string): string => {
+    try { return realpathSync.native(under(dir, '..')); } catch (e) { if (!UNREACHABLE.has(errCode(e) ?? '')) throw e; return dirname(dir); }
+  };
+  for (const c of path.split(sep)) {
+    if (c === '' || c === '.') continue;
+    if (c !== '..') { names.push(c); continue; }
+    if (names.length === 0) { anchor = parentOf(anchor); continue; }
+    const entry = under(realish(names.slice(0, -1).reduce(under, anchor)), names[names.length - 1]!);
+    let link = false;
+    try { link = lstatSync(entry).isSymbolicLink(); } catch (e) { if (!UNREACHABLE.has(errCode(e) ?? '')) throw e; }
+    if (link) {
+      try { anchor = realpathSync.native(under(entry, '..')); names.length = 0; continue; } catch (e) { if (!UNREACHABLE.has(errCode(e) ?? '')) throw e; }
+    }
+    names.pop();
+  }
+  if (names.length === 0) return anchor as NamedPath;
+  return under(realish(names.slice(0, -1).reduce(under, anchor)), names[names.length - 1]!) as NamedPath;
 }
 
 export function isInside(child: string, parent: string): boolean {

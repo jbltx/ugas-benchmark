@@ -217,7 +217,7 @@ describe('cli solution root', () => {
   it('a symlinked root fails the files stage, the same grade as before, never followed', async () => {
     const d = tmp();
     symlinkSync(join(root, ref), join(d, 'root'));
-    for (const arg of [join(d, 'root'), `${join(d, 'root')}/`]) {
+    for (const arg of [join(d, 'root'), `${join(d, 'root')}/`, `${join(d, 'root')}/.`, `${join(d, 'root')}/./`, `${join(d, 'root')}//`]) {
       const r = cliGrade(arg);
       expect(r.status, r.stderr).toBe(1);
       expect(r.grade).toContain('the solution root: is a symlink; links are not followed');
