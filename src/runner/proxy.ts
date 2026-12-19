@@ -161,21 +161,8 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
   let v4: Server | null = null;
   let v6: Server | null = null;
   let port = 0;
-  for (let attempt = 0; attempt < 8 && v4 === null; attempt += 1) {
-    const a = make();
-    await listenOn(a, '127.0.0.1', 0);
-    const p = (a.address() as { port: number }).port;
-    const b = make();
-    try { await listenOn(b, '::1', p); v4 = a; v6 = b; port = p; } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code === 'EADDRNOTAVAIL' || code === 'EAFNOSUPPORT') { v4 = a; port = p; break; }
-      await closeServer(a);
-      if (code !== 'EADDRINUSE') throw e;
-    }
-  }
-  if (v4 === null) throw new Error('the proxy found no port free on both 127.0.0.1 and ::1');
-  const servers = [v4, ...(v6 === null ? [] : [v6])];
-
+  // Every server made from here on is closed by this one closer, registered before the first one listens.
+  const servers: Server[] = [];
   let done: Promise<void> | null = null;
   const closeNow = (): void => {
     if (closed) return;
@@ -184,6 +171,29 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     for (const so of sockets) so.destroy();
   };
   const untrack = trackCloser(closeNow);
+  const fresh = (): Server => { const sv = make(); servers.push(sv); return sv; };
+  const drop = async (sv: Server): Promise<void> => { await closeServer(sv); servers.splice(servers.indexOf(sv), 1); };
+  try {
+    for (let attempt = 0; attempt < 8 && v4 === null; attempt += 1) {
+      const a = fresh();
+      await listenOn(a, '127.0.0.1', 0);
+      const p = (a.address() as { port: number }).port;
+      const b = fresh();
+      try { await listenOn(b, '::1', p); v4 = a; v6 = b; port = p; } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        await drop(b);
+        if (code === 'EADDRNOTAVAIL' || code === 'EAFNOSUPPORT') { v4 = a; port = p; break; }
+        await drop(a);
+        if (code !== 'EADDRINUSE') throw e;
+      }
+    }
+    if (v4 === null) throw new Error('the proxy found no port free on both 127.0.0.1 and ::1');
+  } catch (e) {
+    closeNow();
+    untrack();
+    await done;
+    throw e;
+  }
   return {
     port,
     url: `http://127.0.0.1:${port}`,

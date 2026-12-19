@@ -726,15 +726,15 @@ export function sandboxRecord(s: SandboxSetup | null, probes: SandboxProbe[]): S
     backend: s === null ? null : BACKEND,
     profile_sha256: s === null ? null : s.profileSha256,
     os_version: osVersion(),
-    // `contacted` is the run's own: filled in from that run's proxy log (see `withContacts`).
-    network: proxied ? { mode: 'proxied', allow_list_sha256: s.network.allow!.sha256, contacted: [] } : { mode: 'open', allow_list_sha256: null, contacted: null },
+    // `contacted` is the run's own: filled in from that run's proxy log, null until then (see `withContacts`).
+    network: proxied ? { mode: 'proxied', allow_list_sha256: s.network.allow!.sha256, contacted: null } : { mode: 'open', allow_list_sha256: null, contacted: null },
     probes: Object.fromEntries(probes.map((p) => [p.name, p.ok])),
     unsandboxed: s === null,
   };
 }
 
-/** The batch's record with one run's proxy contacts; unchanged in the open mode. */
+/** The batch's record with one run's proxy contacts: null when no proxy ran for it (refused, interrupted); unchanged in the open mode. */
 export function withContacts(rec: SandboxRecord, contacted: NetworkContact[] | null): SandboxRecord {
   if (rec.network.mode !== 'proxied') return rec;
-  return { ...rec, network: { ...rec.network, contacted: contacted ?? [] } };
+  return { ...rec, network: { ...rec.network, contacted } };
 }

@@ -259,3 +259,28 @@ describe.skipIf(process.platform === 'win32')('checkpoint', () => {
     }, 30_000);
   }
 });
+
+describe('an interrupt releases the run\'s proxy', () => {
+  it('SIGTERM closes the listening proxy and its open tunnel before the runner exits with 143', async () => {
+    const { connect } = await import('node:net');
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./fixtures/proxy-interrupt.ts', import.meta.url))], { stdio: ['ignore', 'pipe', 'inherit'] });
+    started.push(child.pid!);
+    let out = '';
+    child.stdout!.on('data', (d) => { out += d.toString(); });
+    expect(await until(() => out.includes('\n'), 20_000)).toBe(true);
+    const [proxyPort, upPort] = out.split('\n')[0]!.split(' ').map(Number);
+    const tunnel = connect(proxyPort!, '127.0.0.1');
+    let reply = '';
+    let closed = false;
+    tunnel.on('data', (d) => { reply += d.toString(); });
+    tunnel.on('close', () => { closed = true; });
+    tunnel.on('error', () => {});
+    tunnel.write(`CONNECT listed.test:${upPort} HTTP/1.1\r\n\r\n`);
+    expect(await until(() => reply.includes('200 Connection Established'), 10_000)).toBe(true);
+    const exited = new Promise<number | null>((done) => child.on('exit', (c) => done(c)));
+    child.kill('SIGTERM');
+    expect(await exited).toBe(exitStatus({ signal: 'SIGTERM', reason: 'SIGTERM' }));
+    expect(out).toContain('proxy closed');
+    expect(await until(() => closed, 10_000)).toBe(true);
+  }, 40_000);
+});
