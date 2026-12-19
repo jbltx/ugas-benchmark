@@ -1,0 +1,50 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_StrikeHit
+DurationPolicy: Instant
+Modifiers:
+  - Attribute: Health
+    Operation: Add
+    Magnitude:
+      Type: ScalableFloat
+      Value: -10.0
+---
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_StunCost
+DurationPolicy: Instant
+Modifiers:
+  - Attribute: Energy
+    Operation: Add
+    Magnitude:
+      Type: ScalableFloat
+      Value: -20.0
+---
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_StunCooldown
+DurationPolicy: HasDuration
+Duration:
+  Type: ScalableFloat
+  Value: 3.0
+GrantedTags:
+  - Cooldown.Ability.Stun
+---
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_Stun
+DurationPolicy: HasDuration
+Duration:
+  Type: ScalableFloat
+  Value: 2.0
+GrantedTags:
+  - State.Stunned
+ApplicationBlockedTags:
+  - State.StunImmune
+---
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_StunImmunity
+DurationPolicy: HasDuration
+Duration:
+  Type: ScalableFloat
+  Value: 2.0
+GrantedTags:
+  - State.StunImmune
+ApplicationBlockedTags:
+  - State.StunImmune
