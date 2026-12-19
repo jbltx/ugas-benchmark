@@ -32,6 +32,11 @@ export const LIMIT_CASES: Array<[string, string, YamlLimitCode]> = [
   ['block one past', block(MAX_NESTING + 1), 'yaml-too-deep'],
   // As deep as the token bound lets through to the parser: twice the limit.
   ['sequences sharing their mapping column', sharedColumns(MAX_NESTING - 1), 'yaml-too-deep'],
+  // A value that reads like a document marker reset the old token bound at every level.
+  ['marker-like values at every level, then a sibling', Array.from({ length: 600 }, (_, i) => `${' '.repeat(i)}a: ---\n${' '.repeat(i)}k:\n`).join('') + 'z: 1\n', 'yaml-too-deep'],
+  // Empty keys on one line nest block mappings at the same column, so no column grows.
+  ['empty keys on one line, then a document', `a: ${': '.repeat(5000)}\n---\n`, 'yaml-too-deep'],
+  ['empty keys on many lines at column 0, then a document', `${'a: :\n'.repeat(5000)}---\n`, 'yaml-too-deep'],
   ['flow in a later document', `a: ${flow(100_000)}\n---\nb: 1\n`, 'yaml-too-deep'],
   ['aliases nest too deep', aliasDepth(), 'yaml-too-deep'],
   ['too many documents', '---\na: 1\n'.repeat(MAX_DOCUMENTS + 1), 'yaml-too-many-documents'],

@@ -1,14 +1,33 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Lexer, Parser } from 'yaml';
 import { gradeStatic, loadDocuments } from '../../src/grader/index.ts';
-import { JSON_TOO_DEEP, jsonTooDeep, limitFailure, loadYaml, loadYamlUnguarded, MAX_ALIAS_COUNT, MAX_DOCUMENTS, MAX_NESTING } from '../../src/grader/yaml.ts';
+import { JSON_TOO_DEEP, jsonTooDeep, limitFailure, loadYaml, loadYamlUnguarded, MAX_ALIAS_COUNT, MAX_DOCUMENTS, MAX_NESTING, MAX_PARSER_STACK, parserTooDeep } from '../../src/grader/yaml.ts';
 import { parseStream } from '../../src/runner/claude-code.ts';
 import { schemaVersions } from '../../src/runner/protocol.ts';
 import { cleanup, makeSolution, poisonFiles } from './fixtures.ts';
+import { corpus } from './limits/fuzz.ts';
 import { aliasDepth, block, compact, flow, laughs, LIMIT_CASES, WITHIN_CASES } from './limits/cases.ts';
 
 const CHILD = fileURLToPath(new URL('./limits/child.ts', import.meta.url));
+const FUZZ_CHILD = fileURLToPath(new URL('./limits/fuzz-child.ts', import.meta.url));
+const FUZZ_SEED = 20261218;
+const FUZZ_COUNT = 3000;
+
+type CstNode = { type?: string; items?: Array<{ key?: unknown; value?: unknown }> } | null | undefined;
+/** The deepest collection nesting of a syntax tree, walked with an explicit stack. */
+function cstDepth(root: CstNode): number {
+  let max = 0;
+  const stack: Array<[CstNode, number]> = [[root, 0]];
+  while (stack.length > 0) {
+    const [node, d] = stack.pop()!;
+    if (!node || !['block-map', 'block-seq', 'flow-collection'].includes(node.type ?? '')) continue;
+    max = Math.max(max, d + 1);
+    for (const it of node.items ?? []) stack.push([it.key as CstNode, d + 1], [it.value as CstNode, d + 1]);
+  }
+  return max;
+}
 
 afterEach(cleanup);
 // Large inputs on purpose: a slow CI machine needs more than the default 5 seconds.
@@ -52,6 +71,46 @@ describe('YAML limits', () => {
       expect(c.unguarded, c.name).toEqual(c.guarded);
       expect(JSON.stringify(c.guarded), c.name).not.toContain('yaml-reader-overflow');
     }
+  });
+
+  it('the parser stack bound grows by at most two a token and refuses only trees past the limit, on a seeded corpus', () => {
+    let refused = 0;
+    for (const text of corpus(FUZZ_SEED, FUZZ_COUNT)) {
+      const parser = new Parser();
+      let before = 0;
+      let peak = 0;
+      for (const lexeme of new Lexer().lex(text)) {
+        for (const _ of parser.next(lexeme)) { /* height only */ }
+        expect(parser.stack.length - before, text.slice(0, 80)).toBeLessThanOrEqual(2);
+        before = parser.stack.length;
+        peak = Math.max(peak, before);
+        if (before > MAX_PARSER_STACK) break;
+      }
+      expect(parserTooDeep(text)).toBe(peak > MAX_PARSER_STACK);
+      if (peak <= MAX_PARSER_STACK) continue;
+      refused++;
+      // The exact count on the tree agrees, wherever the default stack can build the tree at all.
+      let depth: number | null = null;
+      try {
+        depth = Math.max(0, ...[...new Parser().parse(text)].filter((t) => t.type === 'document').map((t) => cstDepth((t as { value?: CstNode }).value)));
+      } catch (e) {
+        if (!(e instanceof RangeError)) throw e;
+      }
+      if (depth !== null) expect(depth, text.slice(0, 80)).toBeGreaterThan(MAX_NESTING);
+    }
+    // The corpus is adversarial: a good share of it goes past the bound.
+    expect(refused).toBeGreaterThan(FUZZ_COUNT / 10);
+  });
+
+  it('every text of the seeded corpus gets the same answer with a small stack, and the last net never fires', () => {
+    const read = (args: string[]) => {
+      const r = spawnSync(process.execPath, [...args, FUZZ_CHILD, String(FUZZ_SEED), String(FUZZ_COUNT)], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      expect(r.status, r.stderr).toBe(0);
+      return r.stdout;
+    };
+    const small = read(['--stack-size=100']);
+    expect(small).toBe(read([]));
+    expect(JSON.parse(small)).not.toContain('yaml-reader-overflow');
   });
 
   it('refuses nesting that only aliases make too deep', () => {

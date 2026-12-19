@@ -37,58 +37,40 @@ type Cst = { type?: string; items?: Array<{ key?: unknown; value?: unknown }> } 
 const COLLECTIONS = new Set(['block-map', 'block-seq', 'flow-collection']);
 
 // Which layers of `yaml` (pinned exact) are safe on hostile text, read from its source: the lexer is a
-// generator with one loop over the text, so its recursion does not grow with nesting; the parser
-// builds its tree iteratively but closes nested block collections by calling itself once per level
-// (`Parser.pop`), so a deep block nesting overflows the stack; the composer, `toJS` and alias
-// resolution recurse over the tree. So nesting is first bounded on the lexer's tokens, then counted
-// exactly on the parser's tree, both before the composer runs, and the alias graph is checked on the
-// composed nodes, without recursion, before `toJS`.
-
-/** Zero-width markers the lexer puts in its token stream: document mode, scalar start, flow end. */
-const DOC_MODE = '\x02';
-const SCALAR_MARK = '\x1f';
-const FLOW_END = '\x18';
+// generator with one loop over the text, so its recursion does not grow with nesting; the parser keeps
+// its open nodes on an explicit `stack` but closes them by recursion: `Parser.pop` hands a closed node
+// to its parent, and the parent's handler (`blockMap`, `blockSequence`, `flowCollection`, `document`,
+// `lineEnd`, `blockScalar`) then calls `pop` and `step` again for the next one, so one token can unwind
+// the whole stack, a few frames for each entry. The composer, `toJS` and alias resolution recurse over
+// the tree. So the parser is driven one token at a time and refused once its stack passes a fixed height,
+// then nesting is counted exactly on its tree, both before the composer runs, and the alias graph is
+// checked on the composed nodes, without recursion, before `toJS`.
+//
+// Why the parser's own stack and not a count on the text or on the tokens: any such count re-states
+// what tokens mean, and each meaning it misses is a way past it. A value that reads like `---` reset
+// the earlier token count; empty keys (`a: : : :`, or `a: :` on many lines) nest block mappings at one
+// column, so no bound on columns or indicators per line holds either; quoted brackets defeat a count
+// of `[` and `]`. The stack height needs no meaning at all.
 
 /**
- * A lower bound on the nesting of every point of the text, from the lexer's tokens alone: the open
- * flow brackets plus the open block collections, each counted by its column. A nested block
- * collection starts at a greater column than the one holding it (a sequence that is a mapping's value
- * may share its column, so a block level can be counted once for two), so the bound is never more
- * than the real nesting and never less than half of it. Past `MAX_NESTING` the text is too deep
- * whatever the parser would make of it; within it, the parser's recursion is bounded by twice that.
+ * Most entries the parser may hold. Every entry above the bottom `document` is nested in the one below
+ * it, and at most one (a scalar being read) is not a collection, so a deeper stack means a syntax tree
+ * deeper than `MAX_NESTING`, which the exact count below refuses anyway: this bound never changes an
+ * answer, it only comes first.
  */
-export function tokensTooDeep(text: string): boolean {
-  const blocks: number[] = [];
-  let flow = 0;
-  let col = 0;
-  /** Column where the current line's content, or the node after the last `-` or `?` on it, starts. */
-  let keyCol = -1;
-  for (const tok of new Lexer().lex(text)) {
-    if (tok === DOC_MODE || tok === SCALAR_MARK) continue;
-    if (tok === FLOW_END) { flow = 0; continue; }
-    if (tok === '---' || tok === '...') { blocks.length = 0; flow = 0; }
-    const here = col;
-    const nl = tok.lastIndexOf('\n');
-    col = nl >= 0 ? tok.length - nl - 1 : col + tok.length;
-    if (nl >= 0) { keyCol = -1; continue; }
-    const first = tok.charCodeAt(0);
-    if (tok.length === 0 || first === 0x20 || first === 0x09 || first === 0x23) continue; // empty, space, tab, comment
-    if (flow > 0) {
-      if (tok === '[' || tok === '{') { if (++flow + blocks.length > MAX_NESTING) return true; }
-      else if (tok === ']' || tok === '}') flow--;
-      continue;
-    }
-    if (tok === '[' || tok === '{') { flow = 1; if (flow + blocks.length > MAX_NESTING) return true; continue; }
-    let at = -1;
-    if (tok === '-' || tok === '?') { at = here; keyCol = -1; }
-    else if (tok === ':') at = keyCol >= 0 ? keyCol : here;
-    else if (keyCol < 0) keyCol = here;
-    if (at < 0) continue;
-    while (blocks.length > 0 && blocks[blocks.length - 1]! > at) blocks.pop();
-    if (blocks.length === 0 || blocks[blocks.length - 1]! < at) {
-      blocks.push(at);
-      if (blocks.length > MAX_NESTING) return true;
-    }
+export const MAX_PARSER_STACK = MAX_NESTING + 4;
+
+/**
+ * True once `yaml`'s parser holds more than `MAX_PARSER_STACK` entries. The stack is checked after every
+ * token and a token pushes at most two entries, so no token is ever handled with more than
+ * `MAX_PARSER_STACK + 2` entries open, and the parser's recursion, which unwinds at most the entries
+ * open, stays within a fixed depth whatever the text. `end` closes what is left in a loop.
+ */
+export function parserTooDeep(text: string): boolean {
+  const parser = new Parser();
+  for (const lexeme of new Lexer().lex(text)) {
+    for (const _ of parser.next(lexeme)) { /* only the height matters here */ }
+    if (parser.stack.length > MAX_PARSER_STACK) return true;
   }
   return false;
 }
@@ -142,12 +124,12 @@ export function valueLimit(root: unknown): YamlLimitCode | null {
 }
 
 /**
- * The limits known from the text alone: nesting on the lexer's tokens, then the document count and
- * the exact nesting on the parser's tree. Run before `parseAllDocuments` or anything else that
+ * The limits known from the text alone: the parser's stack height, then the document count and the
+ * exact nesting on the parser's tree. Run before `parseAllDocuments` or anything else that
  * recurses over the text.
  */
 export function syntaxLimit(text: string): YamlLimitCode | null {
-  if (tokensTooDeep(text)) return 'yaml-too-deep';
+  if (parserTooDeep(text)) return 'yaml-too-deep';
   let count = 0;
   for (const token of new Parser().parse(text)) {
     if (token.type !== 'document') continue;
@@ -261,7 +243,7 @@ export function loadYamlUnguarded(text: string): YamlLoad {
 /**
  * Every document of `text`, as plain values, or the first limit it breaks, or the first parse error
  * (`yaml`, pinned exact, words it with a line and column, never a path). Never throws. The checks run
- * in a fixed order, so the same text always gives the same answer: nesting on the lexer's tokens, the
+ * in a fixed order, so the same text always gives the same answer: the parser's stack height, the
  * document count and the nesting on the syntax tree, then parse errors, then alias cycles and
  * nesting on the composed nodes, then alias expansion, then the nesting of the loaded values. A
  * `RangeError` (a stack overflow) that still escapes them is the fixed `yaml-reader-overflow`, never
