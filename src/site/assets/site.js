@@ -34,7 +34,7 @@
     line.setAttribute('visibility', 'hidden');
     svg.appendChild(line);
     var readout = el('p', 'readout', 'Move over the chart to read the values at a time.');
-    svg.parentNode.insertAdjacentElement('afterend', readout);
+    (svg.closest('.scene') || svg.parentNode).insertAdjacentElement('afterend', readout);
     var current = null;
     function show(clientX) {
       var box = svg.getBoundingClientRect();
