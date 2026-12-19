@@ -21,7 +21,7 @@ const SKILLS = `${W}/.claude/skills`;
 describe('the shell directory across Bash calls', () => {
   it('a cd persists to later calls, and .. is read from there', () => {
     const r = check(
-      bash('cd ./.claude/skills && ls -R a && cat a/SKILL.md'),
+      bash('cd ./.claude/skills && ls -R a && cat a/SKILL.md | head -3'),
       bash('cd a/references && grep -n x schemas.md'),
       bash('grep x schemas.md; ls ../scripts; head -30 ../scripts/validate_dir.py | cat'),
     );
@@ -68,6 +68,27 @@ describe('the shell directory across Bash calls', () => {
 
   it('a command with other shell syntax and no cd keeps the directory', () => {
     const r = check(bash('cd .claude/skills/a'), bash('ls | head -3 && (echo hi)'), bash('ls ../scripts'));
+    expect(r.leaks).toEqual([]);
+  });
+
+  it('a pipe after the cd, in a later segment, keeps the cd (real agent commands)', () => {
+    for (const cmd of ['cd ./.claude/skills && ls -R a b && cat a/SKILL.md | head -300', 'cd .claude/skills/a/references && grep -n "^## " schemas.md | head -120']) {
+      const r = check(bash(cmd), bash('ls ../scripts'));
+      expect(r.leaks, cmd).toEqual([]);
+    }
+  });
+
+  it('a cd inside a pipeline leaves the directory unknown, wherever it stands', () => {
+    for (const cmd of ['cd .claude/skills/a | cat', 'ls | cd .claude/skills/a', 'cd .claude/skills && true | cd a', 'cd .claude/skills/a |& cat']) {
+      for (const first of ['cd .claude/skills/b', 'cd $D']) {
+        const r = check(bash(first), bash(cmd), bash('ls ../scripts'));
+        expect(r.leaks, `${first} / ${cmd}`).toContain(`${RUNS}/task/scripts`);
+      }
+    }
+  });
+
+  it('>| is a redirection, not a pipe', () => {
+    const r = check(bash('cd .claude/skills/a && ls >| out.txt'), bash('ls ../scripts'));
     expect(r.leaks).toEqual([]);
   });
 
