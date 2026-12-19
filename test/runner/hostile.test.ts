@@ -155,7 +155,7 @@ describe('hostile agent output', () => {
   it('a driver that throws still gives a record with an unknown verdict', async () => {
     const d: AgentDriver = { name: 'boom', callsModel: false, permissions: null, version: async () => { throw new Error('no version'); }, run: async () => { throw new Error('crashed'); } };
     const { record } = await run(d);
-    expect(record.run).toMatchObject({ exit: 'error', contaminated: null, driver: { name: 'boom', version: 'unknown' } });
+    expect(record.run).toMatchObject({ exit: 'error', contaminated: null, driver: { name: 'boom', version: null } });
     expect(record.run.error).toMatch(/driver failed: crashed/);
     expect(record.grade.stages.files.status).toBe('fail');
   });
