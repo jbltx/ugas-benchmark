@@ -11,6 +11,7 @@ const THROW_LAST = fileURLToPath(new URL('./fixtures/throw-last.ts', import.meta
 const CLI = fileURLToPath(new URL('../../src/runner/cli.ts', import.meta.url));
 const CHECKPOINT_FROM = fileURLToPath(new URL('./fixtures/checkpoint-from.ts', import.meta.url));
 const SIGNAL_AT = fileURLToPath(new URL('./fixtures/signal-at.ts', import.meta.url));
+const TRACKED_ALONE = fileURLToPath(new URL('./fixtures/tracked-alone.ts', import.meta.url));
 
 /** Every process group or pid this file started, stopped in `afterEach` whatever the test did. */
 const started: number[] = [];
@@ -209,6 +210,38 @@ describe.skipIf(process.platform === 'win32')('runner interrupted, more paths', 
     expect(code, stderr).toBe(143);
     expect(record.run.exit).toBe('ok');
     expect(summary.interrupted).toBe(null);
+  }, 60_000);
+});
+
+describe.skipIf(process.platform === 'win32')('a signal while a tracked child runs before any caller installed handlers', () => {
+  /** Starts `args` with the self-signal preloaded at the first tracked spawn; checks the child's group is gone after the exit. */
+  async function signalledAtSpawn(args: (stub: string) => string[], env: NodeJS.ProcessEnv = process.env) {
+    const dir = tmp();
+    const pidFile = join(dir, 'pid');
+    // The signal comes as soon as the child is started, so the stub may never reach its own set-up: only its pid is relied on.
+    const stub = hangingVersion(join(dir, 'ready'));
+    const { exit } = startNode(['--import', SIGNAL_AT, ...args(stub)], undefined, { ...env, UGAS_TEST_SIGNAL_AT: 'spawn', UGAS_TEST_SPAWN_PID: pidFile });
+    let done: { code: number | null; stderr: string } | null = null;
+    void exit.then((r) => { done = r; });
+    // Well before the child's own timeout: the runner stops its group (SIGTERM, grace, SIGKILL) and exits.
+    expect(await until(() => done !== null, 20_000), 'the runner exited before the child timed out').toBe(true);
+    const leader = Number(readFileSync(pidFile, 'utf8'));
+    started.push(-leader);
+    expect(await until(() => gone(-leader), 5000), 'no process of the child group is left').toBe(true);
+    return done!;
+  }
+
+  it('runTracked alone: the child group is stopped and the process exits 143', async () => {
+    const { code, stderr } = await signalledAtSpawn((stub) => [TRACKED_ALONE, stub]);
+    expect(code, stderr).toBe(143);
+  }, 60_000);
+
+  it('pnpm bench preflight: the version probe group is stopped and the CLI exits 143 through its single exit path', async () => {
+    // An empty environment directory: the lock check fails by Node alone, so the first child is the version probe.
+    const env = { ...process.env, UGAS_BENCH_PYTHON_ENV: join(tmp(), 'no-env') };
+    const { code, stderr } = await signalledAtSpawn((stub) => [CLI, 'preflight', '--claude-bin', stub, '--runs-dir', tmp('ugas-bench-runs-')], env);
+    expect(code, stderr).toBe(143);
+    expect(stderr).toMatch(/runner interrupted \(SIGTERM\)/);
   }, 60_000);
 });
 

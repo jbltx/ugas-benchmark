@@ -76,7 +76,7 @@ describe('a run may touch nothing outside its own work directory', () => {
 describe('checkAccess is an allow-list of the work directory', () => {
   const W = '/runs/r/t/2';
   it('clean inside, leak in a protected root or its ancestor, outside otherwise', () => {
-    expect(checkAccess(['ugas/a', `${W}/ugas`, '/no-such-x/a', '/no-such-y', '../1/x', '/runs'], W, ['/runs'])).toEqual({
+    expect(checkAccess(['ugas/a', `${W}/ugas`, '/no-such-x/a', '/no-such-y', '../1/x', '/runs'], { work: W, private: null, trusted: { work: true, private: true }, read: [], hidden: [{ kind: 'other', path: '/runs' }] })).toEqual({
       leaks: ['/runs', '/runs/r/t/1/x'], outside: ['/no-such-x/a', '/no-such-y'],
     });
   });
