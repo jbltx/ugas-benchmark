@@ -163,7 +163,7 @@ describe('the leak check with a private HOME', () => {
     const parsed = parseStream(line, workdir, join(priv, 'home'));
     expect(parsed.touchedPaths).toEqual([join(priv, 'home'), join(priv, 'home', 'notes.txt')]);
     // Neither is inside a protected root such as this checkout, so nothing counts as contamination.
-    expect(checkAccess(parsed.touchedPaths, { work: workdir, private: null, read: [], hidden: [REPO_ROOT, homedir()].map((path) => ({ kind: 'other' as const, path })) }).leaks).toEqual([]);
+    expect(checkAccess(parsed.touchedPaths, { work: workdir, private: null, trusted: { work: true, private: true }, read: [], hidden: [REPO_ROOT, homedir()].map((path) => ({ kind: 'other' as const, path })) }).leaks).toEqual([]);
   });
 });
 
