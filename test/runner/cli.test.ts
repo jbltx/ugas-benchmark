@@ -318,9 +318,19 @@ describe('bench cli refusals before any run', () => {
   }, 15_000);
 
   it('refuses an installed skill whose name a driver built-in also uses, with exit 2, starting and writing nothing', () => {
-    const r = start(['--driver-builtins', builtinsFile('1.2.3', 'ugas-author'), '--unsandboxed'], tmp());
+    // A folder named like a built-in skill of the tracked file.
+    const skills = fakeSkills();
+    mkdirSync(join(skills, 'debug'));
+    writeFileSync(join(skills, 'debug', 'SKILL.md'), '---\nname: debug\n---\nx\n');
+    const r = start(['--unsandboxed'], tmp(), skills);
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain('installed skill names also built into claude-code: ugas-author');
+    expect(r.stderr).toContain('installed skill names also built into claude-code: debug');
+  }, 15_000);
+
+  it('takes another built-ins file on preflight only, never on a run', () => {
+    const r = start(['--driver-builtins', builtinsFile('1.2.3'), '--unsandboxed'], tmp());
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('--driver-builtins is for preflight only');
   }, 15_000);
 
   it('refuses a skills dir with a folder that has no SKILL.md, with exit 2', () => {
