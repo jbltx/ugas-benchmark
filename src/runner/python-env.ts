@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { contains } from '../paths.ts';
 import { realish } from './workdir.ts';
+import { ambiguousDotDot } from './user-paths.ts';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { PythonInfo } from '../result.ts';
@@ -480,7 +481,10 @@ function checkFinish({ envDir, python, lockText, pins, before, options }: CheckS
  */
 export function runnerPath(path: string | undefined, forbidden: string[]): string {
   const roots = forbidden.map((d) => realish(d));
-  return (path ?? '').split(delimiter).filter((d) => d !== '' && isAbsolute(d) && !roots.some((r) => inside(realish(d), r))).join(delimiter);
+  // An entry with ".." after a symlink (see ambiguousDotDot) is dropped, never kept and never an error:
+  // host PATH entries are not the user's direct argument, and without them the agent lookup and every
+  // child see only entries that mean the same place to the text and to the kernel.
+  return (path ?? '').split(delimiter).filter((d) => d !== '' && isAbsolute(d) && ambiguousDotDot(d, sep) === null && !roots.some((r) => inside(realish(d), r))).join(delimiter);
 }
 
 /**

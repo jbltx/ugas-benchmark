@@ -14,6 +14,7 @@ import { existsSync, lstatSync } from 'node:fs';
 import { runTracked, startTracked } from './claude-code.ts';
 import { checkpoint, exitStatus, interruption, untrackGroup } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
+import { envPathProblems } from './user-paths.ts';
 import { checkPythonEnvTracked, claimEnvDir, claimLost, envPython, LOCK_FILE, notOurVenv, OWNER_FILE, ownedByUs, probePythonTracked, pythonEnvDir, REBUILD_HINT, removeOwnedEnv, runnerPath, setEnvWritable, SUPPORTED_PYTHON, writeEnvDigest } from './python-env.ts';
 
 const USAGE = 'usage: pnpm bench:python-env [--python <python3>] [--rebuild | --check]';
@@ -44,6 +45,14 @@ if (checkOnly && rebuild) {
 const refused = platformRefusal('pnpm bench:python-env');
 if (refused !== null) {
   process.stderr.write(`${refused}\n`);
+  process.exit(2);
+}
+
+// Before the directory is used for anything (a --rebuild removes it): a path with ".." after a symlink
+// names one directory to the text and another to the kernel, so it is refused.
+const pathProblems = envPathProblems(process.env, process.platform, false);
+if (pathProblems.length > 0) {
+  process.stderr.write(`${pathProblems.join('\n')}\n${USAGE}\n`);
   process.exit(2);
 }
 

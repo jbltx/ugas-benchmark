@@ -5,6 +5,7 @@
 // lock without --force. No network and no git: the operator obtains the directory (see the README).
 // Exit 0 on a match or a written lock, 1 on a difference or refusal, 2 on usage.
 import { resolve } from 'node:path';
+import { userPathProblem } from './user-paths.ts';
 import { checkSkillsDir, loadSkillsLock, lockText, pathExists, publishLock, SKILLS_LOCK_FILE } from './skills-lock.ts';
 
 const USAGE = `usage:
@@ -27,6 +28,11 @@ for (let i = 0; i < args.length; i += 1) {
     if (v === undefined || v.startsWith('--')) usage(`${a} needs a value`);
     opt[a] = v;
   } else usage(`unknown argument ${a}`);
+}
+// Before any path is used: one with ".." after a symlink names one place to the text and another to the kernel.
+for (const f of ['--lock', '--check', '--write']) {
+  const problem = opt[f] === undefined ? null : userPathProblem(f, opt[f]);
+  if (problem !== null) usage(problem);
 }
 function fail(text: string): never {
   process.stderr.write(`${text}\n`);

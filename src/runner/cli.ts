@@ -5,7 +5,7 @@
 // (whatever the grades), 1 when a run failed to run or threw, 2 on usage or guard refusal.
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { loadUgasJsPlayer } from '../players/ugas-js.ts';
 import { stableStringify } from '../result.ts';
 import { listTasks, type LoadedTask } from '../task.ts';
@@ -27,6 +27,7 @@ import { checkpoint, exitStatus, installInterruptHandlers, releaseAll } from './
 import { platformRefusal } from './platform.ts';
 import { NETWORK_FLAG, NETWORK_MODES, type NetworkMode } from './network.ts';
 import { layoutNameProblem } from './layout.ts';
+import { envPathProblems, userPathProblem } from './user-paths.ts';
 
 const USAGE = `usage:
   pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...] [options]
@@ -78,6 +79,17 @@ async function main(): Promise<number> {
   if (networkArg !== undefined && !(NETWORK_MODES as readonly string[]).includes(networkArg)) usage(`${NETWORK_FLAG} must be ${NETWORK_MODES.join(' or ')}`);
   // The sandboxed default: every connection goes through the run's own allow-list proxy.
   const network: NetworkMode = (networkArg as NetworkMode | undefined) ?? 'proxied';
+  // Every path from the user, once, before it is used: one with ".." after a symlink means one place to
+  // the text and another to the kernel, so it is refused here, before anything is read, written or started.
+  if (command === 'preflight' || command === 'run') {
+    const given: Array<[string, string]> = [];
+    for (const f of ['--runs-dir', '--out', '--skills-dir'] as const) if (single[f] !== undefined) given.push([f, single[f]]);
+    const bin = single['--claude-bin'];
+    if (bin !== undefined && bin.includes(sep)) given.push(['--claude-bin', bin]);
+    for (const p of multi['--protect'] ?? []) given.push(['--protect', p]);
+    const problems = [...given.map(([f, v]) => userPathProblem(f, v)), ...envPathProblems()].filter((p) => p !== null);
+    if (problems.length > 0) usage(problems.join('\n'));
+  }
   if (command === 'preflight') {
     const items = await preflight({ network, claudeBin: single['--claude-bin'], skillsDir: single['--skills-dir'] ?? null, runsDir: resolve(single['--runs-dir'] ?? defaultRunsRoot()), protect: (multi['--protect'] ?? []).map((p) => realish(p)) });
     for (const it of items) say(1, `${it.ok ? 'PASS' : 'FAIL'} ${it.name}: ${it.detail}`);
