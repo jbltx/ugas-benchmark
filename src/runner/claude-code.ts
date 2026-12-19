@@ -1,7 +1,7 @@
 /*
- * NOT YET RUN AGAINST A REAL MODEL. This driver has only been tested against a stub
- * executable. Check every flag, the stream format and the parsed fields on the first
- * approved run, and fix this comment then.
+ * Calibrated on the first eight real runs (Claude Code 2.1.352, sandboxed, proxied network): the
+ * stream shapes listed in `NO_ACCESS_SYSTEM`, `TOOL_RESULT_BLOCKS` and `toolAccess`, and the result
+ * message's `usage` and `modelUsage` fields. Check them again on a new Claude Code version.
  *
  * Sources for flag and field names (checked 2026-12-18, Claude Code 2.1.352):
  * - Flags: `claude --help` and https://code.claude.com/docs/en/cli-reference.md
@@ -39,8 +39,9 @@ import { ensureInterruptHandlers, interruption, trackGroup, untrackGroup } from 
 import { platformRefusal } from './platform.ts';
 import { isInside, realish } from './workdir.ts';
 import { ambiguousDotDot } from './user-paths.ts';
-import type { SandboxRecord, TokenUsage } from '../result.ts';
+import type { SandboxRecord, TokenUsage, TokensByModel, TokensSource } from '../result.ts';
 import { runRoots } from './roots.ts';
+import { sandboxProven, type CoverableAccess } from './leak.ts';
 import { sandboxCommand, type SandboxSetup } from './sandbox.ts';
 import { startProxy, type ProxyOptions, type RunProxy } from './proxy.ts';
 import { envBin, inside, pythonEnvVars, runnerPath, type PythonEnvInfo } from './python-env.ts';
@@ -105,12 +106,18 @@ export function resolveAgentBin(name: string, path: string | undefined, forbidde
   return real;
 }
 
-/** The permission settings for one work directory: write there, run Python, fetch the spec site, nothing else. */
-export function claudePermissions(workdir: string): { mode: string; allowedTools: string[]; settingSources: string; strictMcpConfig: boolean } {
+export type ClaudePermissions = { mode: string; allowedTools: string[]; settingSources: string; strictMcpConfig: boolean };
+
+/**
+ * The permission settings for one work directory: write there, run Python, fetch the spec site, nothing else.
+ * `sandboxed` (see `sandboxProven`): the operating system bounds every process, so any Bash command is allowed,
+ * as a user of the skills would allow it; `Bash(python3 *)` matches only a bare command, not `cd <dir> && python3 ...`.
+ */
+export function claudePermissions(workdir: string, sandboxed = false): ClaudePermissions {
   const w = `/${workdir}/**`; // `//abs/path` anchors an absolute path.
   return {
     mode: 'dontAsk',
-    allowedTools: [`Read(${w})`, `Glob(${w})`, `Grep(${w})`, `Edit(${w})`, `Write(${w})`, 'Skill', 'Bash(python3 *)', 'WebFetch(domain:ugas.jbltx.com)'],
+    allowedTools: [`Read(${w})`, `Glob(${w})`, `Grep(${w})`, `Edit(${w})`, `Write(${w})`, 'Skill', sandboxed ? 'Bash' : 'Bash(python3 *)', 'WebFetch(domain:ugas.jbltx.com)'],
     settingSources: 'project',
     strictMcpConfig: true,
   };
@@ -120,8 +127,7 @@ export function claudePermissions(workdir: string): { mode: string; allowedTools
  * The documented form `claude -p "<prompt>" --allowedTools "A,B"` (headless.md): the prompt
  * (brief plus protocol suffix) is the argument right after `-p`. Stdin is closed.
  */
-export function claudeArgs(req: Pick<AgentRunRequest, 'workdir' | 'prompt' | 'model' | 'effort'>, maxCost: CostCap | null = null): string[] {
-  const p = claudePermissions(req.workdir);
+export function claudeArgs(req: Pick<AgentRunRequest, 'workdir' | 'prompt' | 'model' | 'effort'>, maxCost: CostCap | null = null, p: ClaudePermissions = claudePermissions(req.workdir)): string[] {
   const args = ['-p', req.prompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', p.mode,
     '--allowedTools', p.allowedTools.join(','), '--setting-sources', p.settingSources, '--no-session-persistence'];
   if (p.strictMcpConfig) args.push('--strict-mcp-config');
@@ -244,8 +250,22 @@ export interface ParsedStream {
   result: Record<string, unknown> | null;
   /** Paths read, written, listed or searched, relative ones kept as written. Search tools give their search root. */
   touchedPaths: string[];
-  /** Accesses that could not be checked: the command, or the tool and why. Any entry rules out a clean verdict. */
+  /** Accesses that could not be checked and that no sandbox covers. Any entry rules out a clean verdict. */
   unverified: string[];
+  /**
+   * Accesses the check could not verify (a shell command it cannot parse, a tool, message or block it does not
+   * know, a search root it cannot work out), each with a short kind and the detail. They rule out a clean
+   * verdict unless the run's sandbox is proven (see `sandboxProven`, `leakVerdict`).
+   */
+  coverable: CoverableAccess[];
+  /** Paths guessed from commands that could not be parsed, also in `touchedPaths`: leak evidence, never proof of an access. */
+  guessedPaths: string[];
+}
+
+/** A short kind for the record: the prefix and a name cut to plain characters, never raw command text or a path. */
+export function accessKind(prefix: string, name: unknown): string {
+  const n = typeof name === 'string' ? name.replace(/[^A-Za-z0-9_.:-]/g, '?').slice(0, 64) : `<${name === undefined ? 'none' : typeof name}>`;
+  return `${prefix}/${n}`;
 }
 
 /*
@@ -329,9 +349,11 @@ function globRoot(base: string, pattern: string): string | null {
 const str = (v: unknown): v is string => typeof v === 'string';
 
 /** One tool call: the paths it reaches, or why it cannot be checked. */
-function toolAccess(name: unknown, input: unknown, workdir: string | null, home: string): { paths: string[]; unknown: string | null } {
+function toolAccess(name: unknown, input: unknown, workdir: string | null, home: string): { paths: string[]; unknown: string | null; coverable?: boolean; guessed?: boolean; unrecognised?: boolean } {
   const expandHome = (p: string): string => expandHomeOf(p, home);
   const no = (why: string) => ({ paths: [] as string[], unknown: `${String(name)}: ${why}` });
+  // Could not verify: covered by a proven sandbox (see `sandboxProven`).
+  const cannot = (why: string) => ({ ...no(why), coverable: true });
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return no('input is not an object');
   const i = input as Record<string, unknown>;
   const write = (p: unknown) => {
@@ -352,25 +374,28 @@ function toolAccess(name: unknown, input: unknown, workdir: string | null, home:
     case 'Glob': {
       if (!str(i.pattern) || (i.path !== undefined && !str(i.path))) return no('unexpected input');
       const root = globRoot(expandHome((i.path as string | undefined) ?? '.'), expandHome(i.pattern));
-      return root === null ? no(`search root unknown: ${i.pattern}`) : { paths: [root], unknown: null };
+      return root === null ? cannot(`search root unknown: ${i.pattern}`) : { paths: [root], unknown: null };
     }
     case 'Grep': {
       if (!str(i.pattern) || (i.path !== undefined && !str(i.path)) || (i.glob !== undefined && !str(i.glob))) return no('unexpected input');
       const path = expandHome((i.path as string | undefined) ?? '.');
       // The glob filter only narrows the search, unless it climbs or is absolute.
-      if (str(i.glob) && (i.glob.includes('..') || isAbsolute(i.glob) || i.glob.startsWith('~'))) return { paths: [path], unknown: `Grep: glob filter leaves the search root: ${i.glob}` };
+      if (str(i.glob) && (i.glob.includes('..') || isAbsolute(i.glob) || i.glob.startsWith('~'))) return { paths: [path], unknown: `Grep: glob filter leaves the search root: ${i.glob}`, coverable: true };
       return { paths: [path], unknown: null };
     }
     case 'Bash': {
       if (!str(i.command)) return no('no command');
       const access = commandAccess(i.command, workdir, home);
-      return { paths: access.paths, unknown: access.verifiable ? null : i.command };
+      return access.verifiable ? { paths: access.paths, unknown: null } : { paths: access.paths, unknown: i.command, coverable: true, guessed: true };
     }
     // Tools that touch no local file: the spec site, the task list, loading an installed skill,
     // reading or stopping a shell already checked above.
     case 'WebFetch': case 'WebSearch': case 'TodoWrite': case 'Skill': case 'BashOutput': case 'KillShell': case 'KillBash':
+    // Loads the schemas of deferred tools by name (input `query`, such as `select:WebFetch`); touches no file.
+    // Seen in Claude Code 2.1.352.
+    case 'ToolSearch':
       return { paths: [], unknown: null };
-    default: return no('tool not recognised');
+    default: return { ...cannot('tool not recognised'), unrecognised: true };
   }
 }
 
@@ -386,12 +411,18 @@ const NON_TOOL_BLOCKS = new Set(['text', 'thinking', 'redacted_thinking']);
  * `api_retry` (https://code.claude.com/docs/en/headless.md#handle-api-retries).
  * Every other subtype, such as hook, task (sub-agent) or plugin events, makes the run unknown.
  */
-const NO_ACCESS_SYSTEM = new Set(['init', 'compact_boundary', 'status', 'informational', 'permission_denied', 'api_retry']);
+const NO_ACCESS_SYSTEM = new Set(['init', 'compact_boundary', 'status', 'informational', 'permission_denied', 'api_retry',
+  // An estimate of the thinking tokens so far (`estimated_tokens`, `estimated_tokens_delta`); no tool call.
+  // Seen in Claude Code 2.1.352, not in the documentation.
+  'thinking_tokens']);
 
 /** User content blocks: text and images the runner or a tool returned, and tool results. A result is the output of a call already checked. */
 const USER_BLOCKS = new Set(['text', 'image', 'tool_result']);
-/** Blocks inside a `tool_result`'s content list. */
-const TOOL_RESULT_BLOCKS = new Set(['text', 'image']);
+/**
+ * Blocks inside a `tool_result`'s content list. `tool_reference` (`tool_name` only) names a tool that a
+ * ToolSearch call loaded; it carries no file access. Seen in Claude Code 2.1.352.
+ */
+const TOOL_RESULT_BLOCKS = new Set(['text', 'image', 'tool_reference']);
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -399,19 +430,21 @@ const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typ
  * Why a user message's content is not understood, or null. `message.content` is a string or a
  * list of `USER_BLOCKS`; a `tool_result`'s `content` is absent, a string, or a list of `TOOL_RESULT_BLOCKS`.
  */
-function userContentProblem(message: unknown): string | null {
-  if (!isObject(message)) return 'user message without a message object';
+function userContentProblem(message: unknown): { why: string; kind: string | null } | null {
+  if (!isObject(message)) return { why: 'user message without a message object', kind: null };
   const content = message.content;
   if (typeof content === 'string') return null;
-  if (!Array.isArray(content)) return 'user message without a content string or list';
+  if (!Array.isArray(content)) return { why: 'user message without a content string or list', kind: null };
   for (const block of content as unknown[]) {
-    if (!isObject(block) || typeof block.type !== 'string' || !USER_BLOCKS.has(block.type)) return `user content block not recognised: ${isObject(block) ? String(block.type) : 'not an object'}`;
+    if (!isObject(block)) return { why: 'user content block not recognised: not an object', kind: null };
+    if (typeof block.type !== 'string' || !USER_BLOCKS.has(block.type)) return { why: `user content block not recognised: ${String(block.type)}`, kind: accessKind('user', block.type) };
     if (block.type !== 'tool_result') continue;
     const inner = block.content;
     if (inner === undefined || typeof inner === 'string') continue;
-    if (!Array.isArray(inner)) return 'tool_result content is neither a string nor a list';
+    if (!Array.isArray(inner)) return { why: 'tool_result content is neither a string nor a list', kind: null };
     for (const b of inner as unknown[]) {
-      if (!isObject(b) || typeof b.type !== 'string' || !TOOL_RESULT_BLOCKS.has(b.type)) return `tool_result block not recognised: ${isObject(b) ? String(b.type) : 'not an object'}`;
+      if (!isObject(b)) return { why: 'tool_result block not recognised: not an object', kind: null };
+      if (typeof b.type !== 'string' || !TOOL_RESULT_BLOCKS.has(b.type)) return { why: `tool_result block not recognised: ${String(b.type)}`, kind: accessKind('tool_result', b.type) };
     }
   }
   return null;
@@ -443,6 +476,8 @@ export function parseStream(text: string, workdir: string | null = null, home: s
   let result: Record<string, unknown> | null = null;
   const touched: string[] = [];
   const unverified: string[] = [];
+  const coverable: CoverableAccess[] = [];
+  const guessed: string[] = [];
   text.split('\n').forEach((line, n) => {
     if (!line.trim()) return;
     const where = `transcript line ${n + 1}`;
@@ -456,7 +491,7 @@ export function parseStream(text: string, workdir: string | null = null, home: s
     } catch { unverified.push(`${where}: not JSON`); return; }
     switch (msg.type) {
       case 'system':
-        if (typeof msg.subtype !== 'string' || !NO_ACCESS_SYSTEM.has(msg.subtype)) { unverified.push(`${where}: system subtype not recognised: ${String(msg.subtype)}`); return; }
+        if (typeof msg.subtype !== 'string' || !NO_ACCESS_SYSTEM.has(msg.subtype)) { coverable.push({ kind: accessKind('system', msg.subtype), unrecognised: true, detail: `${where}: system subtype not recognised: ${String(msg.subtype)}` }); return; }
         if (msg.subtype === 'init' && init === null) init = msg;
         if (msg.subtype === 'init' && typeof msg.model === 'string') model = msg.model;
         return;
@@ -465,7 +500,8 @@ export function parseStream(text: string, workdir: string | null = null, home: s
         return;
       case 'user': {
         const problem = userContentProblem(msg.message);
-        if (problem !== null) unverified.push(`${where}: ${problem}`);
+        if (problem !== null && problem.kind !== null) coverable.push({ kind: problem.kind, unrecognised: true, detail: `${where}: ${problem.why}` });
+        else if (problem !== null) unverified.push(`${where}: ${problem.why}`);
         return;
       }
       case 'assistant': {
@@ -474,20 +510,23 @@ export function parseStream(text: string, workdir: string | null = null, home: s
         for (const block of content as unknown[]) {
           if (!isObject(block)) { unverified.push(`${where}: content block is not an object`); continue; }
           if (block.type !== 'tool_use') {
-            if (typeof block.type !== 'string' || !NON_TOOL_BLOCKS.has(block.type)) unverified.push(`${where}: content block type not recognised: ${String(block.type)}`);
+            if (typeof block.type !== 'string' || !NON_TOOL_BLOCKS.has(block.type)) coverable.push({ kind: accessKind('assistant', block.type), unrecognised: true, detail: `${where}: content block type not recognised: ${String(block.type)}` });
             continue;
           }
           const access = toolAccess(block.name, block.input, workdir, home);
           touched.push(...access.paths);
-          if (access.unknown !== null) unverified.push(access.unknown);
+          if (access.guessed === true) guessed.push(...access.paths);
+          if (access.unknown !== null && access.coverable === true) coverable.push({ kind: accessKind('tool', block.name), unrecognised: access.unrecognised === true, detail: access.unknown });
+          else if (access.unknown !== null) unverified.push(access.unknown);
         }
         return;
       }
       default:
-        unverified.push(typeof msg.type === 'string' ? `${where}: message type not recognised: ${msg.type}` : `${where}: message without a type`);
+        if (typeof msg.type === 'string') coverable.push({ kind: accessKind('message', msg.type), unrecognised: true, detail: `${where}: message type not recognised: ${msg.type}` });
+        else unverified.push(`${where}: message without a type`);
     }
   });
-  return { model, init, result, touchedPaths: touched, unverified };
+  return { model, init, result, touchedPaths: touched, unverified, coverable, guessedPaths: guessed };
 }
 
 function tokens(usage: unknown): TokenUsage | null {
@@ -502,6 +541,38 @@ function tokens(usage: unknown): TokenUsage | null {
   if (read !== null) t.cache_read = read;
   if (write !== null) t.cache_write = write;
   return t;
+}
+
+/** The most models kept in `tokens_by_model`; the rest are counted in `more`. */
+export const MAX_TOKEN_MODELS = 16;
+/** The longest model id kept as written; a longer one makes `modelUsage` malformed. */
+const MAX_MODEL_ID = 200;
+
+const count = (v: unknown): number | null => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : null);
+
+/**
+ * The run's tokens: the sum over models of the result's `modelUsage` (`inputTokens`, `outputTokens`,
+ * `cacheReadInputTokens`, `cacheCreationInputTokens`, seen in Claude Code 2.1.352), which also counts what
+ * `usage` leaves out (in two of the first eight runs `usage` was lower). Only when every entry is well formed;
+ * otherwise `usage`, as before. With more than one model, the per-model counts by exact model id.
+ */
+export function resultTokens(r: Record<string, unknown> | null): { tokens: TokenUsage | null; source: TokensSource | null; byModel: TokensByModel | null } {
+  const fallback = () => { const t = tokens(r?.usage); return { tokens: t, source: t === null ? null : 'usage' as const, byModel: null }; };
+  const mu = r?.modelUsage;
+  if (!isObject(mu)) return fallback();
+  const entries = Object.entries(mu).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) return fallback();
+  const models: TokensByModel['models'] = [];
+  for (const [model, v] of entries) {
+    if (model === '' || model.length > MAX_MODEL_ID || !isObject(v)) return fallback();
+    const t = { input: count(v.inputTokens), output: count(v.outputTokens), cache_read: count(v.cacheReadInputTokens), cache_write: count(v.cacheCreationInputTokens) };
+    if (t.input === null || t.output === null || t.cache_read === null || t.cache_write === null) return fallback();
+    models.push({ model, input: t.input, output: t.output, cache_read: t.cache_read, cache_write: t.cache_write });
+  }
+  const sum = models.reduce((a, m) => ({ input: a.input + m.input, output: a.output + m.output, cache_read: a.cache_read + m.cache_read, cache_write: a.cache_write + m.cache_write }), { input: 0, output: 0, cache_read: 0, cache_write: 0 });
+  if (!Object.values(sum).every((n) => Number.isSafeInteger(n))) return fallback();
+  const byModel = models.length > 1 ? { models: models.slice(0, MAX_TOKEN_MODELS), more: Math.max(0, models.length - MAX_TOKEN_MODELS) } : null;
+  return { tokens: sum, source: 'modelUsage', byModel };
 }
 
 /** The model with the most output tokens in `modelUsage`, when the init message named none. */
@@ -631,7 +702,8 @@ export class ClaudeCodeDriver implements AgentDriver {
   }
 
   async run(req: AgentRunRequest): Promise<AgentRunInfo> {
-    const p = claudePermissions(req.workdir);
+    // One value for the arguments and the record; the runner's verdict takes the same predicate (see `runOne`).
+    const p = claudePermissions(req.workdir, sandboxProven(this.sandboxSetup, this.sandbox));
     // Record the paths relative to the work directory so records do not hold machine paths.
     this.lastPermissions = { ...p, allowedTools: p.allowedTools.map((t) => t.replace(`/${req.workdir}`, '//<workdir>')) };
     const privateDir = req.privateDir ?? null;
@@ -654,7 +726,7 @@ export class ClaudeCodeDriver implements AgentDriver {
     }
   }
 
-  private async runWith(req: AgentRunRequest, p: ReturnType<typeof claudePermissions>, privateDir: string | null, refused: string | null, proxy: RunProxy | null): Promise<AgentRunInfo> {
+  private async runWith(req: AgentRunRequest, p: ClaudePermissions, privateDir: string | null, refused: string | null, proxy: RunProxy | null): Promise<AgentRunInfo> {
     const { env, names } = agentEnv(process.env, this.pythonEnvDir, [...this.forbidden, req.workdir], privateDir, proxy?.url ?? null);
     let installed: string[] = [];
     try { installed = readdirSync(join(req.workdir, '.claude', 'skills')).sort(); } catch { /* none installed */ }
@@ -670,7 +742,7 @@ export class ClaudeCodeDriver implements AgentDriver {
       // and tracked so an interrupted runner stops the whole group. Not started where that is impossible.
       let child: ChildProcess;
       // Sandboxed: `sandbox-exec` with the profile and its parameters, then the agent by its absolute path.
-      const cmd = this.sandboxSetup === null ? { bin: this.bin, args: claudeArgs(req, this.maxCost) } : sandboxCommand(this.sandboxSetup, req.roots ?? runRoots({ work: req.workdir, private: privateDir, setup: this.sandboxSetup }), proxy === null ? { mode: 'open', port: null } : { mode: 'proxied', port: proxy.port }, [this.bin, ...claudeArgs(req, this.maxCost)]);
+      const cmd = this.sandboxSetup === null ? { bin: this.bin, args: claudeArgs(req, this.maxCost, p) } : sandboxCommand(this.sandboxSetup, req.roots ?? runRoots({ work: req.workdir, private: privateDir, setup: this.sandboxSetup }), proxy === null ? { mode: 'open', port: null } : { mode: 'proxied', port: proxy.port }, [this.bin, ...claudeArgs(req, this.maxCost, p)]);
       try { child = startTracked(cmd.bin, cmd.args, { cwd: req.workdir, env, stdio: ['ignore', out, 'pipe'] }); } catch (e) { done({ code: null, timedOut: false, spawnError: (e as Error).message }); return; }
       const group = child.pid;
       const killTree = (signal: NodeJS.Signals) => {
@@ -732,7 +804,7 @@ export class ClaudeCodeDriver implements AgentDriver {
       model: parsed.model ?? modelFromUsage(r?.modelUsage),
       // Claude Code's stream-json output does not report the effort it used.
       effort: null,
-      tokens: tokens(r?.usage),
+      ...(({ tokens, source, byModel }) => ({ tokens, tokens_source: source, tokens_by_model: byModel }))(resultTokens(r)),
       cost_usd: num(r?.total_cost_usd),
       wall_time_s: wall,
       turns: num(r?.num_turns),
@@ -751,6 +823,8 @@ export class ClaudeCodeDriver implements AgentDriver {
         driver_builtins: entry === null ? null : { file_sha256: this.builtins!.sha256, ...seen.driverBuiltins },
       },
       unverifiedAccess: r === null ? [...parsed.unverified, 'transcript incomplete: no result message'] : parsed.unverified,
+      coverableAccess: parsed.coverable,
+      guessedPaths: parsed.guessedPaths,
       // The proxy is still open here, but the agent's process group is gone: its log is complete.
       network: proxy === null ? null : proxy.contacts(),
     };
