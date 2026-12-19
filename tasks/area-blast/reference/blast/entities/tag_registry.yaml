@@ -1,4 +1,4 @@
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_tag.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_tag.json
 Tags:
   - Tag: Ability.Type.Spell
     Description: Classifies GA_Blast

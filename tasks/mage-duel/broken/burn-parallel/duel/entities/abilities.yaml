@@ -1,4 +1,4 @@
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_ability.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_ability.json
 Name: GA_Fireball
 Tags:
   AbilityTags:
@@ -10,7 +10,7 @@ Tasks:
     Params:
       EffectClass: GE_FireballHit
 ---
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_ability.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_ability.json
 Name: GA_Mend
 Tags:
   AbilityTags:

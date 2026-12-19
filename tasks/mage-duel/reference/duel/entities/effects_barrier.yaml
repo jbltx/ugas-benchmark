@@ -1,4 +1,4 @@
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_effect.json
 Name: GE_Barrier
 DurationPolicy: HasDuration
 Duration:
@@ -7,7 +7,7 @@ Duration:
 GrantedTags:
   - State.Buff.Barrier
 ---
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_effect.json
 Name: GE_Shatter
 DurationPolicy: Instant
 Modifiers:

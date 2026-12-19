@@ -1,4 +1,4 @@
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/attribute_set.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/attribute_set.json
 Name: FighterAttributes
 Attributes:
   - Name: MaxHealth

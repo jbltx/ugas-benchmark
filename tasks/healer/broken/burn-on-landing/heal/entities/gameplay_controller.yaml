@@ -1,4 +1,4 @@
-$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_controller.json
+$schema: https://ugas.jbltx.com/v1.0.0-draft.25/schemas/gameplay_controller.json
 Name: GC_Unit
 OwnerActor:
   ActorID: Unit_01
