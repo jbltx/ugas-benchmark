@@ -12,10 +12,10 @@ import { runnerFailureReasons, runOne } from '../src/runner/run.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
-import { configId, configKey, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
+import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
 import { chartLegend, esc, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
-import { builtinsCell, CONTENT_POLICY, indexPage, leakCell, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, tokenSourceCell } from '../src/site/render.ts';
+import { bound, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, STYLE, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -354,8 +354,8 @@ describe('tokens', () => {
     expect(data.leaderboard[0].median_tokens).toBe((10150 + 1250) / 2);
     expect(data.leaderboard[0].median_token_breakdown).toEqual({ input: 550, output: 150, cache_read: 7000, cache_write: 3000 });
     const pages = files(out).filter((f) => f.startsWith('runs/')).map((f) => readFileSync(join(out, f), 'utf8')).join('\n');
-    expect(pages).toContain('10150 (input 100, output 50, cache read 7000, cache write 3000)');
-    expect(pages).toContain('1250 (input 1000, output 250, cache read n/a, cache write n/a)');
+    expect(pages).toContain('10,150 (input 100, output 50, cache read 7,000, cache write 3,000)');
+    expect(pages).toContain('1,250 (input 1,000, output 250, cache read n/a, cache write n/a)');
     expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('cache read plus cache write');
   });
 
@@ -1674,7 +1674,7 @@ describe('what the grader found beside what counts', () => {
     r.run.tokens_source = 'modelUsage';
     r.run.tokens_by_model = { models: [{ model: `m-${BAD}`, input: 1, output: 2, cache_read: 3, cache_write: 4 }], more: 2 };
     const html = noOwnScript(runHtml(build(results([r]))));
-    for (const s of ['clean: some accesses could not be checked, and the proven sandbox bounded them', '3 accesses not verified (covered by the sandbox; 1 of a kind the check does not know)', '<li>tool/Bash: 2</li>', 'and 4 more kinds not shown', 'modelUsage<ul', ': 10 (input 1, output 2, cache read 3, cache write 4)</li>', 'and 2 more models not shown']) expect(html).toContain(s);
+    for (const s of ['clean: some accesses could not be checked, and the proven sandbox bounded them', '3 accesses not verified (covered by the sandbox; 1 of a kind the check does not know)', '<li><bdi>tool/Bash</bdi>: 2</li>', 'and 4 more kinds not shown', 'modelUsage<ul', ': 10 (input 1, output 2, cache read 3, cache write 4)</li>', 'and 2 more models not shown']) expect(html).toContain(s);
     expect(html).not.toMatch(/<img/);
   });
 
@@ -1682,7 +1682,7 @@ describe('what the grader found beside what counts', () => {
     const r = good();
     r.run.max_cost_usd = 0.5;
     r.run.exit = 'budget';
-    expect(runHtml(build(results([r])))).toContain('cap 0.5 USD: stopped at the cap');
+    expect(runHtml(build(results([r])))).toContain('cost cap $0.50: stopped at the cap');
   });
 });
 
@@ -1752,5 +1752,156 @@ describe('a site with no result yet', () => {
     const ok = spawnSync(process.execPath, [cli, '--results', res, '--out', out, '--allow-empty'], { encoding: 'utf8' });
     expect(ok.status, ok.stderr).toBe(0);
     expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('No results are published yet.');
+  });
+});
+
+describe('text that must not mislead or break a page', () => {
+  const BIDI = ['\u061C', '\u200E', '\u200F', '\u202A', '\u202B', '\u202C', '\u202D', '\u202E', '\u2066', '\u2067', '\u2068', '\u2069'];
+
+  it('shows a direction control character as its code point, so it reorders nothing', () => {
+    expect(esc('safe\u202Etxt.exe')).toBe('safe[U+202E]txt.exe');
+    expect(esc(BIDI.join(''))).toBe('[U+061C][U+200E][U+200F][U+202A][U+202B][U+202C][U+202D][U+202E][U+2066][U+2067][U+2068][U+2069]');
+    // Ordinary right-to-left text is kept as written, and escaping still comes first.
+    expect(esc('שלום <b> \u202E')).toBe('שלום &lt;b&gt; [U+202E]');
+    const r = good('model\u202Eevil\u2067');
+    r.run.error = `stopped\u200F at ${BIDI.join('')}`;
+    const res = results([r], { 'fireball/entities/safe\u202Etxt.yaml': 'name: A\u202E # \u2066note\n' });
+    const tl = timeline();
+    (tl.events[1] as ToolEvent).path = 'ugas/fireball/entities/a\u202Eb.yaml';
+    putTimeline(res, stableStringify(tl));
+    const out = build(res);
+    for (const [f, html] of htmlPages(out)) expect(html, f).not.toMatch(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/);
+    const page = runHtml(out);
+    for (const x of ['model[U+202E]evil[U+2067]', 'safe[U+202E]txt.yaml', 'A[U+202E]', 'a[U+202E]b.yaml']) expect(page).toContain(x);
+    // The same build twice gives the same bytes.
+    const again = build(res);
+    for (const f of files(out)) expect(readFileSync(join(again, f)).equals(readFileSync(join(out, f))), f).toBe(true);
+  });
+
+  it('keeps the direction of agent text to itself, and code, file text and drawings left to right', () => {
+    const res = results([good(), failed(good())]);
+    putTimeline(res, stableStringify(timeline()));
+    const out = build(res);
+    const page = runHtml(out);
+    expect(page).toMatch(/<h1><bdi>fireball<\/bdi> <span class="h1-sub"><bdi>fake-a[^<]*<\/bdi><\/span><\/h1>/);
+    expect(page).toContain('<pre class="code" dir="ltr" tabindex="0" role="group" aria-label="File contents: ');
+    expect(page).toMatch(/<svg class="trace strip" dir="ltr" /);
+    expect(page).toMatch(/<svg class="trace" dir="ltr" /);
+    expect(page.match(/<svg /g)!.length).toBe(page.match(/<svg [^>]*dir="ltr"/g)!.length);
+    expect(STYLE).toMatch(/code, pre, svg \{ direction: ltr; \}/);
+    expect(STYLE).toMatch(/code, bdi \{ unicode-bidi: isolate; \}/);
+  });
+
+  it('never cuts inside an emoji sequence, a flag or a letter with its marks', () => {
+    const family = '\u{1F469}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}';
+    expect(bound(`${'a'.repeat(9)}${family}b`, 10)).toBe(`${'a'.repeat(9)} [truncated: 8 more characters]`);
+    expect(bound(`${'a'.repeat(9)}${family}b`, 16)).toBe(`${'a'.repeat(9)}${family} [truncated: 1 more characters]`);
+    const flags = 'ab\u{1F1EB}\u{1F1F7}\u{1F1E9}\u{1F1EA}';
+    expect(bound(flags, 3)).toBe('ab [truncated: 4 more characters]');
+    expect(bound(flags, 4)).toBe('ab\u{1F1EB}\u{1F1F7} [truncated: 2 more characters]');
+    expect(bound('xe\u0301\u0302y', 2)).toBe('x [truncated: 4 more characters]');
+    expect(bound('x\u{1F44D}\u{1F3FD}y', 2)).toBe('x [truncated: 3 more characters]');
+    expect(bound('x\u2764\uFE0Fy', 2)).toBe('x [truncated: 3 more characters]');
+    // Plain text is cut where it always was, and text within the bound is returned as it is.
+    expect(bound('abcdef', 3)).toBe('abc [truncated: 3 more characters]');
+    expect(bound(family, 7)).toBe(family);
+    // A sequence that is all there is to keep, or longer than the cut may move back, is cut at the bound itself: the output stays bounded.
+    expect(cutPoint([...`e\u0301x`], 1)).toBe(1);
+    expect(cutPoint([...`a${'\u0301'.repeat(100)}`], 50)).toBe(50);
+    const long = `${'a'.repeat(MAX_SUMMARY_TEXT - 1)}${family}`;
+    expect(capText(long).startsWith(`${'a'.repeat(MAX_SUMMARY_TEXT - 1)} [truncated: 7 more characters, sha256 `)).toBe(true);
+    // The same input always gives the same cut.
+    expect(bound(`${'a'.repeat(9)}${family}b`, 10)).toBe(bound(`${'a'.repeat(9)}${family}b`, 10));
+  });
+
+  it('writes a cost cap as money and groups every token count', () => {
+    expect([0.5, 2, 0.125, 10.25, 0.001].map(fmtCap)).toEqual(['$0.50', '$2.00', '$0.125', '$10.25', '$0.001']);
+    const r = good();
+    r.run.max_cost_usd = 0.5;
+    r.run.tokens = { input: 12000, output: 3400, cache_read: 257390, cache_write: 0 };
+    r.grade.pass = false;
+    r.grade.stages.entities = { status: 'fail', failures: ['x'] };
+    r.grade.stages.behaviour = { status: 'not_run', failures: [] };
+    const page = runHtml(build(results([r])));
+    expect(page).toContain('<dd class="sub">cost cap $0.50</dd>');
+    expect(page).toContain('<tr><th scope="row">Cost cap</th><td>$0.50</td></tr>');
+    expect(page).toContain('272,790 (input 12,000, output 3,400, cache read 257,390, cache write 0)');
+    expect(page).toContain('<tr><th scope="row">behaviour</th><td>not run</td>');
+    expect(page).not.toContain('not_run');
+  });
+});
+
+describe('reaching and reading every part', () => {
+  it('names each run square, keeps a runner failure apart by its outline and sign, and puts the banner in the header', () => {
+    const held = good();
+    held.run.context = { requested: {}, env: [], installed_skills: [], loaded: null, unexpected: ['x'] };
+    const heldFail = failed(good());
+    heldFail.run.context = { requested: {}, env: [], installed_skills: [], loaded: null, unexpected: ['x'] };
+    const gone = crashed(good());
+    const out = build(results([good(), failed(good()), held, heldFail, gone]), { preview: true });
+    const index = readFileSync(join(out, 'index.html'), 'utf8');
+    const pips = [...index.matchAll(/<a class="pip ([^"]*)" href="runs\/[a-z0-9-]+\.html" title="([^"]*)" aria-label="([^"]*)">([^<]*)<\/a>/g)].map((m) => [m[1], m[3], m[4]]);
+    expect(pips).toEqual([
+      ['pip-pass', 'fireball: Pass', '✓'],
+      ['pip-fail', 'fireball: Fail', '✗'],
+      ['pip-runner-failure held-pass', 'fireball: Runner failure, grader: pass', '✓'],
+      ['pip-runner-failure held-fail', 'fireball: Runner failure, grader: fail', '✗'],
+      ['pip-runner-failure held-pass', 'fireball: Runner failure, grader: pass', '✓'],
+    ]);
+    for (const m of index.matchAll(/<a class="pip [^"]*" href="[^"]*" title="([^"]*)" aria-label="([^"]*)">/g)) expect(m[2]).toBe(m[1]);
+    expect(index).toContain('dashed outline: a runner failure, not counted.');
+    // The square's size and the space between two make each a target of its own.
+    expect(STYLE).toMatch(/\.pip \{[^}]*width: 1\.5rem; height: 1\.5rem;/);
+    expect(STYLE).toMatch(/\.pips \{[^}]*gap: 4px;/);
+    expect(STYLE).toMatch(/\.pip-runner-failure \{[^}]*border: 2px dashed var\(--hold\);/);
+    for (const [f, html] of htmlPages(out)) {
+      expect(html, f).toMatch(/<header>\n<p class="banner" role="note"><strong>Preview\. Not a benchmark result\.<\/strong><\/p>\n<div class="top">/);
+      expect(html.indexOf('<main'), f).toBeGreaterThan(html.indexOf('</header>'));
+    }
+  });
+
+  it('gives each run of a task page its own link text', () => {
+    const out = build(results([good(), good(), failed(good())]));
+    const task = readFileSync(join(out, 'tasks', 'fireball.html'), 'utf8');
+    const links = [...task.matchAll(/<a class="run-link" href="\.\.\/runs\/[a-z0-9-]+\.html">(.*?)<\/a>/g)].map((m) => m[1].replace(/<[^>]+>/g, ''));
+    expect(links).toHaveLength(3);
+    expect(new Set(links).size).toBe(3);
+    expect(links[0]).toMatch(/ run b\/fireball\/1$/);
+  });
+
+  it('lets long text wrap, lays parts out from the page column, and names sides by the flow of the text', () => {
+    for (const sel of ['h1, h2, h3', 'th, td', 'caption', 'summary', '.h1-sub', '.scenario-title', '.cfg-model', '.cfg-rest', '.call-path', '.run-id']) {
+      const rule = new RegExp(`(?:^|\\n)${sel.replace(/[.]/g, '\\.')} \\{[^}]*overflow-wrap: anywhere;`);
+      expect(STYLE, sel).toMatch(rule);
+    }
+    expect(STYLE).toMatch(/\.board th\[scope="row"\] \{[^}]*max-width: 22rem;/);
+    expect(STYLE).toMatch(/main \{[^}]*container: page \/ inline-size;/);
+    expect(STYLE).toMatch(/@container page \(max-width: 46rem\)/);
+    // No part is laid out from the window's width.
+    expect(STYLE).not.toMatch(/@media[^{]*(?:min|max)-width/);
+    // No side is named left or right outside the direction of a fade, which has its right-to-left twin.
+    expect(STYLE.replace(/\/\*[\s\S]*?\*\//g, '').replace(/linear-gradient\([^;]*;/g, ';')).not.toMatch(/\b(?:left|right)\b/);
+    expect(STYLE).toMatch(/\.scroll:dir\(rtl\)\[data-scroll="start"\]/);
+    // One dark set, chosen by the system setting alone; colours and sizes come from the tokens.
+    expect(STYLE.match(/prefers-color-scheme: dark/g)).toHaveLength(1);
+    expect(STYLE).not.toContain('data-theme');
+    const rules = STYLE.slice(STYLE.indexOf('*, *::before'));
+    expect(rules).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(rules).not.toMatch(/font(?:-size)?:\s*[^;{}]*?\b\d*\.?\d+(?:rem|px)/);
+    expect(rules).not.toMatch(/border-radius:\s*\d/);
+    // A hover style only where a pointer hovers, and a taller control for a finger.
+    expect(STYLE.replace(/@media \(hover: hover\) \{[\s\S]*?\n\}/, '')).not.toContain(':hover');
+    expect(STYLE).toMatch(/@media \(pointer: coarse\) \{\n[^}]*min-height: 2\.75rem;/);
+    expect(STYLE).toMatch(/calc\(100dvh - 1\.5rem\)/);
+    expect(STYLE).not.toContain('scroll-behavior');
+  });
+
+  it('gives a long value of a check a box the keyboard can scroll, and a short one none', () => {
+    const r = good();
+    r.grade.scenarios[0].checks[0].observed = { list: Array.from({ length: 40 }, (_, i) => `value ${i}`) };
+    const page = runHtml(build(results([r])));
+    expect(page).toContain('<pre dir="ltr" class="clip" tabindex="0" role="group" aria-label="Value, scrolls">');
+    expect(page).toMatch(/<td><pre dir="ltr">[^<]{1,80}<\/pre><\/td>/);
+    expect(STYLE).toMatch(/pre\.clip \{ max-height: 14rem; overflow: auto; \}/);
   });
 });

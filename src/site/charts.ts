@@ -6,8 +6,20 @@
 import type { Timeline, ToolCategory, ToolEvent, TurnEvent } from '../timeline.ts';
 import { fmtValue, shortName, type ScenarioView } from './behaviour.ts';
 
+/**
+ * The characters that change the direction text is laid out in without showing themselves: the
+ * embeddings, overrides and isolates (U+202A to U+202E, U+2066 to U+2069) and the marks (U+200E, U+200F,
+ * U+061C). In a name an agent wrote they can make a path or a value read as another one.
+ */
+const BIDI_CONTROL = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+/**
+ * Text made safe for HTML text and attribute values. A direction control character is replaced by its
+ * code point in brackets, such as `[U+202E]`, so it is seen and reorders nothing.
+ */
 export function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+    .replace(BIDI_CONTROL, (c) => `[U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
 }
 
 /** Drawing width in user units; the drawing scales to its container. */
@@ -118,7 +130,7 @@ export function scenarioChart(view: ScenarioView, label: string): string {
         parts.push(`<rect class="span span-${kind}${s.held ? ' span-held' : ''}" x="${n(x(s.from))}" y="${n(y + 15)}" width="${n(w)}" height="12" rx="2"><title>${esc(`${shortName(l.name)}${s.n > 1 ? ` ×${fmtValue(s.n)}` : ''}: ${fmtValue(s.from)} s ${until}`)}</title></rect>`);
         // Still held when the frames stop: an arrow head at the end says the bar does not end there.
         if (s.held) parts.push(`<path class="held-end" d="M${n(x(s.from) + w)} ${n(y + 13)}l6 8l-6 8z"/>`);
-        if (s.n > 1 && w > 26) parts.push(`<text class="span-n" x="${n(x(s.from) + 4)}" y="${n(y + 24.5)}">×${esc(fmtValue(s.n))}</text>`);
+        if (s.n > 1 && w > 26) parts.push(`<text class="span-n span-n-${kind}" x="${n(x(s.from) + 4)}" y="${n(y + 24.5)}">×${esc(fmtValue(s.n))}</text>`);
       }
       for (const t of l.executed) parts.push(`<line class="exec" x1="${n(x(t))}" x2="${n(x(t))}" y1="${n(y + 12)}" y2="${n(y + 30)}"/>`);
       for (const t of l.rejected) parts.push(`<path class="rejected" d="M${n(x(t) - 3)} ${n(y + 18)}l6 6M${n(x(t) + 3)} ${n(y + 18)}l-6 6"><title>${esc(`rejected at ${fmtValue(t)} s`)}</title></path>`);
@@ -153,7 +165,7 @@ export function scenarioChart(view: ScenarioView, label: string): string {
   // Past the first frame not read, nothing is known: shade it and say so, under the marks that are still known.
   const unknown = knownEnd >= D ? '' : `<g class="unknown"><title>${esc(`From ${fmtValue(knownEnd)} s on, the state frames are not read (limit MAX_CHART_FRAMES)`)}</title><rect x="${n(x(knownEnd))}" y="${n(top)}" width="${n(X1 - x(knownEnd))}" height="${n(Math.max(0, bottom - top))}"/></g>`;
   const height = bottom + 24;
-  return `<svg class="trace" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}" data-x0="${X0}" data-x1="${X1}" data-max="${esc(String(D))}" data-top="${n(top)}" data-bottom="${n(bottom)}">${unknown}${guideLines}${parts.join('')}${axis(bottom, D, x, ' s')}</svg>`;
+  return `<svg class="trace" dir="ltr" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}" data-x0="${X0}" data-x1="${X1}" data-max="${esc(String(D))}" data-top="${n(top)}" data-bottom="${n(bottom)}">${unknown}${guideLines}${parts.join('')}${axis(bottom, D, x, ' s')}</svg>`;
 }
 
 /** Where the scenario placed its controllers, seen from above (x to the right, y up). Null when it places fewer than two. */
@@ -175,7 +187,7 @@ export function placementMap(view: ScenarioView): string | null {
     return `${shape}<text class="actor-name" x="${n(px(p.x))}" y="${n(py(p.y) - 9)}" text-anchor="middle">${esc(shortName(p.id))}</text>`;
   }).join('');
   const unit = ticks(extent)[1] ?? extent;
-  return `<svg class="placement" viewBox="0 0 ${S} ${S}" role="img" aria-label="${esc(`Controllers seen from above: ${placementWords(view)}`)}"><rect class="lane-bg" x="1" y="1" width="${S - 2}" height="${S - 2}" rx="4"/>${dots}<line class="axis" x1="10" x2="${n(10 + unit * k)}" y1="${S - 8}" y2="${S - 8}"/><text class="tick" x="${n(14 + unit * k)}" y="${S - 5}">${esc(fmtValue(unit))}</text></svg>`;
+  return `<svg class="placement" dir="ltr" viewBox="0 0 ${S} ${S}" role="img" aria-label="${esc(`Controllers seen from above: ${placementWords(view)}`)}"><rect class="lane-bg" x="1" y="1" width="${S - 2}" height="${S - 2}" rx="4"/>${dots}<line class="axis" x1="10" x2="${n(10 + unit * k)}" y1="${S - 8}" y2="${S - 8}"/><text class="tick" x="${n(14 + unit * k)}" y="${S - 5}">${esc(fmtValue(unit))}</text></svg>`;
 }
 
 /** Where each placed controller stands, in words: the map's text alternative. Names are untrusted: the caller escapes. */
@@ -188,7 +200,7 @@ export function chartLegend(views: ScenarioView[]): string {
   const lanes = views.flatMap((v) => v.controllers);
   const attrs = lanes.flatMap((c) => c.attributes);
   const spans = lanes.flatMap((c) => c.spans);
-  const sw = (inner: string) => `<svg class="key" viewBox="0 0 26 14" aria-hidden="true">${inner}</svg>`;
+  const sw = (inner: string) => `<svg class="key" dir="ltr" viewBox="0 0 26 14" aria-hidden="true">${inner}</svg>`;
   const items: Array<[boolean, string, string]> = [
     [views.some((v) => v.steps.length > 0), sw('<path class="step-mark" d="M9 3h8l-4 7z"/>'), 'something the scenario did'],
     [attrs.length > 0, sw('<path class="line" d="M1 4H13V10H25"/>'), 'an attribute\'s value'],
@@ -279,7 +291,7 @@ export function timelineStrip(tl: Timeline): string {
   const unknown = cut && shownEnd < D ? `<g class="unknown"><title>${esc(`${tl.cut.events} later events are not kept (limit MAX_TIMELINE_EVENTS)`)}</title><rect x="${n(x(shownEnd))}" y="2" width="${n(X1 - x(shownEnd))}" height="${n(Math.max(0, bottom - 2))}"/></g>` : '';
   const axisHtml = byTime ? axis(bottom, D, x, ' s') : `<line class="axis" x1="${X0}" x2="${X1}" y1="${n(bottom)}" y2="${n(bottom)}"/><text class="tick" x="${X0}" y="${n(bottom + 16)}">in order: the transcript carries no times</text>`;
   // A group, not an image: an image's children are presentational, and these marks are links.
-  return `<svg class="trace strip" viewBox="0 0 ${W} ${n(height)}" role="group" aria-label="${esc(label)}"><g aria-hidden="true">${endMark}${unknown}${deco.join('')}${axisHtml}</g>${links.join('')}</svg>`;
+  return `<svg class="trace strip" dir="ltr" viewBox="0 0 ${W} ${n(height)}" role="group" aria-label="${esc(label)}"><g aria-hidden="true">${endMark}${unknown}${deco.join('')}${axisHtml}</g>${links.join('')}</svg>`;
 }
 
 /**
