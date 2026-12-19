@@ -54,6 +54,14 @@ export function ownRoots(r: RunRoots): string[] {
   return [r.trusted.work ? r.work : null, r.trusted.private ? r.private : null].filter((p): p is string => p !== null);
 }
 
+/**
+ * The work directory's `.claude` as captured, which the profile keeps read only (`WORK_CLAUDE`): the installed
+ * skills. Derived from the captured work directory alone, never resolved again. Null without a work directory.
+ */
+export function workClaude(r: RunRoots): string | null {
+  return r.work === null ? null : join(r.work, '.claude');
+}
+
 /** The run's directories `checkOwnRoots` found replaced or removed: neither the run's own nor evidence by themselves. */
 export function untrustedRoots(r: RunRoots): string[] {
   return [r.trusted.work ? null : r.work, r.trusted.private ? null : r.private].filter((p): p is string => p !== null);
@@ -154,11 +162,13 @@ export function roleName(r: RunRoots, h: Root<HiddenKind>): string {
 }
 
 /**
- * What the profile answers for one path, from the value alone, in the profile's order: the run's own roots
- * win (read and write), then the read roots (read only), then the hidden roots deny; anything else is `other`
+ * What the profile answers for one path, from the value alone, in the profile's order: a write under the work
+ * directory's `.claude` is read only (`workClaude`); the run's own roots win (read and write), then the read roots (read only), then the hidden roots deny; anything else is `other`
  * (a system path the profile reads, or a path its default denies). Lexical, on real paths.
  */
 export function decide(r: RunRoots, path: string, mode: 'read' | 'write'): 'own' | 'read' | 'hidden' | 'other' {
+  const sealed = workClaude(r);
+  if (mode === 'write' && sealed !== null && within(path, sealed)) return 'read';
   if (ownRoots(r).some((o) => within(path, o))) return 'own';
   if (mode === 'read' && r.read.some((x) => within(path, x.path))) return 'read';
   if (r.hidden.some((h) => within(path, h.path))) return 'hidden';
