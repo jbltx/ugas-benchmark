@@ -116,8 +116,6 @@ export function fileTarget(c: Canonical): CanonicalPath {
 
 /** `dir` joined with one plain file name; refuses a name that is empty, `.`, `..`, or holds a separator or a NUL. */
 export function child(dir: CanonicalPath, name: string): CanonicalPath {
-  // Not resolved again: every caller publishes to the result, and publication refuses any existing entry
-  // there (a symlink included), so the joined name never leads anywhere but itself.
   if (name === '' || name === '.' || name === '..' || /[/\\\0]/.test(name)) throw new Error(`${JSON.stringify(name)} cannot be a file name`);
   return join(dir, name) as CanonicalPath;
 }

@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contains } from '../paths.ts';
 
@@ -11,119 +11,17 @@ export function defaultRunsRoot(): string {
   return join(tmpdir(), 'ugas-benchmark-runs');
 }
 
-/** The path rules Node loaded for this host (a test may fake `process.platform`, never these). */
-const WINDOWS = sep === win32.sep;
-const errCode = (e: unknown) => (e as NodeJS.ErrnoException).code;
-/** The codes that prove the kernel cannot reach an entry; the old `existsSync` walk took each as "not there". */
-const UNREACHABLE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES']);
-/** `name` appended to `dir` as a raw string: no lexical normalisation, so the kernel sees `..` as typed. */
-const under = (dir: string, name: string) => (dir.endsWith(sep) ? dir + name : dir + sep + name);
-
-/** The longest existing ancestor of the clean absolute path `p` resolved (symlinks, case), the rest appended as names. */
-function realTail(p: string): string {
+/** Resolve symlinks and case of the longest existing ancestor (macOS /var is /private/var, /USERS is /Users). */
+export function realish(path: string): string {
+  let p = resolve(path);
   const tail: string[] = [];
   while (!existsSync(p)) {
     const parent = dirname(p);
     if (parent === p) break;
-    // `basename`, never a hand-written strip: on POSIX a backslash is a name character, even after `/`.
-    tail.unshift(basename(p));
+    tail.unshift(p.slice(parent.length).replace(/^[\\/]/, ''));
     p = parent;
   }
   return join(realpathSync.native(p), ...tail);
-}
-
-/**
- * Resolve symlinks and case of the longest existing ancestor (macOS /var is /private/var, /USERS is /Users),
- * the rest appended as names; a relative path is taken from `cwd`. The existing part is resolved by the
- * kernel one component at a time, `.` and `..` included, so `base/link/..` is the parent of where `link`
- * points, never `base`. From the first component the kernel cannot reach (missing, a dangling symlink, a
- * non-directory with more after it, a loop, no search permission), the rest is cleaned as text and resolved as above: there `..` cannot
- * follow a symlink the kernel would take. Never throws for those shapes; any other file-system error is thrown.
- * Contract: for every path with no `..` after a symlink the kernel can enter, the result is the base
- * runner's `realTail(path.resolve(cwd, path))`. On Windows it is exactly that, for the reason given at `namedPath`.
- */
-export function realish(path: string, cwd: string = process.cwd()): string {
-  if (WINDOWS) return realTail(resolve(cwd, path));
-  const parts = path.split(sep).filter((c) => c !== '');
-  let cur = isAbsolute(path) ? sep : realpathSync.native(cwd);
-  for (let i = 0; i < parts.length; i += 1) {
-    try { cur = realpathSync.native(under(cur, parts[i]!)); } catch (e) {
-      if (!UNREACHABLE.has(errCode(e) ?? '')) throw e;
-      return realTail(resolve(cur, ...parts.slice(i)));
-    }
-  }
-  return cur;
-}
-
-/** A path whose parent directories are resolved by `realish` and whose final component is the name as given, not followed. */
-export type NamedPath = string & { readonly __named: unique symbol };
-
-/**
- * For a check about the name the user gave, not the place it leads to (a symlinked solution root is
- * refused, a symlinked environment directory is not ours). The contract: the result names what
- * `path.resolve(cwd, path)` names, its parents resolved like `realish` and its final component kept as
- * typed, never followed; so `link`, `link/`, `link/.` and `link//` all end on `link`. The one exception is
- * a `..` that follows a symlink the kernel can enter: it is taken from where the symlink points, as the
- * kernel does. Every other `.`, `..`, empty or trailing component is read as `path.resolve` reads it.
- * On Windows it is exactly `path.resolve`: Windows itself removes `.` and `..` as text before it looks
- * at the file system, so there is no kernel reading to follow.
- */
-export function namedPath(path: string, cwd: string = process.cwd(), windows: boolean = WINDOWS): NamedPath {
-  if (windows) return win32.resolve(cwd, path) as NamedPath;
-  let anchor = isAbsolute(path) ? sep : realpathSync.native(cwd);
-  // Names after `anchor` (a directory the kernel resolved), read as text until a `..` meets a symlink.
-  const names: string[] = [];
-  const parentOf = (dir: string): string => {
-    try { return realpathSync.native(under(dir, '..')); } catch (e) { if (!UNREACHABLE.has(errCode(e) ?? '')) throw e; return dirname(dir); }
-  };
-  for (const c of path.split(sep)) {
-    if (c === '' || c === '.') continue;
-    if (c !== '..') { names.push(c); continue; }
-    if (names.length === 0) { anchor = parentOf(anchor); continue; }
-    const entry = under(realish(names.slice(0, -1).reduce(under, anchor)), names[names.length - 1]!);
-    let link = false;
-    try { link = lstatSync(entry).isSymbolicLink(); } catch (e) { if (!UNREACHABLE.has(errCode(e) ?? '')) throw e; }
-    if (link) {
-      try { anchor = realpathSync.native(under(entry, '..')); names.length = 0; continue; } catch (e) { if (!UNREACHABLE.has(errCode(e) ?? '')) throw e; }
-    }
-    names.pop();
-  }
-  if (names.length === 0) return anchor as NamedPath;
-  return under(realish(names.slice(0, -1).reduce(under, anchor)), names[names.length - 1]!) as NamedPath;
-}
-
-/** The base runner's reading: the text cleaned by `path.resolve`, then the longest existing ancestor resolved. */
-export function lexicalRealish(path: string, cwd: string = process.cwd()): string {
-  return realTail(resolve(cwd, path));
-}
-
-/**
- * Every reading of a path a check must weigh: the text made absolute (`path.resolve`), the base runner's
- * reading of it (`lexicalRealish`), the name as given (`namedPath`), the kernel's reading (`realish`), and
- * the place each component of the text lies in: each ancestor of the `path.resolve` text named (`namedPath`)
- * with the rest appended as names, so a symlink at any position is weighed where it lies as well as where it leads.
- * They differ only around symlinks; for a path with no symlink in it, all are one.
- */
-export function readings(path: string, cwd: string = process.cwd()): string[] {
-  const lexical = resolve(cwd, path);
-  const out = new Set([lexical, lexicalRealish(path, cwd), namedPath(path, cwd), realish(path, cwd)]);
-  const rest: string[] = [];
-  for (let p = lexical; ; p = dirname(p)) {
-    out.add(join(namedPath(p, cwd), ...rest));
-    if (dirname(p) === p) break;
-    rest.unshift(basename(p));
-  }
-  return [...out];
-}
-
-/**
- * The first of `roots` that `path` lies in (or is) under any reading of either, or undefined. For a refusal
- * ("must not be inside"): evidence is cumulative, so one reading inside one form of a root is enough.
- * Never for an exemption, which must hold under every reading. Relative paths are taken from `cwd`.
- */
-export function forbiddenRoot(path: string, roots: readonly string[], cwd: string = process.cwd()): string | undefined {
-  const mine = readings(path, cwd);
-  return roots.find((r) => { const forms = readings(r, cwd); return mine.some((p) => forms.some((f) => contains(f, p))); });
 }
 
 export function isInside(child: string, parent: string): boolean {

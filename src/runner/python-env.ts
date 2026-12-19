@@ -4,8 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { contains } from '../paths.ts';
-import { forbiddenRoot, namedPath, realish, type NamedPath } from './workdir.ts';
-import { basename, delimiter, dirname, isAbsolute, join, sep } from 'node:path';
+import { realish } from './workdir.ts';
+import { ambiguousDotDot } from './user-paths.ts';
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { PythonInfo } from '../result.ts';
 import { runTracked } from './claude-code.ts';
@@ -17,33 +18,14 @@ export const LOCK_FILE = join(REPO_ROOT, 'python', 'requirements.lock');
  * and outside every work directory. `~/Library/Caches/ugas-benchmark/python-env` on macOS,
  * `${XDG_CACHE_HOME:-~/.cache}/ugas-benchmark/python-env` elsewhere (an XDG_CACHE_HOME that is not absolute is ignored).
  */
-export function defaultEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): NamedPath {
-  // The names are appended as typed, so the kernel resolves `..` in HOME or XDG_CACHE_HOME; the final
-  // name is kept, not followed: the builder must see a symlinked environment directory as one.
-  return namedPath(typedDefaultEnvDir(from, platform, home));
-}
-/** The default as typed: HOME or XDG_CACHE_HOME with the names appended, nothing cleaned or stripped. */
-function typedDefaultEnvDir(from: NodeJS.ProcessEnv, platform: NodeJS.Platform, home: string): string {
-  if (platform === 'darwin') return typedJoin(home, 'Library', 'Caches', 'ugas-benchmark', 'python-env');
+export function defaultEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): string {
+  if (platform === 'darwin') return join(home, 'Library', 'Caches', 'ugas-benchmark', 'python-env');
   const xdg = from.XDG_CACHE_HOME;
-  return typedJoin(xdg && isAbsolute(xdg) ? xdg : typedJoin(home, '.cache'), 'ugas-benchmark', 'python-env');
+  return join(xdg && isAbsolute(xdg) ? xdg : join(home, '.cache'), 'ugas-benchmark', 'python-env');
 }
-/** Names appended with the platform separator only, nothing stripped: `namedPath` drops the empty components, as `join` did. */
-const typedJoin = (dir: string, ...names: string[]): string => names.reduce((d, n) => (d.endsWith(sep) ? d + n : d + sep + n), dir);
-/**
- * The environment directory as typed: `UGAS_BENCH_PYTHON_ENV`, else the default with its names appended.
- * Kept for the refusals, which weigh every reading of it (`forbiddenRoot`), the base runner's included.
- */
-export function typedEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): string {
-  return from.UGAS_BENCH_PYTHON_ENV ? from.UGAS_BENCH_PYTHON_ENV : typedDefaultEnvDir(from, platform, home);
-}
-/**
- * The environment directory: `UGAS_BENCH_PYTHON_ENV` in the runner's environment (never passed to the agent), else the default.
- * The final component is the name as given (`namedPath`): the builder's ownership checks are about that
- * name. The runner resolves it whole (`realish`) before use, so a symlink to a valid environment works.
- */
-export function pythonEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): NamedPath {
-  return namedPath(typedEnvDir(from, platform, home));
+/** The environment directory: `UGAS_BENCH_PYTHON_ENV` in the runner's environment (never passed to the agent), else the default. */
+export function pythonEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  return from.UGAS_BENCH_PYTHON_ENV ? resolve(from.UGAS_BENCH_PYTHON_ENV) : defaultEnvDir(from, platform);
 }
 /** Minor versions the lock is resolved and tested for. Others are refused. */
 export const SUPPORTED_PYTHON = ['3.12', '3.13', '3.14'] as const;
@@ -498,9 +480,11 @@ function checkFinish({ envDir, python, lockText, pins, before, options }: CheckS
  * runs root, work directories); an empty or relative entry would mean the current directory.
  */
 export function runnerPath(path: string | undefined, forbidden: string[]): string {
-  // Any reading of the entry in any form of a root drops it: a symlink the agent placed in a forbidden
-  // directory never brings an entry back, wherever it points.
-  return (path ?? '').split(delimiter).filter((d) => d !== '' && isAbsolute(d) && forbiddenRoot(d, forbidden) === undefined).join(delimiter);
+  const roots = forbidden.map((d) => realish(d));
+  // An entry with ".." after a symlink (see ambiguousDotDot) is dropped, never kept and never an error:
+  // host PATH entries are not the user's direct argument, and without them the agent lookup and every
+  // child see only entries that mean the same place to the text and to the kernel.
+  return (path ?? '').split(delimiter).filter((d) => d !== '' && isAbsolute(d) && ambiguousDotDot(d, sep) === null && !roots.some((r) => inside(realish(d), r))).join(delimiter);
 }
 
 /**

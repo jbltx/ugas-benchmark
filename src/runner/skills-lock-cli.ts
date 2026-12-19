@@ -4,7 +4,8 @@
 // --write writes the lock from a directory, for when the pin moves; it never replaces an existing
 // lock without --force. No network and no git: the operator obtains the directory (see the README).
 // Exit 0 on a match or a written lock, 1 on a difference or refusal, 2 on usage.
-import { namedPath } from './workdir.ts';
+import { resolve } from 'node:path';
+import { userPathProblem } from './user-paths.ts';
 import { checkSkillsDir, loadSkillsLock, lockText, pathExists, publishLock, SKILLS_LOCK_FILE } from './skills-lock.ts';
 
 const USAGE = `usage:
@@ -28,19 +29,23 @@ for (let i = 0; i < args.length; i += 1) {
     opt[a] = v;
   } else usage(`unknown argument ${a}`);
 }
+// Before any path is used: one with ".." after a symlink names one place to the text and another to the kernel.
+for (const f of ['--lock', '--check', '--write']) {
+  const problem = opt[f] === undefined ? null : userPathProblem(f, opt[f]);
+  if (problem !== null) usage(problem);
+}
 function fail(text: string): never {
   process.stderr.write(`${text}\n`);
   process.exit(1);
 }
 
-// Each path once: parents resolved the way the kernel does, the final name as given (`namedPath`).
-const lockPath = opt['--lock'] === undefined ? SKILLS_LOCK_FILE : namedPath(opt['--lock']);
+const lockPath = resolve(opt['--lock'] ?? SKILLS_LOCK_FILE);
 if ((opt['--check'] === undefined) === (opt['--write'] === undefined)) usage('give exactly one of --check and --write');
 
 if (opt['--check'] !== undefined) {
   for (const f of ['--repository', '--tag', '--commit', '--path']) if (opt[f] !== undefined) usage(`${f} goes with --write only`);
   if (force) usage('--force goes with --write only');
-  const dir = namedPath(opt['--check']);
+  const dir = resolve(opt['--check']);
   let loaded;
   try { loaded = loadSkillsLock(lockPath); } catch (e) { fail(`cannot read ${lockPath}: ${(e as Error).message}`); }
   const { skills, problems } = checkSkillsDir(dir, loaded.lock);
@@ -55,7 +60,7 @@ if (opt['--check'] !== undefined) {
 
 const missing = ['--repository', '--tag', '--commit', '--path'].filter((f) => opt[f] === undefined);
 if (missing.length > 0) usage(`--write needs ${missing.join(', ')}`);
-const dir = namedPath(opt['--write']!);
+const dir = resolve(opt['--write']!);
 let text: string;
 try {
   text = lockText(dir, { repository: opt['--repository']!, tag: opt['--tag']!, commit: opt['--commit']!, path: opt['--path']! });

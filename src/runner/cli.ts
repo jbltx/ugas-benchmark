@@ -5,7 +5,7 @@
 // (whatever the grades), 1 when a run failed to run or threw, 2 on usage or guard refusal.
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { loadUgasJsPlayer } from '../players/ugas-js.ts';
 import { stableStringify } from '../result.ts';
 import { listTasks, type LoadedTask } from '../task.ts';
@@ -16,18 +16,18 @@ import { FakeDriver } from './fake.ts';
 import { BatchExistsError, reserveBatchDir, writeAll, writeAtomic } from './files.ts';
 import { ALLOW_FLAG, spendGuard } from './guard.ts';
 import { preflight } from './preflight.ts';
-import { checkPythonEnv, type EnvDigest, type PythonEnvInfo } from './python-env.ts';
+import { checkPythonEnv, pythonEnvDir, type EnvDigest, type PythonEnvInfo } from './python-env.ts';
 import { isRunnerFailure, runBatch, type MatrixEnd } from './run.ts';
 import { listSkills } from './skills.ts';
 import { checkSkillsDir, loadSkillsLock, SKILLS_LOCK_FILE, type LoadedSkillsLock } from './skills-lock.ts';
 import { summarize } from './summary.ts';
 import type { AgentDriver } from './types.ts';
-import { ancestorContext, forbiddenRoot, gitWorkTree, REPO_ROOT } from './workdir.ts';
-import { runnerPaths, type RunnerPaths } from './user-paths.ts';
+import { ancestorContext, defaultRunsRoot, realish, REPO_ROOT } from './workdir.ts';
 import { checkpoint, exitStatus, installInterruptHandlers, releaseAll } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
 import { NETWORK_FLAG, NETWORK_MODES, type NetworkMode } from './network.ts';
 import { layoutNameProblem } from './layout.ts';
+import { envPathProblems, userPathProblem } from './user-paths.ts';
 
 const USAGE = `usage:
   pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...] [options]
@@ -79,13 +79,19 @@ async function main(): Promise<number> {
   if (networkArg !== undefined && !(NETWORK_MODES as readonly string[]).includes(networkArg)) usage(`${NETWORK_FLAG} must be ${NETWORK_MODES.join(' or ')}`);
   // The sandboxed default: every connection goes through the run's own allow-list proxy.
   const network: NetworkMode = (networkArg as NetworkMode | undefined) ?? 'proxied';
-  // Every path from the user, once, the way the kernel resolves it; a path that cannot be is refused here,
-  // before anything is written or started. Everything below uses only these values.
-  let paths: RunnerPaths;
-  try { paths = runnerPaths({ runsDir: single['--runs-dir'], out: single['--out'], protect: multi['--protect'], skillsDir: single['--skills-dir'] || undefined }); } catch (e) { usage((e as Error).message); }
-  const { runsRoot, outRoot, protect, envDir, skillsDir, forbidden, lexical } = paths;
+  // Every path from the user, once, before it is used: one with ".." after a symlink means one place to
+  // the text and another to the kernel, so it is refused here, before anything is read, written or started.
+  if (command === 'preflight' || command === 'run') {
+    const given: Array<[string, string]> = [];
+    for (const f of ['--runs-dir', '--out', '--skills-dir'] as const) if (single[f] !== undefined) given.push([f, single[f]]);
+    const bin = single['--claude-bin'];
+    if (bin !== undefined && bin.includes(sep)) given.push(['--claude-bin', bin]);
+    for (const p of multi['--protect'] ?? []) given.push(['--protect', p]);
+    const problems = [...given.map(([f, v]) => userPathProblem(f, v)), ...envPathProblems()].filter((p) => p !== null);
+    if (problems.length > 0) usage(problems.join('\n'));
+  }
   if (command === 'preflight') {
-    const items = await preflight({ network, claudeBin: single['--claude-bin'], skillsDir, pythonEnv: envDir, runsDir: runsRoot, protect, forbidden, lexical });
+    const items = await preflight({ network, claudeBin: single['--claude-bin'], skillsDir: single['--skills-dir'] ?? null, runsDir: resolve(single['--runs-dir'] ?? defaultRunsRoot()), protect: (multi['--protect'] ?? []).map((p) => realish(p)) });
     for (const it of items) say(1, `${it.ok ? 'PASS' : 'FAIL'} ${it.name}: ${it.detail}`);
     const failed = items.filter((it) => !it.ok).length;
     say(1, failed === 0 ? 'preflight: ready for a real run' : `preflight: ${failed} item(s) failed`);
@@ -111,6 +117,7 @@ async function main(): Promise<number> {
   // The sandbox of a model run, resolved and probed once below, after the guards; the same values for every run.
   let sandbox: SandboxSetup | null = null;
   let sandboxRec: SandboxRecord | null = null;
+  const skillsDir = single['--skills-dir'] ? resolve(single['--skills-dir']) : null;
   if (skillsDir && !existsSync(skillsDir)) usage(`no such skills dir ${skillsDir}`);
   // Skills are installed exactly or not at all: refuse before any run starts.
   if (skillsDir) {
@@ -141,7 +148,7 @@ async function main(): Promise<number> {
     // Nothing enforces a network mode without the sandbox: such a record says open, and asking for a mode there is a mistake.
     if (flags.has(UNSANDBOXED_FLAG) && networkArg !== undefined) usage(`${NETWORK_FLAG} needs the sandbox; ${UNSANDBOXED_FLAG} runs are recorded as network open`);
     solution = 'agent';
-    makeDriver = (_t, python) => new ClaudeCodeDriver({ bin: agentBin ?? single['--claude-bin'], forbidden, pythonEnv: python === null ? null : { dir: envDir, info: python }, sandbox, sandboxRecord: sandboxRec });
+    makeDriver = (_t, python) => new ClaudeCodeDriver({ bin: agentBin ?? single['--claude-bin'], forbidden: [runsRoot], pythonEnv: python === null ? null : { dir: envDir, info: python }, sandbox, sandboxRecord: sandboxRec });
   }
 
   // A default id has a random suffix, so runners started in the same second do not collide; the
@@ -151,6 +158,11 @@ async function main(): Promise<number> {
   const idProblem = givenId === null ? null : layoutNameProblem(givenId);
   if (idProblem !== null) usage(`--run-id ${JSON.stringify(givenId)} ${idProblem}`);
   let runId = givenId ?? newId();
+  // Real paths where they exist, resolved once: the guards, the sandbox and every run use these values.
+  const runsRoot = realish(single['--runs-dir'] ?? defaultRunsRoot());
+  const outRoot = realish(single['--out'] ?? join(REPO_ROOT, 'results'));
+  const protect = (multi['--protect'] ?? []).map((p) => realish(p));
+  const envDir = realish(pythonEnvDir());
   let agentBin: string | null = null;
 
   const plan = tasks.flatMap((t) => models.flatMap((m) => Array.from({ length: repeat }, () => ({ task: t, model: m }))));
@@ -197,15 +209,6 @@ async function main(): Promise<number> {
   // Claude Code reads instruction, settings and MCP files from every directory above its start directory: refuse such a runs root.
   const inherited = ancestorContext(runsRoot);
   if (inherited !== null) usage(`refusing to start: the runs directory ${runsRoot} is below ${inherited}, which Claude Code would load as context the record does not declare`);
-  // The base runner's reading of the runs directory too: what it refused (context above it, this checkout,
-  // a git working tree) stays refused when a `..` after a symlink makes the kernel's reading differ.
-  if (lexical.runsRoot !== runsRoot) {
-    const alsoInherited = ancestorContext(lexical.runsRoot);
-    if (alsoInherited !== null) usage(`refusing to start: the runs directory as typed, ${lexical.runsRoot}, is below ${alsoInherited}, which Claude Code would load as context the record does not declare`);
-    if (forbiddenRoot(lexical.runsRoot, [REPO_ROOT]) !== undefined) usage(`refusing to start: the runs directory as typed, ${lexical.runsRoot}, lies inside this repository`);
-    const tree = gitWorkTree(lexical.runsRoot);
-    if (tree !== null) usage(`refusing to start: the runs directory as typed, ${lexical.runsRoot}, lies inside the git working tree ${tree}`);
-  }
 
   // Beside every guard above, not instead of one: a model run starts only inside the operating system
   // sandbox, proven by probes in this very invocation, unless --unsandboxed asks for an experiment. A refusal writes nothing.
@@ -213,12 +216,12 @@ async function main(): Promise<number> {
     const unsandboxed = flags.has(UNSANDBOXED_FLAG);
     const refusedHere = sandboxRefusal(process.platform, unsandboxed);
     if (refusedHere !== null) { say(2, refusedHere); throw new Exit(2); }
-    try { agentBin = resolveAgentBin(single['--claude-bin'] ?? 'claude', process.env.PATH, forbidden); } catch (e) {
+    try { agentBin = resolveAgentBin(single['--claude-bin'] ?? 'claude', process.env.PATH, [runsRoot, envDir]); } catch (e) {
       if (!unsandboxed) { say(2, `refusing to start: ${(e as Error).message}`); throw new Exit(2); }
     }
     if (unsandboxed) sandboxRec = sandboxRecord(null, []);
     else {
-      const prepared = await prepareSandbox({ claudeBin: agentBin!, envDir, protect, runsRoot, outRoot, network, lexical });
+      const prepared = await prepareSandbox({ claudeBin: agentBin!, envDir, protect, runsRoot, outRoot, network });
       if (prepared.setup === null) { say(2, `refusing to start: the sandbox cannot be set up safely: ${prepared.problems.join('; ')}`); throw new Exit(2); }
       const probes = await runSandboxProbes(prepared.setup);
       for (const p of probes) say(2, `${p.ok ? 'PASS' : 'FAIL'} ${p.name}: ${p.detail}`);

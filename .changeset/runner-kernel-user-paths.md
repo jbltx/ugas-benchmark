@@ -2,4 +2,4 @@
 "ugas-benchmark": patch
 ---
 
-Resolve every path from the user the way the kernel does. `--protect`, `--runs-dir`, `--out`, `--skills-dir`, `--claude-bin`, `UGAS_BENCH_PYTHON_ENV`, host PATH entries and the defaults built from TMPDIR, HOME and XDG_CACHE_HOME now go through one resolver at the edge, so `base/link/../x` names the directory the symlink leads to, not `base/x`. A path that cannot be resolved unambiguously is refused, naming the flag, before anything is written. `realish` now refuses relative paths and `.` or `..` components.
+Refuse a path from the user with `..` after a symlink, such as `base/link/../x`, which names one directory to the text and another to the kernel. The runner's `--protect`, `--runs-dir`, `--out`, `--skills-dir` and `--claude-bin`, `UGAS_BENCH_PYTHON_ENV` and the HOME, XDG_CACHE_HOME and TMPDIR defaults, `pnpm bench:python-env`, the grader's solution root and `pnpm bench:skills --lock`, `--check` and `--write` exit 2 naming the flag or variable, before anything is written. A host PATH entry of that shape is dropped. Every path that is accepted means the same place to both, so nothing else changes.
