@@ -429,3 +429,66 @@ describe('tunnel life cycle', () => {
     });
   }
 });
+
+describe('budgets for what a client makes the proxy hold', () => {
+  it('holds a lookup slot until the lookup settles, even after its client left, and shares one lookup per name', async () => {
+    let calls = 0;
+    let answer!: (a: string[]) => void;
+    const pending = new Promise<string[]>((r) => { answer = r; });
+    const up = await echo();
+    const p = await proxyFor(up.port, { maxLookups: 2, resolve: () => { calls += 1; return pending; } });
+    for (let i = 0; i < 2; i += 1) {
+      const c = connect(p.port, '127.0.0.1');
+      c.on('error', () => {});
+      c.write(`CONNECT listed.test:${up.port} HTTP/1.1\r\n\r\n`);
+      await expect.poll(() => p.handles().lookups).toBe(i + 1);
+      c.destroy();
+      await expect.poll(() => p.handles().tunnels).toBe(0);
+    }
+    expect(p.handles().lookups).toBe(2);
+    expect((await ask(p, `CONNECT listed.test:${up.port} HTTP/1.1\r\n\r\n`)).line).toBe('HTTP/1.1 503 Service Unavailable');
+    expect(p.log().at(-1)).toMatchObject({ verdict: 'refused', reason: 'too many name lookups pending' });
+    expect(calls).toBe(1);
+    answer(['127.0.0.1']);
+    await expect.poll(() => p.handles().lookups).toBe(0);
+    const r = await ask(p, `CONNECT listed.test:${up.port} HTTP/1.1\r\n\r\n`);
+    expect(r.line).toBe('HTTP/1.1 200 Connection Established');
+    // A settled lookup is not kept: the next request resolves the name again.
+    expect(calls).toBe(2);
+    r.sock.destroy();
+  });
+
+  it('destroys a client over the shared limit at accept and counts it in one bucket', async () => {
+    const p = await proxyFor(443, { maxClients: 2 });
+    const held: Socket[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const c = connect(p.port, '127.0.0.1');
+      c.on('error', () => {});
+      held.push(c);
+      await expect.poll(() => p.handles().clients).toBe(i + 1);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      const extra = connect(p.port, '127.0.0.1');
+      extra.on('error', () => {});
+      await closed(extra);
+    }
+    expect(p.handles().clients).toBe(2);
+    await expect.poll(() => p.contacts()).toEqual([{ host: '<unread>', port: null, verdict: 'refused', count: 3, bytes_up: 0, bytes_down: 0 }]);
+    for (const c of held) c.destroy();
+    await expect.poll(() => p.handles()).toMatchObject({ sockets: 0, clients: 0 });
+  });
+
+  it('destroys a client that does not finish its request head before the header deadline', async () => {
+    const clock = manualTimers();
+    const p = await proxyFor(443, { timers: clock.timers, headerTimeoutMs: 10_000 });
+    const c = connect(p.port, '127.0.0.1');
+    c.on('error', () => {});
+    c.write('CONNECT listed.te');
+    await expect.poll(() => p.handles().clients).toBe(1);
+    expect(clock.pending()).toEqual([10_000]);
+    clock.fire(10_000);
+    await closed(c);
+    await expect.poll(() => p.handles()).toMatchObject({ sockets: 0, clients: 0, timers: 0 });
+    expect(p.log()).toEqual([{ host: '<unread>', port: null, verdict: 'refused', reason: 'no complete request in time', bytes_up: 0, bytes_down: 0 }]);
+  });
+});

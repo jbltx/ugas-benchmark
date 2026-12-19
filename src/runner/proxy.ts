@@ -20,6 +20,12 @@ export interface ProxyOptions {
   allow: Pick<AllowList, 'entries'>;
   /** Tunnels open at once; one more is refused with 503. */
   maxTunnels?: number;
+  /** Name lookups pending at once, counted per request until the lookup settles; one more is refused with 503. */
+  maxLookups?: number;
+  /** Client connections held at once across both listeners; one more is destroyed at accept, before any byte is read. */
+  maxClients?: number;
+  /** The most a client may take from accept to a complete request head; past it the connection is destroyed. */
+  headerTimeoutMs?: number;
   /** A tunnel or connection with no byte either way for this long is closed. Longer than Claude Code's 300 s stream watchdogs. */
   idleMs?: number;
   /** The most the proxy waits for an upstream connection, every address tried included. */
@@ -43,7 +49,7 @@ export interface ProxyOptions {
  * What the proxy still holds open: sockets (client and upstream), tunnel slots, upstream sockets, timers, the
  * bytes a client sent before its tunnel was open and that the proxy holds now, and the most it ever held at once.
  */
-export interface ProxyHandles { sockets: number; tunnels: number; upstreams: number; timers: number; buffered: number; bufferedPeak: number }
+export interface ProxyHandles { sockets: number; clients: number; tunnels: number; lookups: number; upstreams: number; timers: number; buffered: number; bufferedPeak: number }
 
 export interface RunProxy {
   /** The port, the same on 127.0.0.1 and (when the machine has it) ::1. */
@@ -66,6 +72,10 @@ export interface RunProxy {
 export const EARLY_LIMIT = 16 * 1024;
 /** The most log lines a proxy keeps; past it requests are still counted in its bounded tally, never kept one by one. */
 export const LOG_LIMIT = 256;
+/** The most checked answers of one name the proxy dials; later answers are not tried. */
+export const MAX_ADDRESSES = 8;
+/** The host a connection is counted under when the proxy refused it before reading a request. */
+export const UNREAD = '<unread>';
 /** The longest a refusal waits for its status line to be flushed before the socket is destroyed anyway. */
 const REFUSE_FLUSH_MS = 1_000;
 
@@ -80,7 +90,7 @@ function interleave(addresses: string[]): string[] {
   const [x, y] = isIP(addresses[0]!) === 6 ? [v6, v4] : [v4, v6];
   const out: string[] = [];
   for (let i = 0; i < Math.max(x.length, y.length); i += 1) { if (i < x.length) out.push(x[i]!); if (i < y.length) out.push(y[i]!); }
-  return out;
+  return out.slice(0, MAX_ADDRESSES);
 }
 
 const defaultResolve = async (host: string): Promise<string[]> => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address);
@@ -151,6 +161,12 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
   const connectTimeoutMs = o.connectTimeoutMs ?? 15_000;
   const attemptTimeoutMs = o.attemptTimeoutMs ?? 5_000;
   const staggerMs = o.staggerMs ?? 250;
+  const maxLookups = o.maxLookups ?? 32;
+  // A Claude Code run holds a handful of keep-alive connections to the proxy; 128 is four times the tunnel
+  // limit, so every tunnel can have its CONNECT in flight beside refused or idle ones, and still a small fixed
+  // number of file descriptors for the runner.
+  const maxClients = o.maxClients ?? 128;
+  const headerTimeoutMs = o.headerTimeoutMs ?? 10_000;
   const resolve = o.resolve ?? defaultResolve;
   const localAddresses = o.localAddresses ?? defaultLocal;
   const check = o.addressCheck ?? ((a: string) => addressProblem(a, localAddresses()));
@@ -165,6 +181,13 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
   const upstreams = new Set<Duplex>();
   const timers = new Map<symbol, unknown>();
   let tunnels = 0;
+  let clients = 0;
+  // Requests whose name lookup has not settled, whatever became of their client: a lookup cannot be cancelled.
+  let lookups = 0;
+  // One lookup per name in flight, shared by the requests that ask while it runs; dropped as soon as it settles.
+  const inflight = new Map<string, Promise<string[]>>();
+  // The header deadline of each accepted client, cancelled once its request head is read.
+  const headerDeadline = new WeakMap<Duplex, () => void>();
   let buffered = 0;
   let bufferedPeak = 0;
   let closed = false;
@@ -360,7 +383,18 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     state = { kind: 'resolving' };
     // One deadline for the whole connection, every address tried included.
     cancelDeadline = timer(() => refuseTunnel(504, 'upstream did not answer in time'), connectTimeoutMs);
-    void resolve(host).then((addresses) => {
+    // The lookup slot (taken by the caller) is held until the lookup settles, whatever became of the client.
+    let lookup = inflight.get(host);
+    if (lookup === undefined) {
+      const started = (async () => resolve(host))();
+      lookup = started;
+      const forget = (): void => { if (inflight.get(host) === started) inflight.delete(host); };
+      started.then(forget, forget);
+      inflight.set(host, started);
+    }
+    const settled = (): void => { lookups -= 1; };
+    lookup.then(settled, settled);
+    void lookup.then((addresses) => {
       if (closed) { close(); return; }
       if (state.kind !== 'resolving') return;
       if (addresses.length === 0) { refuseTunnel(502, 'name did not resolve'); return; }
@@ -371,7 +405,11 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     }, () => refuseTunnel(502, 'name did not resolve'));
   };
 
+  /** The client's request head is read: its header deadline no longer applies. */
+  const headRead = (sock: Duplex): void => { headerDeadline.get(sock)?.(); headerDeadline.delete(sock); };
+
   const onConnect = (req: IncomingMessage, sock: Duplex, head: Buffer): void => {
+    headRead(sock);
     const m = TARGET.exec(req.url ?? '');
     if (m === null) {
       const raw = (req.url ?? '').replace(/:[0-9]*$/, '');
@@ -386,19 +424,33 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     if (isIP(host) !== 0 || shown === '<ip literal>') { note(shown, recPort, 'refused', 'IP literal'); refuse(sock, 403, 'refused: IP literals are not allowed, only listed host names'); return; }
     if (!allowed(o.allow, host, port)) { note(shown, recPort, 'refused', 'not on the allow list'); refuse(sock, 403, `refused: ${host}:${port} is not on the allow list`); return; }
     if (tunnels >= maxTunnels) { note(shown, port, 'refused', 'too many tunnels'); refuse(sock, 503, 'refused: too many tunnels open'); return; }
-    // The slot is held from here until the tunnel is closed or refused.
+    if (lookups >= maxLookups) { note(shown, port, 'refused', 'too many name lookups pending'); refuse(sock, 503, 'refused: too many name lookups pending'); return; }
+    // The tunnel slot is held from here until the tunnel is closed or refused; the lookup slot until its lookup settles.
     tunnels += 1;
+    lookups += 1;
     tunnel(sock as Socket, head, host, port, note(shown, port, 'allowed', 'tunnel'));
   };
 
   const make = (): Server => {
     const s = createServer();
-    s.on('connection', (c: Socket) => { own(c); c.setTimeout(idleMs); c.on('timeout', () => c.destroy()); });
+    s.on('connection', (c: Socket) => {
+      // One budget for both listeners, checked before anything of the connection is read or kept: past it the
+      // socket is destroyed at once and counted in one bucket, never one entry per socket.
+      if (closed || clients >= maxClients) { c.destroy(); if (!closed) note(UNREAD, null, 'refused', 'too many clients'); return; }
+      clients += 1;
+      own(c);
+      c.once('close', () => { clients -= 1; headRead(c); });
+      c.setTimeout(idleMs);
+      c.on('timeout', () => c.destroy());
+      // A client that does not send a complete request head in time is destroyed, so it cannot hold a slot for the idle limit.
+      headerDeadline.set(c, timer(() => { headerDeadline.delete(c); note(UNREAD, null, 'refused', 'no complete request in time'); c.destroy(); }, headerTimeoutMs));
+    });
     s.on('connect', onConnect);
     // A plain request or an upgrade: refused before anything of it is read; neither its target nor a header is kept.
-    s.on('request', (_req, res) => { note('<not CONNECT>', null, 'refused', 'not a CONNECT request'); res.writeHead(405, { 'Content-Type': 'text/plain', Connection: 'close' }).end('refused: only CONNECT to a listed host is allowed\n'); });
-    s.on('upgrade', (_req: IncomingMessage, sock: Duplex) => { note('<not CONNECT>', null, 'refused', 'upgrade request'); refuse(sock, 405, 'refused: only CONNECT to a listed host is allowed'); });
+    s.on('request', (req, res) => { headRead(req.socket); note('<not CONNECT>', null, 'refused', 'not a CONNECT request'); res.writeHead(405, { 'Content-Type': 'text/plain', Connection: 'close' }).end('refused: only CONNECT to a listed host is allowed\n'); });
+    s.on('upgrade', (_req: IncomingMessage, sock: Duplex) => { headRead(sock); note('<not CONNECT>', null, 'refused', 'upgrade request'); refuse(sock, 405, 'refused: only CONNECT to a listed host is allowed'); });
     s.on('clientError', (e: NodeJS.ErrnoException, sock: Duplex) => {
+      headRead(sock);
       if (e.code !== 'ECONNRESET') note('<invalid>', null, 'refused', 'malformed request');
       refuse(sock, 400, 'malformed request');
     });
@@ -453,7 +505,7 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     ipv6: v6 !== null,
     log: () => entries.map((e) => ({ ...e })),
     contacts: () => capContacts(tally.list()),
-    handles: () => ({ sockets: sockets.size, tunnels, upstreams: upstreams.size, timers: timers.size, buffered, bufferedPeak }),
+    handles: () => ({ sockets: sockets.size, clients, tunnels, lookups, upstreams: upstreams.size, timers: timers.size, buffered, bufferedPeak }),
     close: async () => {
       closeNow();
       untrack();

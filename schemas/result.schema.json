@@ -160,7 +160,7 @@
                     "required": ["host", "port", "verdict", "count", "bytes_up", "bytes_down"],
                     "additionalProperties": false,
                     "properties": {
-                      "host": { "type": "string", "pattern": "^([a-z0-9.-]{1,253}|<ip literal>|<invalid>|<other>|<not CONNECT>)$" },
+                      "host": { "type": "string", "pattern": "^([a-z0-9.-]{1,253}|<ip literal>|<invalid>|<other>|<not CONNECT>|<unread>)$" },
                       "port": { "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": 0, "maximum": 65535 }] },
                       "verdict": { "enum": ["allowed", "refused"] },
                       "count": { "type": "integer", "minimum": 1 },
