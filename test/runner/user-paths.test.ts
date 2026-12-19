@@ -1,11 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { resolveAgentBin } from '../../src/runner/claude-code.ts';
-import { OWNER_FILE, OWNER_TEXT } from '../../src/runner/python-env.ts';
-import { ambiguousDotDot } from '../../src/runner/user-paths.ts';
+import { ambiguousDotDot, envPathProblems } from '../../src/runner/user-paths.ts';
 import { fakeSkills, tmp } from './helpers.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -111,40 +110,65 @@ describe.runIf(posix)('ambiguousDotDot', () => {
 });
 
 describe.runIf(posix)('paths with .. after a symlink are refused at the edge, before anything is written', () => {
+  // Harmless if the refusal failed: --dry-run (no allow flag) starts no agent, and the claude binary
+  // named for preflight does not exist; everything else would land in this test's own temp tree.
   it('bench run and bench preflight refuse --protect base/link/../x with exit 2, creating neither the runs nor the out directory', () => {
     const r = tree();
     const runs = join(r, 'runs');
     const out = join(r, 'out');
+    const noBin = join(r, 'no-claude');
     const protect = `${r}/base/link/../x`;
     const env = cleanEnv();
-    const pre = node('src/runner/cli.ts', ['preflight', '--protect', protect, '--runs-dir', runs], env);
+    const pre = node('src/runner/cli.ts', ['preflight', '--protect', protect, '--runs-dir', runs, '--claude-bin', noBin], env);
     expect(pre.status).toBe(2);
     expect(pre.stderr).toContain('--protect');
     expect(pre.stdout).toBe('');
-    const run = node('src/runner/cli.ts', ['run', '--driver', 'claude-code', '--model', 'm', '--skills-dir', fakeSkills(), '--protect', protect, '--runs-dir', runs, '--out', out, '--task', 'fireball', '--allow-model-runs', '--unlocked-skills'], { ...env, UGAS_BENCH_ALLOW_MODEL_RUNS: '1' });
+    const run = node('src/runner/cli.ts', ['run', '--driver', 'claude-code', '--model', 'm', '--skills-dir', fakeSkills(), '--protect', protect, '--runs-dir', runs, '--out', out, '--task', 'fireball', '--claude-bin', noBin, '--dry-run'], env);
     expect(run.status).toBe(2);
     expect(run.stderr).toContain('--protect');
     expect(existsSync(runs)).toBe(false);
     expect(existsSync(out)).toBe(false);
   }, 30_000);
 
-  it('bench:python-env --rebuild refuses both round 4 environment paths and leaves both decoys untouched', () => {
+  // --rebuild is never started here: it removes a directory, and the path under test is one whose meaning
+  // is in doubt. --check only reads, so the probe is harmless if the refusal failed. That the refusal also
+  // holds for --rebuild follows from the guard: envPathProblems takes no arguments from the command line
+  // and runs once, after argument parsing and before any mode is chosen (python-env-cli.ts).
+  it('bench:python-env --check refuses ambiguous UGAS_BENCH_PYTHON_ENV and HOME, naming the variable, creating nothing', () => {
     const r = tree();
     const home = join(r, 'home');
     mkdirSync(home);
-    const decoys = [join(r, 'base', 'env'), join(r, 'other', 'env')];
-    for (const d of decoys) { mkdirSync(d); writeFileSync(join(d, OWNER_FILE), OWNER_TEXT); writeFileSync(join(d, 'decoy'), d); }
-    const snapshot = () => decoys.map((d) => readdirSync(d).sort().map((f) => `${f}:${readFileSync(join(d, f), 'utf8')}`).join('|'));
-    const before = snapshot();
-    for (const envDir of [`${r}/base/link/../env`, `${r}/base/missing/../link/../env`]) {
-      const res = node('src/runner/python-env-cli.ts', ['--rebuild', '--python', join(r, 'no-python')], { ...cleanEnv(), UGAS_BENCH_PYTHON_ENV: envDir, HOME: home, XDG_CACHE_HOME: join(home, 'cache') });
+    const listing = () => [readdirSync(join(r, 'base')).sort(), readdirSync(join(r, 'other')).sort(), readdirSync(join(r, 'other', 'child')).sort()];
+    const before = listing();
+    const cases: Array<[string, NodeJS.ProcessEnv]> = [
+      ['UGAS_BENCH_PYTHON_ENV', { UGAS_BENCH_PYTHON_ENV: `${r}/base/link/../env`, HOME: home }],
+      ['UGAS_BENCH_PYTHON_ENV', { UGAS_BENCH_PYTHON_ENV: `${r}/base/missing/../link/../env`, HOME: home }],
+      ['HOME', { HOME: `${r}/base/link/../home` }],
+    ];
+    if (process.platform !== 'darwin') cases.push(['XDG_CACHE_HOME', { HOME: home, XDG_CACHE_HOME: `${r}/base/link/../cache` }]);
+    for (const [name, vars] of cases) {
+      const e = cleanEnv();
+      delete e.UGAS_BENCH_PYTHON_ENV;
+      delete e.XDG_CACHE_HOME;
+      const res = node('src/runner/python-env-cli.ts', ['--check', '--python', join(r, 'no-python')], { ...e, ...vars });
       expect(res.status, res.stderr).toBe(2);
-      expect(res.stderr).toContain('UGAS_BENCH_PYTHON_ENV');
+      expect(res.stderr).toContain(name);
+      expect(res.stderr).toContain('without ".." after the link');
       expect(res.stdout).toBe('');
     }
-    expect(snapshot()).toEqual(before);
+    expect(listing()).toEqual(before);
     expect(readdirSync(home)).toEqual([]);
   }, 30_000);
+
+  it('the python-env guard depends only on the environment, so it refuses the same for every mode', () => {
+    const r = tree();
+    for (const envDir of [`${r}/base/link/../env`, `${r}/base/missing/../link/../env`]) {
+      const problems = envPathProblems({ UGAS_BENCH_PYTHON_ENV: envDir }, process.platform, false);
+      expect(problems).toHaveLength(1);
+      expect(problems[0]).toContain('UGAS_BENCH_PYTHON_ENV');
+    }
+    expect(envPathProblems({ UGAS_BENCH_PYTHON_ENV: join(r, 'base', 'env') }, process.platform, false)).toEqual([]);
+  });
 
   it('resolveAgentBin refuses runs/link/../../claude', () => {
     const r = tmp('ugas-bench-paths-bin-');
