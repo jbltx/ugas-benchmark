@@ -89,7 +89,7 @@ export function scenarioChart(view: ScenarioView, label: string): string {
       const yv = (v: number) => (span === 0 ? y + 16 + H / 2 : y + 16 + 3 + (1 - (v - a.min) / span) * (H - 6));
       // Where the line stops: a limit on its points, the first frame not read, or the end.
       const end = Math.min(a.cut ?? D, knownEnd);
-      const whole = end >= D;
+      const whole = a.cut === null && view.known === null;
       const range = !whole ? `${fmtValue(a.first)} → … (not charted from ${fmtValue(end)} s)` : a.first === a.last ? fmtValue(a.first) : `${fmtValue(a.first)} → ${fmtValue(a.last)}`;
       parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${esc(shortName(a.name))}</text><text class="lane-value" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(range)}</text>`);
       parts.push(`<rect class="lane-bg" x="${X0}" y="${n(y + 16)}" width="${X1 - X0}" height="${H}"/>`);
@@ -115,7 +115,9 @@ export function scenarioChart(view: ScenarioView, label: string): string {
       for (const s of l.spans) {
         const w = Math.max(2, x(s.to) - x(s.from));
         const until = !s.held ? `to ${fmtValue(s.to)} s` : view.known === null ? 'on, still held at the end' : `on, still held in the last frame read (${fmtValue(s.to)} s on is not known)`;
-        parts.push(`<rect class="span span-${kind}" x="${n(x(s.from))}" y="${n(y + 16)}" width="${n(w)}" height="8" rx="2"><title>${esc(`${shortName(l.name)}${s.n > 1 ? ` ×${fmtValue(s.n)}` : ''}: ${fmtValue(s.from)} s ${until}`)}</title></rect>`);
+        parts.push(`<rect class="span span-${kind}${s.held ? ' span-held' : ''}" x="${n(x(s.from))}" y="${n(y + 16)}" width="${n(w)}" height="8" rx="2"><title>${esc(`${shortName(l.name)}${s.n > 1 ? ` ×${fmtValue(s.n)}` : ''}: ${fmtValue(s.from)} s ${until}`)}</title></rect>`);
+        // Still held when the frames stop: an arrow head at the end says the bar does not end there.
+        if (s.held) parts.push(`<path class="held-end" d="M${n(x(s.from) + w)} ${n(y + 14)}l5 6l-5 6z"/>`);
         if (s.n > 1 && w > 22) parts.push(`<text class="span-n" x="${n(x(s.from) + 4)}" y="${n(y + 23.5)}">×${esc(fmtValue(s.n))}</text>`);
       }
       for (const t of l.executed) parts.push(`<line class="exec" x1="${n(x(t))}" x2="${n(x(t))}" y1="${n(y + 13)}" y2="${n(y + 27)}"/>`);
@@ -148,10 +150,10 @@ export function scenarioChart(view: ScenarioView, label: string): string {
   }
   const bottom = y + 2;
   const guideLines = [...new Set(guides.map((g) => n(g)))].map((g) => `<line class="guide" x1="${g}" x2="${g}" y1="${n(top)}" y2="${n(bottom)}"/>`).join('');
-  // Past the first frame not read, nothing is known: shade it and say so.
-  if (knownEnd < D) parts.push(`<g class="unknown"><title>${esc(`From ${fmtValue(knownEnd)} s on, the state frames are not read (limit MAX_CHART_FRAMES)`)}</title><rect x="${n(x(knownEnd))}" y="${n(top)}" width="${n(X1 - x(knownEnd))}" height="${n(Math.max(0, bottom - top))}"/></g>`);
+  // Past the first frame not read, nothing is known: shade it and say so, under the marks that are still known.
+  const unknown = knownEnd >= D ? '' : `<g class="unknown"><title>${esc(`From ${fmtValue(knownEnd)} s on, the state frames are not read (limit MAX_CHART_FRAMES)`)}</title><rect x="${n(x(knownEnd))}" y="${n(top)}" width="${n(X1 - x(knownEnd))}" height="${n(Math.max(0, bottom - top))}"/></g>`;
   const height = bottom + 24;
-  return `<svg class="trace" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}" data-x0="${X0}" data-x1="${X1}" data-max="${esc(String(D))}" data-top="${n(top)}" data-bottom="${n(bottom)}">${guideLines}${parts.join('')}${axis(bottom, D, x, ' s')}</svg>`;
+  return `<svg class="trace" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}" data-x0="${X0}" data-x1="${X1}" data-max="${esc(String(D))}" data-top="${n(top)}" data-bottom="${n(bottom)}">${unknown}${guideLines}${parts.join('')}${axis(bottom, D, x, ' s')}</svg>`;
 }
 
 /** Where the scenario placed its controllers, seen from above (x to the right, y up). Null when it places fewer than two. */
@@ -206,7 +208,8 @@ export function timelineStrip(tl: Timeline): string {
   let y = 4;
   // When later events were not kept, what is drawn stops at the last kept one.
   const cut = tl.cut.events > 0;
-  const lastKept = Math.max(0, ...tl.events.map((e) => pos.get(e) ?? 0));
+  // The end event is kept whatever is cut, so it does not count: what is known stops at the last other event.
+  const lastKept = Math.max(0, ...tl.events.filter((e) => e.kind !== 'end').map((e) => pos.get(e) ?? 0));
   const shownEnd = cut ? Math.min(lastKept, D) : D;
 
   const context = turns.filter((t) => t.context_tokens !== null);

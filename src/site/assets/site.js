@@ -52,7 +52,7 @@
       readout.textContent = '';
       readout.appendChild(el('b', '', t.toFixed(2) + ' s'));
       if (isFinite(until) && t >= until - 1e-9) {
-        readout.appendChild(document.createTextNode('   values from ' + until + ' s on are not listed (a limit; see the note under the chart)'));
+        readout.appendChild(document.createTextNode('   values from ' + Number(until.toPrecision(6)) + ' s on are not listed (a limit; see the note under the chart)'));
         return;
       }
       var row = rows[0];

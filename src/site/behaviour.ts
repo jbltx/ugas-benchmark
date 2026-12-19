@@ -133,7 +133,7 @@ export function scenarioView(s: ScenarioResult): ScenarioView {
   if (allFrames.length > MAX_CHART_FRAMES) notes.push(`the chart reads the first ${MAX_CHART_FRAMES} of ${allFrames.length} state frames (limit MAX_CHART_FRAMES)${known === null ? '' : `, so nothing from ${fmtValue(known)} s on is charted or listed`}`);
   const events = Array.isArray(raw.events) ? raw.events.filter(isObject) : [];
   const lastSeen = Math.max(0, ...frames.slice(-1).map((f) => f.t), ...events.slice(-1).map((e) => time(e.at) ?? 0));
-  const duration = Math.max(time(scenario.duration) ?? 0, lastSeen);
+  const duration = Math.max(time(scenario.duration) ?? 0, lastSeen, known ?? 0);
 
   // When each check is made: its own `at`, or the time of the scenario step it names (`after`, `id`).
   const timeline = Array.isArray(scenario.timeline) ? scenario.timeline.filter(isObject) : [];
@@ -169,10 +169,11 @@ export function scenarioView(s: ScenarioResult): ScenarioView {
   if (expectedDropped > 0) notes.push(`${expectedDropped} expected values of checks are not drawn (limit MAX_CHART_STEPS an attribute)`);
 
   const steps: StepMark[] = [];
+  const stepsTotal = timeline.filter((st) => time(st.at) !== null).length;
   for (const st of timeline) {
     const t = time(st.at);
     if (t === null) continue;
-    if (steps.length >= MAX_CHART_STEPS) { notes.push(`the chart places the first ${MAX_CHART_STEPS} of ${timeline.length} scenario steps (limit MAX_CHART_STEPS), so later steps are not marked`); break; }
+    if (steps.length >= MAX_CHART_STEPS) { notes.push(`the chart places the first ${MAX_CHART_STEPS} of ${stepsTotal} timed scenario steps (limit MAX_CHART_STEPS), so later steps are not marked`); break; }
     const verb = ['apply', 'activate', 'remove', 'cancel', 'grant', 'set'].find((k) => typeof st[k] === 'string');
     const who = typeof st.controller === 'string' && st.controller !== '' ? `${shortName(st.controller)}: ` : '';
     const target = typeof st.target === 'string' ? ` on ${shortName(st.target)}` : '';
@@ -302,5 +303,5 @@ export function scenarioView(s: ScenarioResult): ScenarioView {
   if (nameCut.n > 0) notes.push(`some state frames hold more than ${MAX_NAMES} attributes, effects, abilities or tags; only the first ${MAX_NAMES} of each are read (limit MAX_NAMES)`);
   if (frames.length === 0) notes.push('this record holds no state frames for the scenario, so there is nothing to chart');
   const heldColumn = lanesLeftOut ? 'Held (charted effects, abilities, tags only)' : 'Held (effects, abilities, tags)';
-  return { duration, controllers, steps, checks, placed, columns: [...columns, heldColumn], rows, known, rowsUntil, stepsTotal: timeline.filter((st) => time(st.at) !== null).length, checksTotal: s.checks.length, notes };
+  return { duration, controllers, steps, checks, placed, columns: [...columns, heldColumn], rows, known, rowsUntil, stepsTotal, checksTotal: s.checks.length, notes };
 }

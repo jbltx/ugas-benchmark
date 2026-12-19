@@ -316,6 +316,7 @@ summary .sub { display: inline; margin-left: 0.5rem; font-weight: 400; }
 .trace .flag-fail text { fill: var(--fail); font-weight: 700; font-size: 10px; }
 .guide { stroke: var(--line); stroke-width: 1; }
 .cut line { stroke: var(--fail); stroke-width: 2; stroke-dasharray: 3 2; }
+.held-end { fill: var(--ink); }
 .unknown rect { fill: var(--sunken); opacity: 0.75; }
 .not-listed td, .not-listed th { color: var(--muted); font-style: italic; }
 .axis { stroke: var(--muted); stroke-width: 1; }

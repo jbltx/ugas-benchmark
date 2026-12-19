@@ -1316,7 +1316,10 @@ describe('run timeline', () => {
     expect(whole).not.toContain('class="unknown"');
     expect(whole).not.toContain(' kept<');
     t.cut = { events: 7, previews: 2, redacted: 0 };
+    // As in a derived timeline: the time covers the events not kept, and the end event is kept at it.
     t.duration_ms = 60_000;
+    for (const e of t.events) if (e.kind === 'end') e.t_ms = 60_000;
+    expect(timelineProblem(t)).toBeNull();
     const strip = timelineStrip(t);
     expect(strip).toContain('class="unknown"');
     expect(strip).toContain('7 later events are not kept (limit MAX_TIMELINE_EVENTS)');
@@ -1399,10 +1402,15 @@ describe('behaviour chart', () => {
     const chart = scenarioChart(gone, 'x');
     expect(chart).toContain(`${esc(BAD)}: 1 s to 4 s`);
     expect(chart).not.toContain('still held');
+    expect(chart).not.toContain('span-held');
+    expect(chart).not.toContain('held-end');
     const held = at(false);
     expect(held.rows[held.rows.length - 1].cells.at(-1)).toContain(BAD);
     expect(held.controllers[0].spans[0].spans).toEqual([{ from: 1, to: 4, n: 1, held: true }]);
-    expect(scenarioChart(held, 'x')).toContain(`${esc(BAD)}: 1 s on, still held at the end`);
+    const heldChart = scenarioChart(held, 'x');
+    expect(heldChart).toContain(`${esc(BAD)}: 1 s on, still held at the end`);
+    expect(heldChart).toContain('class="span span-effect span-held"');
+    expect(heldChart).toContain('class="held-end"');
     expect(chart).not.toContain(BAD);
   });
 
@@ -1438,6 +1446,10 @@ describe('behaviour chart', () => {
     expect(chart).not.toContain('→ 399');
     expect(chart).not.toContain(BAD);
     expect(view.notes.join(' ')).toContain('the line stops at 400 s, after 400 changes (limit MAX_CHART_POINTS); later values are not charted');
+    // A cut on the last frame is still a cut: no end value, no "0 → 399".
+    const edge = scenarioChart(scenarioView(played(MAX_CHART_POINTS + 1, (i) => ({ current: { h: i }, effects: [], tags: {} })) as never), 'x');
+    expect(edge).not.toContain('line-end');
+    expect(edge).toContain(`0 → … (not charted from ${MAX_CHART_POINTS} s)`);
     const whole = scenarioChart(scenarioView(played(5, (i) => ({ current: { h: i }, effects: [], tags: {} })) as never), 'x');
     expect(whole).toContain('line-end');
     expect(whole).not.toContain('class="cut"');
@@ -1460,6 +1472,14 @@ describe('behaviour chart', () => {
     const chart = scenarioChart(long, 'x');
     expect(chart).toContain('class="unknown"');
     expect(chart).toContain('still held in the last frame read');
+    // The shade lies under the lanes, so marks still known stay on top.
+    expect(chart.indexOf('class="unknown"')).toBeLessThan(chart.indexOf('class="line"'));
+    // With no duration of its own, the scenario still runs to the first frame not read.
+    const bare = played(MAX_CHART_FRAMES + 10, (i) => ({ current: { h: i % 2 }, effects: [], tags: {} }));
+    (bare.replay.scenario as Record<string, unknown>).duration = undefined;
+    const bareView = scenarioView(bare as never);
+    expect(bareView.duration).toBe(MAX_CHART_FRAMES);
+    expect(scenarioChart(bareView, 'x')).not.toContain('line-end');
     expect(chart).not.toContain('line-end');
     expect(chart).toBe(scenarioChart(scenarioView(JSON.parse(JSON.stringify(played(MAX_CHART_FRAMES + 10, (i) => ({ current: { h: i % 2 }, effects: [BAD], tags: {} }), MAX_CHART_FRAMES + 20)))), 'x'));
   });
