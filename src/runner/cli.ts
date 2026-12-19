@@ -26,6 +26,7 @@ import { ancestorContext, defaultRunsRoot, realish, REPO_ROOT } from './workdir.
 import { checkpoint, exitStatus, installInterruptHandlers, releaseAll } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
 import { NETWORK_FLAG, NETWORK_MODES, type NetworkMode } from './network.ts';
+import { layoutNameProblem } from './layout.ts';
 
 const USAGE = `usage:
   pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...] [options]
@@ -142,7 +143,8 @@ async function main(): Promise<number> {
   // batch directory is still reserved by exclusive create below, with a fresh id on a collision.
   const newId = (): string => `${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-')}-${driverName}-${randomBytes(3).toString('hex')}`;
   const givenId = single['--run-id'] ?? null;
-  if (givenId !== null && !/^[\w.-]+$/.test(givenId)) usage('--run-id may hold letters, digits, dot, dash and underscore only');
+  const idProblem = givenId === null ? null : layoutNameProblem(givenId);
+  if (idProblem !== null) usage(`--run-id ${JSON.stringify(givenId)} ${idProblem}`);
   let runId = givenId ?? newId();
   // Real paths where they exist, resolved once: the guards, the sandbox and every run use these values.
   const runsRoot = realish(single['--runs-dir'] ?? defaultRunsRoot());
