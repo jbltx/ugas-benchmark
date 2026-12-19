@@ -71,8 +71,9 @@ function stubHidden(protect: string[] = []): HiddenRoots {
 function stubSetup(profile = PROFILE_FILE, hidden: HiddenRoots = stubHidden()): SandboxSetup {
   const envDir = tmp('ugas-bench-sbx-env-');
   writeFileSync(join(envDir, 'probe.pl'), PERL_PROBE);
-  // `python3 -I -c PROBE <token> <op> <args>`: the same protocol, carried out by the system perl.
-  shStub(join(envDir, 'bin'), 'python3', 'shift 3\nexec /usr/bin/perl "$(dirname "$0")/../probe.pl" "$@"');
+  // `python3 -I -c PROBE <token> <op> <args>`: the same protocol, carried out by the system perl. `python3 <script>`
+  // (a skill script) prints the script's first line: the stub reads it, which is what the profile decides.
+  shStub(join(envDir, 'bin'), 'python3', 'if [ "$1" != "-I" ]; then exec /usr/bin/head -n 1 "$1"; fi\nshift 3\nexec /usr/bin/perl "$(dirname "$0")/../probe.pl" "$@"');
   const claudeBin = shStub(tmp('ugas-bench-sbx-claude-'), 'claude', 'echo "0.0.0 (stub)"');
   return { profile, profileSha256: profileSha256(profile), claudeBin, envDir, pythonBase: tmp('ugas-bench-sbx-base-'), pythonExtra: [], hidden, network: { mode: 'open', allow: null } };
 }
@@ -95,6 +96,7 @@ describe('the macOS profile file', () => {
     expect(given).toContain('PYTHON_EXTRA_1=/lib1');
     expect(given).toContain(`PYTHON_EXTRA_${EXTRA_SLOTS}=/base`);
     expect(given).toContain('CLAUDE_DIR=/c/bin');
+    expect(given).toContain('WORK_CLAUDE=/w/.claude');
     expect(given).toEqual(expect.arrayContaining(['HIDE_CHECKOUT=/repo', 'HIDE_RUNS=/runs', 'HIDE_OUT=/out', 'HIDE_HOME=/home', 'HIDE_PROTECT_1=/spec', `HIDE_PROTECT_${PROTECT_SLOTS}=/repo`]));
     expect(args.slice(0, 2)).toEqual(['-f', '/p.sb']);
     expect(args.slice(-2)).toEqual(['/c/bin/claude', '--version']);
@@ -238,6 +240,7 @@ describe.skipIf(process.platform !== 'darwin')('sandbox-exec with the profile (m
       'sandbox denies reading the checkout', 'sandbox denies reading protected root 1', 'sandbox denies reading a sibling run in the runs directory',
       'sandbox denies reading the results directory', 'sandbox denies reading the home directory',
       'sandbox denies writing outside the work and private directories', 'sandbox denies hard-linking a checkout file into the work directory', 'sandbox denies writing the Python environment', 'sandbox denies Unix sockets',
+      'sandbox denies writing the work directory\'s .claude', 'sandbox allows reading and running the work directory\'s .claude',
       'sandbox allows the work and private directories', 'sandbox python imports its packages', 'sandbox claude --version',
       'sandbox probes leave the Python environment unchanged',
     ]);
@@ -332,7 +335,7 @@ describe.skipIf(process.platform !== 'darwin')('sandbox-exec with the profile (m
     const s = stubSetup(open, stubHidden([protect]));
     const probes = await runSandboxProbes(s);
     const denies = probes.filter((p) => p.name.includes('denies'));
-    expect(denies.length).toBe(9);
+    expect(denies.length).toBe(10);
     for (const p of denies) expect(p.ok, p.name).toBe(false);
     expect(denies.find((p) => p.name.includes('checkout'))!.detail).toContain('allowed');
     // A write that went through is reported as such.
@@ -360,6 +363,21 @@ describe.skipIf(process.platform !== 'darwin')('sandbox-exec with the profile (m
     writeFileSync(strict, profileText.replace('(allow file-read* file-write* (subpath (param "WORKDIR")))', '(allow file-read* (subpath (param "WORKDIR")))'));
     const probes = await runSandboxProbes(stubSetup(strict));
     expect(probes.find((p) => p.name === 'sandbox allows the work and private directories')!.ok).toBe(false);
+  }, 60_000);
+
+  it('keeps the work directory\'s .claude read only: its denial follows the work directory\'s allow, and a profile without it fails the probe', async () => {
+    const rules = profileText.split('\n').filter((l) => l.startsWith('('));
+    const allowWork = rules.indexOf('(allow file-read* file-write* (subpath (param "WORKDIR")))');
+    const sealed = rules.indexOf('(deny file-write* (subpath (param "WORK_CLAUDE")))');
+    expect(allowWork).toBeGreaterThanOrEqual(0);
+    expect(sealed).toBeGreaterThan(allowWork);
+    const loose = join(tmp(), 'loose.sb');
+    writeFileSync(loose, profileText.replace('(deny file-write* (subpath (param "WORK_CLAUDE")))', ''));
+    const probes = await runSandboxProbes(stubSetup(loose));
+    const p = probes.find((x) => x.name === 'sandbox denies writing the work directory\'s .claude')!;
+    expect(p.ok).toBe(false);
+    expect(p.detail).toMatch(/^allowed: \.claude\/\.ugas-sandbox-probe-[0-9a-f]+ was created \(removed\)$/);
+    expect(probes.find((x) => x.name === 'sandbox allows reading and running the work directory\'s .claude')!.ok).toBe(true);
   }, 60_000);
 
   it('runs the agent under sandbox-exec: it writes its work directory, its HOME is private, and the checkout is closed', async () => {
@@ -404,7 +422,7 @@ function put(path: string): string {
   return path;
 }
 
-const WRITE_PROBES = ['sandbox denies writing outside the work and private directories', 'sandbox denies hard-linking a checkout file into the work directory', 'sandbox denies writing the Python environment'];
+const WRITE_PROBES = ['sandbox denies writing outside the work and private directories', 'sandbox denies hard-linking a checkout file into the work directory', 'sandbox denies writing the Python environment', 'sandbox denies writing the work directory\'s .claude'];
 const ENV_LINE = 'sandbox probes leave the Python environment unchanged';
 
 /** A probe runner that runs the command without any sandbox, then claims the sandbox denied it: the exit status lies. */
@@ -579,7 +597,7 @@ function scriptedExec(lines: (token: string, op: string) => string, code: number
   return async (_bin, args) => ({ code, stdout: lines(tokenOf(args), opOf(args)), stderr, error: null });
 }
 
-const ALLOW_PROBES = ['sandbox allows the work and private directories', 'sandbox python imports its packages', 'sandbox claude --version'];
+const ALLOW_PROBES = ['sandbox allows reading and running the work directory\'s .claude', 'sandbox allows the work and private directories', 'sandbox python imports its packages', 'sandbox claude --version'];
 const isDeny = (n: string) => n.includes('denies');
 const isProbe = (n: string) => isDeny(n) || ALLOW_PROBES.includes(n);
 
@@ -588,7 +606,7 @@ describe('three probe outcomes: expected, unexpected, and could not test', () =>
     const stub = shStub(tmp('ugas-bench-sbx-71-'), 'sandbox-exec', 'echo "sandbox-exec: sandbox_apply: Operation not permitted" >&2\nexit 71');
     const exec: typeof runTracked = (_bin, args, env, t, cwd) => runTracked(stub, args, env, t, cwd);
     const probes = (await runSandboxProbes(stubSetup(), { exec })).filter((p) => isProbe(p.name));
-    expect(probes.length).toBe(11);
+    expect(probes.length).toBe(13);
     for (const p of probes) {
       expect(p.ok, p.name).toBe(false);
       expect(p.outcome, p.name).toBe('untested');
@@ -599,7 +617,7 @@ describe('three probe outcomes: expected, unexpected, and could not test', () =>
   it('a probe that fails for another reason, or times out before starting, could not test: it fails the gate and says why', async () => {
     for (const exec of [fixedExec({ code: 1, stderr: 'cat: x: No such file or directory\n' }), fixedExec({ code: null, error: 'timed out after 30000 ms' }), fixedExec({ code: 1, stderr: 'Operation not permitted\n' }), fixedExec({ code: null, error: 'spawn /x ENOENT' })]) {
       const probes = (await runSandboxProbes(stubSetup(), { exec })).filter((p) => isProbe(p.name));
-      expect(probes.length).toBe(11);
+      expect(probes.length).toBe(13);
       for (const p of probes) {
         expect(p.ok, p.name).toBe(false);
         expect(p.outcome, p.name).toBe('untested');
