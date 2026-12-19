@@ -4,8 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { contains } from '../paths.ts';
-import { realish } from './workdir.ts';
-import { canonical, userPath, type CanonicalPath } from '../outputs.ts';
+import { namedPath, realish, type NamedPath } from './workdir.ts';
 import { basename, delimiter, dirname, isAbsolute, join, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { PythonInfo } from '../result.ts';
@@ -18,17 +17,21 @@ export const LOCK_FILE = join(REPO_ROOT, 'python', 'requirements.lock');
  * and outside every work directory. `~/Library/Caches/ugas-benchmark/python-env` on macOS,
  * `${XDG_CACHE_HOME:-~/.cache}/ugas-benchmark/python-env` elsewhere (an XDG_CACHE_HOME that is not absolute is ignored).
  */
-export function defaultEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): CanonicalPath {
-  // HOME and XDG_CACHE_HOME are resolved the way the kernel resolves them before a name is joined on: `join` would clean `..` as text.
-  const h = (): CanonicalPath => userPath('the home directory (HOME)', home);
-  if (platform === 'darwin') return join(h(), 'Library', 'Caches', 'ugas-benchmark', 'python-env') as CanonicalPath;
+export function defaultEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): NamedPath {
+  // The names are appended as typed, so the kernel resolves `..` in HOME or XDG_CACHE_HOME; the final
+  // name is kept, not followed: the builder must see a symlinked environment directory as one.
+  if (platform === 'darwin') return namedPath(typedJoin(home, 'Library', 'Caches', 'ugas-benchmark', 'python-env'));
   const xdg = from.XDG_CACHE_HOME;
-  const cache = xdg && isAbsolute(xdg) ? userPath('XDG_CACHE_HOME', xdg) : join(h(), '.cache');
-  return join(cache, 'ugas-benchmark', 'python-env') as CanonicalPath;
+  return namedPath(typedJoin(xdg && isAbsolute(xdg) ? xdg : typedJoin(home, '.cache'), 'ugas-benchmark', 'python-env'));
 }
-/** The environment directory: `UGAS_BENCH_PYTHON_ENV` in the runner's environment (never passed to the agent), else the default. */
-export function pythonEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): CanonicalPath {
-  return from.UGAS_BENCH_PYTHON_ENV ? userPath('UGAS_BENCH_PYTHON_ENV', from.UGAS_BENCH_PYTHON_ENV) : defaultEnvDir(from, platform);
+const typedJoin = (dir: string, ...names: string[]): string => [dir.replace(/[\\/]+$/, ''), ...names].join(sep);
+/**
+ * The environment directory: `UGAS_BENCH_PYTHON_ENV` in the runner's environment (never passed to the agent), else the default.
+ * The final component is the name as given (`namedPath`): the builder's ownership checks are about that
+ * name. The runner resolves it whole (`realish`) before use, so a symlink to a valid environment works.
+ */
+export function pythonEnvDir(from: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): NamedPath {
+  return from.UGAS_BENCH_PYTHON_ENV ? namedPath(from.UGAS_BENCH_PYTHON_ENV) : defaultEnvDir(from, platform, home);
 }
 /** Minor versions the lock is resolved and tested for. Others are refused. */
 export const SUPPORTED_PYTHON = ['3.12', '3.13', '3.14'] as const;
@@ -484,24 +487,7 @@ function checkFinish({ envDir, python, lockText, pins, before, options }: CheckS
  */
 export function runnerPath(path: string | undefined, forbidden: string[]): string {
   const roots = forbidden.map((d) => realish(d));
-  return (path ?? '').split(delimiter).filter((d) => {
-    if (d === '' || !isAbsolute(d)) return false;
-    const real = hostEntry(d);
-    return real !== null && !roots.some((r) => inside(real, r));
-  }).join(delimiter);
-}
-
-/**
- * A host PATH entry (absolute) resolved the way the kernel resolves it, `..` after a symlink included,
- * or null when it cannot be resolved unambiguously (a dangling symlink, a non-directory in the middle,
- * `..` after a missing directory): such an entry is dropped. A file-system error with a code is not
- * swallowed.
- */
-export function hostEntry(d: string): string | null {
-  try { return canonical(d).path; } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== undefined) throw e;
-    return null;
-  }
+  return (path ?? '').split(delimiter).filter((d) => d !== '' && isAbsolute(d) && !roots.some((r) => inside(realish(d), r))).join(delimiter);
 }
 
 /**

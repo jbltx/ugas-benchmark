@@ -1,38 +1,24 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { child, userPath, type CanonicalPath } from '../outputs.ts';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contains } from '../paths.ts';
 
 export const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
-/** The OS temp directory (TMPDIR), resolved once the way the kernel resolves it. */
-export function tempRoot(): CanonicalPath {
-  return userPath('the temp directory (TMPDIR)', tmpdir());
-}
-
-/** The home directory (HOME), resolved once the way the kernel resolves it. */
-export function homeRoot(): CanonicalPath {
-  return userPath('the home directory (HOME)', homedir());
-}
-
 /** Outside any checkout: under the OS temp directory. */
-export function defaultRunsRoot(): CanonicalPath {
-  return child(tempRoot(), 'ugas-benchmark-runs');
+export function defaultRunsRoot(): string {
+  return join(tmpdir(), 'ugas-benchmark-runs');
 }
 
-/**
- * Resolve symlinks and case of the longest existing ancestor (macOS /var is /private/var, /USERS is /Users)
- * of a path the runner built itself: absolute, with no `.` or `..` component. Anything else is refused,
- * because cleaning `..` as text would undo a symlink before it (`base/link/..` is not `base`); a path from
- * the user goes through `userPath` (`src/outputs.ts`) instead. On every path it accepts, the result is the
- * one `canonical` gives when `canonical` accepts it too.
- */
-export function realish(path: string): string {
-  if (!isAbsolute(path)) throw new Error(`realish: ${JSON.stringify(path)} is not absolute; resolve user input with userPath`);
-  if (path.split(sep).some((c) => c === '.' || c === '..')) throw new Error(`realish: ${JSON.stringify(path)} has a "." or ".." component; resolve user input with userPath`);
-  let p = resolve(path);
+const errCode = (e: unknown) => (e as NodeJS.ErrnoException).code;
+/** The codes that prove the kernel cannot reach an entry; the old `existsSync` walk took each as "not there". */
+const UNREACHABLE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES']);
+/** `name` appended to `dir` as a raw string: no lexical normalisation, so the kernel sees `..` as typed. */
+const under = (dir: string, name: string) => (dir.endsWith(sep) ? dir + name : dir + sep + name);
+
+/** The longest existing ancestor of the clean absolute path `p` resolved (symlinks, case), the rest appended as names. */
+function realTail(p: string): string {
   const tail: string[] = [];
   while (!existsSync(p)) {
     const parent = dirname(p);
@@ -41,6 +27,43 @@ export function realish(path: string): string {
     p = parent;
   }
   return join(realpathSync.native(p), ...tail);
+}
+
+/**
+ * Resolve symlinks and case of the longest existing ancestor (macOS /var is /private/var, /USERS is /Users),
+ * the rest appended as names; a relative path is taken from `cwd`. The existing part is resolved by the
+ * kernel one component at a time, `.` and `..` included, so `base/link/..` is the parent of where `link`
+ * points, never `base`. From the first component the kernel cannot reach (missing, a dangling symlink, a
+ * non-directory with more after it, a loop, no search permission), the rest is cleaned as text and resolved as above: there `..` cannot
+ * follow a symlink the kernel would take. Never throws for those shapes; any other file-system error is thrown.
+ */
+export function realish(path: string, cwd: string = process.cwd()): string {
+  const parts = path.split(sep).filter((c) => c !== '');
+  let cur = isAbsolute(path) ? sep : realpathSync.native(cwd);
+  for (let i = 0; i < parts.length; i += 1) {
+    try { cur = realpathSync.native(under(cur, parts[i]!)); } catch (e) {
+      if (!UNREACHABLE.has(errCode(e) ?? '')) throw e;
+      return realTail(resolve(cur, ...parts.slice(i)));
+    }
+  }
+  return cur;
+}
+
+/** A path whose parent directories are resolved by `realish` and whose final component is the name as given, not followed. */
+export type NamedPath = string & { readonly __named: unique symbol };
+
+/**
+ * For a check about the name the user gave, not the place it leads to (a symlinked solution root is
+ * refused, a symlinked environment directory is not ours): the parents resolved like `realish`, the
+ * final component kept as typed, not followed. A trailing separator is dropped, as `path.resolve` does.
+ * A final `.` or `..` names a directory, not an entry, so such a path is resolved whole.
+ */
+export function namedPath(path: string, cwd: string = process.cwd()): NamedPath {
+  const parts = path.split(sep).filter((c) => c !== '');
+  const last = parts[parts.length - 1];
+  if (last === undefined || last === '.' || last === '..') return realish(path, cwd) as NamedPath;
+  const parent = (isAbsolute(path) ? sep : '') + parts.slice(0, -1).join(sep);
+  return join(realish(parent === '' ? '.' : parent, cwd), last) as NamedPath;
 }
 
 export function isInside(child: string, parent: string): boolean {

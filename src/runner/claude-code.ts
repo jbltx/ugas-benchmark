@@ -30,18 +30,17 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { strictlyContains } from '../paths.ts';
 import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
 import { ensureInterruptHandlers, interruption, trackGroup, untrackGroup } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
-import { isInside, realish } from './workdir.ts';
+import { isInside, namedPath, realish } from './workdir.ts';
 import type { SandboxRecord, TokenUsage } from '../result.ts';
 import { runRoots } from './roots.ts';
 import { sandboxCommand, type SandboxSetup } from './sandbox.ts';
 import { startProxy, type ProxyOptions, type RunProxy } from './proxy.ts';
-import { envBin, hostEntry, inside, pythonEnvVars, runnerPath, type PythonEnvInfo } from './python-env.ts';
-import { userPath } from '../outputs.ts';
+import { envBin, inside, pythonEnvVars, runnerPath, type PythonEnvInfo } from './python-env.ts';
 
 export { runnerPath };
 import type { AgentDriver, AgentRunInfo, AgentRunRequest } from './types.ts';
@@ -76,13 +75,14 @@ export function resolveAgentBin(name: string, path: string | undefined, forbidde
   const roots = forbidden.map((d) => realish(d));
   const isExe = (p: string): boolean => { try { accessSync(p, constants.X_OK); return statSync(p).isFile(); } catch { return false; } };
   let found: string | null = null;
-  // Resolved the way the kernel resolves it (`userPath`), never by cleaning `..` as text.
-  if (/[\\/]/.test(name)) { const abs = userPath('--claude-bin', name); if (isExe(abs)) found = abs; else throw new Error(`${abs} is not an executable file`); }
+  // The name as given (`namedPath`): parents resolved the way the kernel does, the binary itself not followed,
+  // so a link placed in a forbidden root is refused below even when its target lies outside.
+  if (/[\\/]/.test(name)) { const abs = namedPath(name); if (isExe(abs)) found = abs; else throw new Error(`${abs} is not an executable file`); }
   else {
     for (const dir of runnerPath(path, forbidden).split(delimiter)) {
       if (dir === '') continue;
-      const real = hostEntry(dir);
-      if (real !== null && isExe(join(real, name))) { found = join(real, name); break; }
+      const at = namedPath(`${dir}${sep}${name}`);
+      if (isExe(at)) { found = at; break; }
     }
     if (found === null) throw new Error(`${name} is not on PATH (the Python environment's bin and the runs directory are not searched)`);
   }

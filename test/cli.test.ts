@@ -4,6 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { resolve } from 'node:path';
+import { gradeSolution } from '../src/grade.ts';
+import { loadUgasJsPlayer } from '../src/players/ugas-js.ts';
+import { stableStringify } from '../src/result.ts';
+import { loadTask } from '../src/task.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const grade = (...args: string[]) => spawnSync(process.execPath, ['src/cli.ts', ...args], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -195,5 +200,47 @@ describe('cli path forms', () => {
     const r = grade('poison-dot', ref, '--out', join(d, name));
     expect(r.status, r.stderr).toBe(0);
     expect(readdirSync(d)).toEqual([name]);
+  });
+});
+
+describe('cli solution root', () => {
+  // The base grader passed `path.resolve(root)` to the grader: the grade it gives is the reference here.
+  const baseGrade = async (solutionRoot: string) => {
+    const task = loadTask(join(root, 'tasks', 'poison-dot'));
+    return stableStringify(gradeSolution({ task, solutionRoot, solution: 'x', player: await loadUgasJsPlayer() }).grade);
+  };
+  const cliGrade = (arg: string) => {
+    const r = grade('poison-dot', arg, '--json');
+    return { status: r.status, grade: stableStringify(JSON.parse(r.stdout).grade), stderr: r.stderr };
+  };
+
+  it('a symlinked root fails the files stage, the same grade as before, never followed', async () => {
+    const d = tmp();
+    symlinkSync(join(root, ref), join(d, 'root'));
+    for (const arg of [join(d, 'root'), `${join(d, 'root')}/`]) {
+      const r = cliGrade(arg);
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.grade).toContain('the solution root: is a symlink; links are not followed');
+      expect(r.grade).toBe(await baseGrade(resolve(arg)));
+    }
+  });
+
+  it('a root reached through a symlinked parent is graded where it leads, the same grade as before', async () => {
+    const d = tmp();
+    symlinkSync(join(root, 'tasks', 'poison-dot'), join(d, 'task'));
+    const r = cliGrade(join(d, 'task', 'reference'));
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.grade).toBe(await baseGrade(resolve(join(d, 'task', 'reference'))));
+    expect(r.grade).toBe(await baseGrade(join(root, ref)));
+  });
+
+  it('a root with ".." after a symlinked parent names the directory the kernel reaches', async () => {
+    const d = tmp();
+    mkdirSync(join(d, 'deep'));
+    symlinkSync(join(root, 'tasks', 'poison-dot', 'scenarios'), join(d, 'deep', 'link'));
+    // Text cleaning would give d/deep/reference, which does not exist; the kernel reaches the task's reference.
+    const r = cliGrade(`${join(d, 'deep', 'link')}/../reference`);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.grade).toBe(await baseGrade(join(root, ref)));
   });
 });
