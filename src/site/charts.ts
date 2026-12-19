@@ -1,0 +1,240 @@
+// The drawings of a run page, as SVG text made at build time: the trace of one scenario (attribute
+// values, effects held, checks) and the strip of an agent's tool calls. Both use one form, lanes over
+// a shared time axis, so they read the same way. Everything is drawn here, with no script: the page's
+// script only adds a playhead on top. Every name drawn is untrusted and goes through `esc`; colours and
+// sizes come from classes in the style sheet, never from a value in a record.
+import type { Timeline, ToolCategory, ToolEvent, TurnEvent } from '../timeline.ts';
+import { fmtValue, shortName, type ScenarioView } from './behaviour.ts';
+
+export function esc(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/** Drawing width in user units; the drawing scales to its container. */
+const W = 720;
+const X0 = 8;
+const X1 = W - 8;
+/** A coordinate with at most two decimals, so the same input always gives the same text. */
+const n = (v: number): string => String(Math.round(v * 100) / 100);
+/** A rough text width at the label size, to keep labels from overlapping. */
+const textWidth = (s: string): number => Array.from(s).length * 6.6 + 6;
+
+/** Tick values from 0 to `max`: a step of 1, 2 or 5 times a power of ten, at most eight ticks. */
+export function ticks(max: number): number[] {
+  if (!(max > 0)) return [0];
+  const raw = max / 7;
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((m) => m * pow).find((s) => s >= raw)!;
+  const out: number[] = [];
+  for (let i = 0; i * step <= max * (1 + 1e-9) && out.length < 12; i += 1) out.push(Number((i * step).toPrecision(12)));
+  return out;
+}
+
+/** Labels placed left to right in as few rows as fit, at most `maxRows`; `row` is -1 for one that found no room. */
+function placeRows<T extends { x: number; w: number }>(items: T[], maxRows: number): Array<T & { row: number }> {
+  const end: number[] = [];
+  return items.map((it) => {
+    let row = end.findIndex((e) => e <= it.x);
+    if (row === -1 && end.length < maxRows) { row = end.length; end.push(0); }
+    if (row !== -1) end[row] = it.x + it.w;
+    return { ...it, row };
+  });
+}
+
+function axis(y: number, max: number, x: (t: number) => number, unit: string): string {
+  const ts = ticks(max);
+  return `<line class="axis" x1="${X0}" x2="${X1}" y1="${n(y)}" y2="${n(y)}"/>${ts.map((t, i) => `<line class="axis" x1="${n(x(t))}" x2="${n(x(t))}" y1="${n(y)}" y2="${n(y + 4)}"/><text class="tick" x="${n(x(t))}" y="${n(y + 16)}" text-anchor="${i === 0 ? 'start' : x(t) > X1 - 20 ? 'end' : 'middle'}">${esc(fmtValue(t))}${i === ts.length - 1 ? esc(unit) : ''}</text>`).join('')}`;
+}
+
+/**
+ * One scenario as lanes over time: what the scenario did, each charted attribute as a step line with the
+ * values the checks expect, each effect, ability and tag as bars while it is held, and the checks at the
+ * times they are made. A circle is a check that passed, a cross one that failed.
+ */
+export function scenarioChart(view: ScenarioView, label: string): string {
+  const D = view.duration > 0 ? view.duration : 1;
+  const x = (t: number) => X0 + (Math.min(Math.max(t, 0), D) / D) * (X1 - X0);
+  const parts: string[] = [];
+  const guides: number[] = [];
+  let y = 4;
+
+  if (view.steps.length > 0) {
+    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">Scenario steps</text>`);
+    y += 16;
+    const placed = placeRows(view.steps.map((s) => ({ ...s, x: x(s.t), w: textWidth(s.label) + 8 })), 4);
+    const rows = Math.max(1, ...placed.map((p) => p.row + 1));
+    for (const p of placed) {
+      guides.push(p.x);
+      if (p.row === -1) continue;
+      // A label that would run off the right edge is anchored at its end instead.
+      const flip = p.x + p.w > X1;
+      parts.push(`<path class="step-mark" d="M${n(p.x - 4)} ${n(y + p.row * 16 + 2)}h8l-4 7z"/><text class="step-label" x="${n(flip ? p.x - 7 : p.x + 7)}" y="${n(y + p.row * 16 + 10)}"${flip ? ' text-anchor="end"' : ''}>${esc(p.label)}</text>`);
+    }
+    y += rows * 16 + 4;
+  }
+  const top = y;
+
+  for (const c of view.controllers) {
+    if (c.id !== '') { parts.push(`<text class="lane-group" x="${X0}" y="${n(y + 12)}">${esc(shortName(c.id))}</text>`); y += 18; }
+    for (const a of c.attributes) {
+      const H = 34;
+      const span = a.max - a.min;
+      const yv = (v: number) => (span === 0 ? y + 16 + H / 2 : y + 16 + 3 + (1 - (v - a.min) / span) * (H - 6));
+      const range = a.first === a.last ? fmtValue(a.first) : `${fmtValue(a.first)} → ${fmtValue(a.last)}`;
+      parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${esc(shortName(a.name))}</text><text class="lane-value" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(range)}</text>`);
+      parts.push(`<rect class="lane-bg" x="${X0}" y="${n(y + 16)}" width="${X1 - X0}" height="${H}"/>`);
+      let d = '';
+      a.points.forEach((p, i) => { d += i === 0 ? `M${n(x(p.t))} ${n(yv(p.v))}` : `H${n(x(p.t))}V${n(yv(p.v))}`; });
+      d += `H${n(x(D))}`;
+      parts.push(`<path class="line" d="${d}"/><circle class="line-end" cx="${n(x(D))}" cy="${n(yv(a.last))}" r="3"/>`);
+      for (const e of a.expected) {
+        const [cx, cy] = [x(e.t), yv(e.v)];
+        const title = `<title>${esc(`Check ${e.index + 1} expects ${shortName(a.name)} = ${fmtValue(e.v)} at ${fmtValue(e.t)} s: ${e.pass ? 'pass' : 'fail'}`)}</title>`;
+        parts.push(e.pass
+          ? `<circle class="chk chk-pass" cx="${n(cx)}" cy="${n(cy)}" r="4.5">${title}</circle>`
+          : `<g class="chk chk-fail">${title}<circle class="chk-ring" cx="${n(cx)}" cy="${n(cy)}" r="6.5"/><path d="M${n(cx - 4)} ${n(cy - 4)}l8 8M${n(cx + 4)} ${n(cy - 4)}l-8 8"/></g>`);
+      }
+      y += 16 + H + 6;
+    }
+    for (const l of c.spans) {
+      const kind = l.kind === 'effect' ? 'effect' : l.kind === 'ability' ? 'ability' : 'tag';
+      const most = Math.max(0, ...l.spans.map((s) => s.n));
+      parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${esc(shortName(l.name))}</text><text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${kind}${most > 1 ? `, up to ×${esc(fmtValue(most))}` : ''}</text>`);
+      for (const s of l.spans) {
+        const w = Math.max(2, x(s.to) - x(s.from));
+        parts.push(`<rect class="span span-${kind}" x="${n(x(s.from))}" y="${n(y + 16)}" width="${n(w)}" height="8" rx="2"><title>${esc(`${shortName(l.name)}${s.n > 1 ? ` ×${fmtValue(s.n)}` : ''}: ${fmtValue(s.from)} s to ${fmtValue(s.to)} s`)}</title></rect>`);
+        if (s.n > 1 && w > 22) parts.push(`<text class="span-n" x="${n(x(s.from) + 4)}" y="${n(y + 23.5)}">×${esc(fmtValue(s.n))}</text>`);
+      }
+      for (const t of l.executed) parts.push(`<line class="exec" x1="${n(x(t))}" x2="${n(x(t))}" y1="${n(y + 13)}" y2="${n(y + 27)}"/>`);
+      for (const t of l.rejected) parts.push(`<path class="rejected" d="M${n(x(t) - 3)} ${n(y + 17)}l6 6M${n(x(t) + 3)} ${n(y + 17)}l-6 6"><title>${esc(`rejected at ${fmtValue(t)} s`)}</title></path>`);
+      y += 32;
+    }
+  }
+
+  const timed = view.checks.filter((c) => c.t !== null);
+  const untimed = view.checks.filter((c) => c.t === null);
+  if (view.checks.length > 0) {
+    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">Checks</text>`);
+    if (untimed.length > 0) parts.push(`<text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(`not tied to a time: ${untimed.map((c) => `${c.index + 1} ${c.pass ? '✓' : '✗'}`).join('  ')}`.slice(0, 90))}</text>`);
+    y += 16;
+    const placed = placeRows(timed.map((c) => ({ ...c, x: x(c.t!) - 9, w: 24 })), 4);
+    const rows = Math.max(1, ...placed.map((p) => p.row + 1));
+    for (const p of placed) {
+      if (p.row === -1) continue;
+      const cx = Math.min(Math.max(p.x + 9, X0 + 9), X1 - 9);
+      parts.push(`<g class="flag flag-${p.pass ? 'pass' : 'fail'}"><title>${esc(`Check ${p.index + 1} (${p.kind}) at ${fmtValue(p.t!)} s: ${p.pass ? 'pass' : 'fail'}`)}</title><rect x="${n(cx - 10)}" y="${n(y + p.row * 18)}" width="20" height="15" rx="3"/><text x="${n(cx)}" y="${n(y + p.row * 18 + 11.5)}" text-anchor="middle">${p.pass ? '✓' : '✗'}${p.index + 1}</text></g>`);
+    }
+    const hidden = placed.filter((p) => p.row === -1).length;
+    y += rows * 18 + 2;
+    if (hidden > 0) { parts.push(`<text class="lane-kind" x="${X0}" y="${n(y + 10)}">${hidden} more checks at times already full; the table lists them</text>`); y += 14; }
+  }
+  const bottom = y + 2;
+  const guideLines = [...new Set(guides.map((g) => n(g)))].map((g) => `<line class="guide" x1="${g}" x2="${g}" y1="${n(top)}" y2="${n(bottom)}"/>`).join('');
+  const height = bottom + 24;
+  return `<svg class="trace" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}" data-x0="${X0}" data-x1="${X1}" data-max="${esc(String(D))}" data-top="${n(top)}" data-bottom="${n(bottom)}">${guideLines}${parts.join('')}${axis(bottom, D, x, ' s')}</svg>`;
+}
+
+/** Where the scenario placed its controllers, seen from above (x to the right, y up). Null when it places fewer than two. */
+export function placementMap(view: ScenarioView): string | null {
+  const ps = view.placed;
+  if (ps.length < 2) return null;
+  const S = 150;
+  const pad = 26;
+  const [minX, maxX, minY, maxY] = [Math.min(...ps.map((p) => p.x)), Math.max(...ps.map((p) => p.x)), Math.min(...ps.map((p) => p.y)), Math.max(...ps.map((p) => p.y))];
+  const extent = Math.max(maxX - minX, maxY - minY, 1e-9);
+  const k = (S - 2 * pad) / extent;
+  const px = (v: number) => pad + (v - minX) * k + ((S - 2 * pad) - (maxX - minX) * k) / 2;
+  const py = (v: number) => S - pad - (v - minY) * k - ((S - 2 * pad) - (maxY - minY) * k) / 2;
+  const teams = [...new Set(ps.map((p) => p.team))];
+  const dots = ps.map((p) => {
+    const shape = teams.indexOf(p.team) % 2 === 0
+      ? `<circle class="actor actor-a" cx="${n(px(p.x))}" cy="${n(py(p.y))}" r="5"/>`
+      : `<rect class="actor actor-b" x="${n(px(p.x) - 4.5)}" y="${n(py(p.y) - 4.5)}" width="9" height="9"/>`;
+    return `${shape}<text class="actor-name" x="${n(px(p.x))}" y="${n(py(p.y) - 9)}" text-anchor="middle">${esc(shortName(p.id))}</text>`;
+  }).join('');
+  const unit = ticks(extent)[1] ?? extent;
+  return `<svg class="placement" viewBox="0 0 ${S} ${S}" role="img" aria-label="Where the scenario places its controllers, seen from above"><rect class="lane-bg" x="1" y="1" width="${S - 2}" height="${S - 2}" rx="4"/>${dots}<line class="axis" x1="10" x2="${n(10 + unit * k)}" y1="${S - 8}" y2="${S - 8}"/><text class="tick" x="${n(14 + unit * k)}" y="${S - 5}">${esc(fmtValue(unit))}</text></svg>`;
+}
+
+export const CATEGORY_LABEL: Record<ToolCategory, string> = { write: 'Write and edit files', run: 'Run commands', read: 'Read and search', learn: 'Skills and web', other: 'Other tools' };
+const CATEGORY_ORDER: ToolCategory[] = ['write', 'run', 'read', 'learn', 'other'];
+
+/** Seconds from a millisecond offset, one decimal. */
+export const fmtMs = (ms: number | null): string => (ms === null ? '' : `${(ms / 1000).toFixed(1)} s`);
+/** A token count in thousands above a thousand. */
+export const fmtK = (v: number): string => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : String(v));
+
+/** What one tool call was, in words, for a tooltip or a list. */
+export function toolSummary(e: ToolEvent): string {
+  const what = e.path !== null ? ` ${e.path}` : e.outside ? ' (a path outside the work directory)' : '';
+  const status = e.status === 'ok' ? 'worked' : e.status === 'error' ? 'failed' : e.status === 'denied' ? 'denied' : 'no result';
+  return `${e.tool}${what}: ${status}${e.duration_ms === null ? '' : `, ${fmtMs(e.duration_ms)}`}`;
+}
+
+/**
+ * The run's tool calls as marks on lanes, one lane a kind of tool, over the transcript's own times (or
+ * over the order of events when it carries none). Each mark links to its step in the list below.
+ */
+export function timelineStrip(tl: Timeline): string {
+  const tools = tl.events.filter((e): e is ToolEvent => e.kind === 'tool');
+  const turns = tl.events.filter((e): e is TurnEvent => e.kind === 'turn');
+  const byTime = tl.clock === 'transcript' && tl.duration_ms !== null && tl.duration_ms > 0;
+  const D = byTime ? tl.duration_ms! / 1000 : Math.max(1, tl.events.length - 1);
+  const pos = new Map(tl.events.map((e, i) => [e, byTime ? (e.t_ms ?? 0) / 1000 : i]));
+  const x = (t: number) => X0 + (Math.min(Math.max(t, 0), D) / D) * (X1 - X0);
+  const parts: string[] = [];
+  let y = 4;
+
+  const context = turns.filter((t) => t.context_tokens !== null);
+  if (context.length >= 2) {
+    const vs = context.map((t) => t.context_tokens!);
+    const [min, max] = [Math.min(...vs), Math.max(...vs)];
+    const H = 30;
+    const yv = (v: number) => (max === min ? y + 16 + H / 2 : y + 16 + 3 + (1 - (v - min) / (max - min)) * (H - 6));
+    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">Context given to the model, in tokens</text><text class="lane-value" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(`${fmtK(vs[0])} → ${fmtK(vs[vs.length - 1])}`)}</text><rect class="lane-bg" x="${X0}" y="${n(y + 16)}" width="${X1 - X0}" height="${H}"/>`);
+    let d = '';
+    context.forEach((t, i) => { d += i === 0 ? `M${n(x(pos.get(t)!))} ${n(yv(t.context_tokens!))}` : `H${n(x(pos.get(t)!))}V${n(yv(t.context_tokens!))}`; });
+    parts.push(`<path class="line line-quiet" d="${d}H${n(x(D))}"/>`);
+    for (const t of context) parts.push(`<circle class="turn-dot" cx="${n(x(pos.get(t)!))}" cy="${n(yv(t.context_tokens!))}" r="2"><title>${esc(`Response ${t.turn}: ${t.context_tokens} tokens of context`)}</title></circle>`);
+    y += 16 + H + 8;
+  }
+
+  let step = 0;
+  const stepOf = new Map<ToolEvent, number>(tools.map((e) => [e, (step += 1)]));
+  for (const cat of CATEGORY_ORDER) {
+    const mine = tools.filter((e) => e.category === cat);
+    if (mine.length === 0) continue;
+    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${CATEGORY_LABEL[cat]}</text><text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${mine.length} ${mine.length === 1 ? 'call' : 'calls'}</text><line class="rail" x1="${X0}" x2="${X1}" y1="${n(y + 23)}" y2="${n(y + 23)}"/>`);
+    for (const e of mine) {
+      const at = pos.get(e)!;
+      const x0 = x(at);
+      const w = byTime && e.duration_ms !== null ? Math.max(4, x(at + e.duration_ms / 1000) - x0) : 4;
+      const bad = e.status === 'error' || e.status === 'denied';
+      parts.push(`<a href="#step-${stepOf.get(e)}" class="mark-link"><title>${esc(`Step ${stepOf.get(e)}. ${toolSummary(e)}`)}</title><rect class="hit" x="${n(x0 - 3)}" y="${n(y + 14)}" width="${n(w + 6)}" height="18"/><rect class="mark mark-${cat} is-${e.status}${e.preview !== null ? ' has-preview' : ''}" x="${n(x0)}" y="${n(y + 17)}" width="${n(w)}" height="12" rx="2"/>${bad ? `<path class="bad bad-${e.status}" d="M${n(x0 + w / 2 - 3)} ${n(y + 32)}l6 6M${n(x0 + w / 2 + 3)} ${n(y + 32)}l-6 6"/>` : ''}</a>`);
+    }
+    y += mine.some((e) => e.status === 'error' || e.status === 'denied') ? 44 : 36;
+  }
+  const bottom = y;
+  const end = tl.events.find((e) => e.kind === 'end');
+  const endMark = end === undefined ? '' : `<line class="end-line" x1="${n(x(pos.get(end)!))}" x2="${n(x(pos.get(end)!))}" y1="2" y2="${n(bottom)}"><title>${esc(`End: ${end.outcome}`)}</title></line>`;
+  const height = bottom + 24;
+  const label = `The agent's ${tools.length} tool calls ${byTime ? `over ${fmtMs(tl.duration_ms)}` : 'in order'}`;
+  return `<svg class="trace strip" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}">${endMark}${parts.join('')}${byTime ? axis(bottom, D, x, ' s') : `<line class="axis" x1="${X0}" x2="${X1}" y1="${n(bottom)}" y2="${n(bottom)}"/><text class="tick" x="${X0}" y="${n(bottom + 16)}">in order: the transcript carries no times</text>`}</svg>`;
+}
+
+/**
+ * YAML as HTML with three classes of span: `k` a key, `c` a comment, `v` a plain number, true, false or
+ * null. A light reading, line by line, that never has to be right: every piece of the text goes through
+ * `esc` whatever it is taken for, and the only tags are the spans written here.
+ */
+export function yamlHtml(text: string): string {
+  return text.split('\n').map((line) => {
+    if (/^\s*#/.test(line)) return `<span class="c">${esc(line)}</span>`;
+    const m = /^(\s*(?:-\s+)*)([A-Za-z0-9_$.<>-][^:#'"]*?)(:)(\s.*|)$/.exec(line);
+    const [head, rest] = m === null ? ['', line] : [`${esc(m[1])}<span class="k">${esc(m[2])}</span>${m[3]}`, m[4]];
+    const c = /^((?:[^'"#]|'[^']*'|"[^"]*")*?)(\s#.*)$/.exec(rest);
+    const [body, comment] = c === null ? [rest, ''] : [c[1], `<span class="c">${esc(c[2])}</span>`];
+    const v = /^(\s*(?:-\s+)*)(-?\d+(?:\.\d+)?|true|false|null|~)(\s*)$/.exec(body);
+    return `${head}${v === null ? esc(body) : `${esc(v[1])}<span class="v">${esc(v[2])}</span>${esc(v[3])}`}${comment}`;
+  }).join('\n');
+}

@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -7,12 +8,15 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { loadUgasJsPlayer } from '../src/players/ugas-js.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../src/result.ts';
 import { FakeDriver } from '../src/runner/fake.ts';
-import { runOne } from '../src/runner/run.ts';
+import { runnerFailureReasons, runOne } from '../src/runner/run.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
 import { configId, configKey, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
-import { builtinsCell, indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
+import { MAX_CHART_ATTRIBUTES, MAX_CHART_STEPS, scenarioView } from '../src/site/behaviour.ts';
+import { scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
+import { builtinsCell, CONTENT_POLICY, indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
+import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
 import { MAX_DEPTH, readDirBounded } from '../src/grader/tree.ts';
@@ -99,7 +103,7 @@ describe('publishable build', () => {
     const index = readFileSync(join(out, 'index.html'), 'utf8');
     expect(index).not.toContain('Preview');
     expect(index).toContain(PASS_RATE_RULE);
-    expect(index).toContain('<td>1 / 2, 50%</td><td>1</td><td>1</td>');
+    expect(index).toContain('<td data-label="Pass rate"><span class="big">50%</span><span class="sub">1 / 2 passed</span></td><td data-label="Unsupported">1</td><td data-label="Runner failures">1<span class="sub">grader found: 1 pass</span></td>');
     expect(index).toContain('<strong>mixed</strong>');
     expect(index).toContain('$0.1250');
     const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'));
@@ -108,7 +112,7 @@ describe('publishable build', () => {
     const pages = files(out).filter((f) => f.startsWith('runs/'));
     expect(pages).toHaveLength(5);
     const all = allText(out);
-    for (const s of ['Runner failure', 'Unsupported', 'refused hosts: example.org:443', 'interrupted', 'network: proxied', 'Replay: not available yet', 'name: A']) expect(all).toContain(s);
+    for (const s of ['Runner failure', 'Unsupported', 'refused hosts: example.org:443', 'interrupted', 'network: proxied', 'Replay: not available yet', '<span class="k">name</span>: A']) expect(all).toContain(s);
   });
 });
 
@@ -258,9 +262,10 @@ describe('untrusted content', () => {
     const res = results([r], { 'fireball/entities/x.yaml': `<script>alert(1)</script>\n${'z'.repeat(MAX_EMBED_FILE + 10)}`, '../escape.yaml': 'no' });
     const out = build(res);
     for (const f of files(out)) {
-      expect(f).toMatch(/^(\.ugas-benchmark-site|style\.css|data\.json|index\.html|(runs|tasks)\/_?[a-z0-9-]+\.html)$/);
+      expect(f).toMatch(/^(\.ugas-benchmark-site|style\.css|site\.js|data\.json|index\.html|(runs|tasks)\/_?[a-z0-9-]+\.html)$/);
       if (!f.endsWith('.html')) continue;
-      const html = readFileSync(join(out, f), 'utf8');
+      // The one script tag a page holds is the site's own file, written by the builder.
+      const html = readFileSync(join(out, f), 'utf8').replace(/<script src="(\.\.\/)?site\.js" defer><\/script>\n/, '');
       expect(html).not.toMatch(/<script|<img|onerror=alert\(1\)>/);
     }
     const all = allText(out);
@@ -637,7 +642,7 @@ describe('output names', () => {
     const out = build(res);
     const pages = files(out).filter((f) => f.startsWith('runs/'));
     expect(pages).toHaveLength(2);
-    expect(new Set(pages.map((p) => readFileSync(join(out, p), 'utf8').match(/Run b\/(a+\d+)\/1/)![1]))).toEqual(new Set(pair));
+    expect(new Set(pages.map((p) => readFileSync(join(out, p), 'utf8').match(/Run <code>b\/(a+\d+)\/1<\/code>/)![1]))).toEqual(new Set(pair));
     const index = readFileSync(join(out, 'index.html'), 'utf8');
     for (const p of pages) expect(index).toContain(`href="${p}"`);
   });
@@ -674,7 +679,9 @@ describe('page caps', () => {
     s.checks = [...Array.from({ length: 5 }, (_, i) => ({ ...pass, check: `ok-${i}` })), { ...pass, check: 'the-failing-one', pass: false }];
     r.grade.pass = false;
     const out = build(results([r]), { preview: true, limits: { pageChecks: 3 } });
-    const html = runPageOf(out);
+    const page = runPageOf(out);
+    // The cap is on the checks table; the chart above it places its own bounded number of checks.
+    const html = page.slice(page.indexOf('<table class="plain checks">'));
     expect(html).toContain('the-failing-one');
     expect(html.indexOf('the-failing-one')).toBeLessThan(html.indexOf('ok-0'));
     expect(html).not.toContain('ok-2');
@@ -805,7 +812,7 @@ describe('memory per run', () => {
     const mine = reachable(s);
     for (const o of reachable(r)) if (typeof o === 'object') expect(mine.has(o)).toBe(false);
     for (const v of [s.task, s.config, ...s.flags, ...s.provenance.flatMap((p) => p ?? [])]) expect([...v].length).toBeLessThan(MAX_SUMMARY_TEXT + 200);
-    expect(Object.keys(s).sort()).toEqual(['brief_sha256', 'checks', 'config', 'config_id', 'cost_usd', 'flags', 'outcome', 'provenance', 'rel', 'scenarios', 'slug', 'task', 'token_breakdown', 'tokens', 'wall_time_s']);
+    expect(Object.keys(s).sort()).toEqual(['brief_sha256', 'checks', 'config', 'config_id', 'cost_usd', 'flags', 'graded', 'outcome', 'provenance', 'rel', 'scenarios', 'slug', 'task', 'token_breakdown', 'tokens', 'wall_time_s']);
     expect(summarise('b/x/1', 'x', { ...r, task: `${r.task}2` }).task).not.toBe(s.task);
   });
 
@@ -1200,5 +1207,267 @@ describe('identities never collide and never split', () => {
       expect(render(shuffled)).toBe(want);
     }
     expect(render([...runs].reverse())).toBe(want);
+  });
+});
+
+const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+const BAD = '<img src=x onerror=alert(1)>';
+const htmlPages = (out: string) => files(out).filter((f) => f.endsWith('.html')).map((f) => [f, readFileSync(join(out, f), 'utf8')] as const);
+/** A page without the one script tag the builder writes, to look for any other. */
+const noOwnScript = (html: string) => html.replace(/<script src="(\.\.\/)?site\.js" defer><\/script>\n/, '');
+
+/** A valid timeline: two model responses, a read, a denied command, two writes of one file, the end. Every free string is hostile. */
+function timeline(finalText = 'name: A\n'): Timeline {
+  const preview = (text: string) => ({ path: 'ugas/fireball/entities/a.yaml', bytes: Buffer.byteLength(text), lines: 1, sha256: sha(text), text, cut: false, scrubbed: false });
+  const tool = (o: Partial<ToolEvent>): ToolEvent => ({ kind: 'tool', turn: 1, t_ms: 100, tool: 'Read', category: 'read', path: null, outside: false, detail: null, status: 'ok', duration_ms: 5, preview: null, preview_cut: false, ...o });
+  return {
+    format: TIMELINE_FORMAT, clock: 'transcript', duration_ms: 5000,
+    counts: { lines: 9, unreadable_lines: 0, turns: 2, tool_calls: 4, errors: 0, denials: 1, writes: 2 },
+    cut: { events: 0, previews: 0, redacted: 0 },
+    events: [
+      { kind: 'turn', turn: 1, t_ms: 50, context_tokens: 1200, text_chars: 0, thinking: false },
+      tool({ path: `notes/${BAD}.md` }),
+      tool({ t_ms: 900, tool: 'Bash', category: 'run', detail: `echo "${BAD}" </code><script>alert(1)</script>`, status: 'denied' }),
+      { kind: 'turn', turn: 2, t_ms: 1500, context_tokens: 2400, text_chars: 12, thinking: true },
+      tool({ turn: 2, t_ms: 2000, tool: 'Write', category: 'write', path: 'ugas/fireball/entities/a.yaml', preview: 0, duration_ms: 400 }),
+      tool({ turn: 2, t_ms: 3000, tool: 'Edit', category: 'write', path: 'ugas/fireball/entities/a.yaml', preview: 1 }),
+      { kind: 'end', t_ms: 5000, outcome: 'success', turns: 3 },
+    ],
+    previews: [preview(`name: "</code></pre>${BAD}"\n`), preview(finalText)],
+  };
+}
+/** Put `text` as the timeline of run `n` of the results made by `results`. */
+const putTimeline = (root: string, text: string, n = 1) => writeFileSync(join(root, 'b', 'fireball', String(n), TIMELINE_FILE), text);
+const runHtml = (out: string) => readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
+
+describe('run timeline', () => {
+  it('shows each step in order and the file each write left, with every string escaped', () => {
+    expect(timelineProblem(timeline())).toBeNull();
+    const res = results([good()]);
+    putTimeline(res, stableStringify(timeline()));
+    const html = runHtml(build(res));
+    for (const s of ['id="step-1"', 'id="step-4"', '4 tool calls in 2 model responses over 5.0 s: 2 file writes, 0 failed calls, 1 denied call.', 'denied: the run did not allow it', 'took 0.4 s', 'End: success', '<svg class="trace strip"', 'href="#step-3"']) expect(html).toContain(s);
+    expect(html).not.toContain('id="step-5"');
+    // The second write left the bytes of the archived file; the first did not.
+    expect(html.match(/the same as the final file/g)).toHaveLength(1);
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(noOwnScript(html)).not.toMatch(/<script|<img|<\/code><\/pre>&lt;|onerror=alert\(1\)>/);
+    // A step links only to a step of the same page.
+    for (const m of html.matchAll(/<a href="([^"]*)" class="mark-link"/g)) expect(m[1]).toMatch(/^#step-\d+$/);
+  });
+
+  it('never changes a number: the index and the data are the same with a timeline, without one and with a bad one', () => {
+    const recs = [good(), failed(good('fake-b'))];
+    const plain = build(results(recs));
+    const expectSame = (out: string) => { for (const f of ['index.html', 'data.json']) expect(readFileSync(join(out, f)).equals(readFileSync(join(plain, f))), f).toBe(true); };
+    expect(runHtml(plain)).toContain('No timeline for this run. The run has no timeline file');
+    const cases: Array<[string, (root: string) => void, RegExp, Partial<SiteLimits>?]> = [
+      ['valid', (root) => putTimeline(root, stableStringify(timeline())), /id="step-1"/],
+      ['not JSON', (root) => putTimeline(root, '{"format":'), /No timeline for this run\. timeline\.json is not UTF-8 JSON text, not shown\./],
+      ['not UTF-8', (root) => writeFileSync(join(root, 'b', 'fireball', '1', TIMELINE_FILE), Buffer.from([0x7b, 0xff, 0x7d])), /is not UTF-8 JSON text/],
+      ['nested too deep', (root) => putTimeline(root, `${'['.repeat(200_000)}${']'.repeat(200_000)}`), /is not UTF-8 JSON text|not a valid timeline/],
+      ['another format', (root) => putTimeline(root, stableStringify({ ...timeline(), format: 'x' })), /No timeline for this run\. timeline\.json is not a valid timeline, not shown: does not fit the timeline schema/],
+      ['an absolute path', (root) => { const t = timeline(); t.previews[0].path = '/etc/passwd'; putTimeline(root, stableStringify(t)); }, /not a valid timeline/],
+      ['a preview that is not there', (root) => { const t = timeline(); t.previews.pop(); putTimeline(root, stableStringify(t)); }, /an event names a preview that is not there/],
+      ['over the size limit', (root) => putTimeline(root, stableStringify(timeline())), /timeline\.json is \d+ bytes, more than 100 \(limit MAX_TIMELINE_BYTES\), not shown\./, { timelineBytes: 100 }],
+      ['a directory', (root) => mkdirSync(join(root, 'b', 'fireball', '1', TIMELINE_FILE)), /timeline\.json is a directory, not shown\./],
+      ['a symlink', (root) => { const t = join(tmp('ugas-site-tl-'), 't.json'); writeFileSync(t, stableStringify(timeline())); symlinkSync(t, join(root, 'b', 'fireball', '1', TIMELINE_FILE)); }, /timeline\.json is a symlink, not shown\./],
+    ];
+    for (const [name, put, shown, limits] of cases) {
+      const res = results(recs);
+      put(res);
+      const out = build(res, { limits });
+      expectSame(out);
+      expect(runHtml(out), name).toMatch(shown);
+      if (name !== 'valid') expect(runHtml(out), name).not.toContain('id="step-1"');
+    }
+    expect(MAX_TIMELINE_BYTES).toBeGreaterThan(100);
+  });
+
+  it('a timeline that cannot be opened is a note with the code, never a refusal', () => {
+    const res = results([good()]);
+    putTimeline(res, stableStringify(timeline()));
+    const failing: Partial<SiteIo> = { open: (p, f) => { if (p.endsWith(TIMELINE_FILE)) throw Object.assign(new Error('x'), { code: 'EACCES' }); return openSync(p, f); } };
+    expect(runHtml(build(res, { io: failing }))).toContain('No timeline for this run. timeline.json cannot be read (EACCES).');
+  });
+
+  it('says what a timeline left out, and draws steps in order when it carries no times', () => {
+    const t = timeline();
+    t.clock = 'sequence';
+    t.duration_ms = null;
+    for (const e of t.events) e.t_ms = null;
+    t.cut = { events: 7, previews: 2, redacted: 1 };
+    t.counts.unreadable_lines = 3;
+    (t.events[5] as ToolEvent).preview = null;
+    (t.events[5] as ToolEvent).preview_cut = true;
+    t.previews.pop();
+    expect(timelineProblem(t)).toBeNull();
+    const res = results([good()]);
+    putTimeline(res, stableStringify(t));
+    const html = runHtml(build(res));
+    for (const s of ['7 later events are not kept (limit MAX_TIMELINE_EVENTS)', '2 file previews are not kept', '1 strings are not shown because they looked like a credential', '3 transcript lines could not be read', 'in order: the transcript carries no times', 'The file after this step is not kept in the timeline', 'so steps are in order only']) expect(html).toContain(s);
+    expect(timelineStrip(t)).toBe(timelineStrip(JSON.parse(JSON.stringify(t))));
+    expect(timelineStrip(t)).not.toMatch(/NaN|Infinity|undefined/);
+  });
+
+  it('gives the same bytes for the same timeline from two places', () => {
+    const [a, b] = [0, 1].map(() => { const res = results([good()]); putTimeline(res, stableStringify(timeline())); return build(res); });
+    for (const f of files(a)) expect(readFileSync(join(b, f)).equals(readFileSync(join(a, f))), f).toBe(true);
+  });
+});
+
+describe('behaviour chart', () => {
+  it('draws each scenario from its state frames, with a values table the script reads', () => {
+    const html = runHtml(build(results([good()])));
+    const n = base.grade.scenarios.length;
+    expect(n).toBeGreaterThan(0);
+    expect(html.match(/<svg class="trace" /g)).toHaveLength(n);
+    expect(html.match(/<table class="plain checks">/g)).toHaveLength(n);
+    for (const s of ['class="line"', 'data-max="', 'Values at each change', '<tr data-t="0">', 'class="flag flag-pass"']) expect(html).toContain(s);
+    expect(html).not.toMatch(/NaN|Infinity|undefined/);
+  });
+
+  it('escapes every name a record holds, and says what it does not chart', () => {
+    const r = good();
+    const s = r.grade.scenarios[0] as unknown as { states: Array<{ controllers: Record<string, { current: Record<string, number>; effects: string[]; tags: Record<string, number> }> }>; events: Array<Record<string, unknown>>; replay: { scenario: { title?: string; timeline: Array<Record<string, unknown>> } } };
+    s.states.forEach((f, i) => {
+      for (const c of Object.values(f.controllers)) {
+        c.current[BAD] = i;
+        for (let k = 0; k < MAX_CHART_ATTRIBUTES + 3; k += 1) c.current[`extra-${k}`] = i * (k + 1);
+        c.effects.push('<script>alert(1)</script>');
+        c.tags['"><svg onload=alert(1)>'] = 1;
+      }
+    });
+    s.events.push({ at: 0, controller: '', effect: '</title><script>alert(2)</script>', event: 'rejected' });
+    s.replay.scenario.title = `</p>${BAD}`;
+    s.replay.scenario.timeline.push({ at: 0, apply: '<b>bold</b>' });
+    const html = noOwnScript(runHtml(build(results([r]))));
+    expect(html).not.toMatch(/<script|<img|<b>|<svg onload|onerror=alert\(1\)>/);
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(html).toMatch(/\d+ more attributes change and are not charted \(limit MAX_CHART_ATTRIBUTES\)/);
+  });
+
+  it('never throws on a scenario that is not what the runtime writes, and bounds what it places', () => {
+    const odd: unknown[] = [
+      { scenario: 'x', status: 'graded', pass: true, checks: [], states: 'no', events: 7, replay: null },
+      { scenario: 'x', status: 'graded', pass: true, checks: [], states: [null, 3, { at: 'soon' }, { at: Number.MAX_VALUE, controllers: { a: { current: { h: Number.MAX_VALUE }, base: 4, effects: [3, null], tags: 'x', abilities: {} } } }, { at: -1, controllers: [] }], events: [null, { at: {}, event: 'applied' }], replay: { scenario: { duration: -5, timeline: [null, { at: 1e400 }], expect: 'no', pack: { controllers: [null, { id: 3, position: ['a'] }] } } } },
+    ];
+    for (const s of odd) {
+      const view = scenarioView(s as never);
+      expect(scenarioChart(view, 'x')).not.toMatch(/NaN|Infinity|undefined/);
+    }
+    const many = { scenario: 'x', status: 'graded', pass: true, checks: Array.from({ length: 500 }, (_, i) => ({ index: i, check: 'state', pass: i % 2 === 0, expected: null, observed: null, diffs: [] })), states: [], events: [], replay: { scenario: { duration: 5, timeline: Array.from({ length: 500 }, (_, i) => ({ at: i / 100, apply: `e${i}` })), expect: Array.from({ length: 500 }, (_, i) => ({ check: 'state', at: i / 100 })) } } };
+    const view = scenarioView(many as never);
+    expect(view.checks.length).toBeLessThanOrEqual(MAX_CHART_STEPS);
+    expect(view.steps.length).toBeLessThanOrEqual(MAX_CHART_STEPS);
+    expect(view.notes.join(' ')).toMatch(/the chart places the first \d+ of 500 checks \(limit MAX_CHART_STEPS\)/);
+    expect(scenarioChart(view, 'x')).toBe(scenarioChart(scenarioView(JSON.parse(JSON.stringify(many))), 'x'));
+  });
+
+  it('marks YAML with spans only, whatever the text', () => {
+    const html = yamlHtml(`# a <b>comment</b>\nname: "<script>" # </span><i>\n- key: 12\n<img>: true\n`);
+    expect(html.replace(/<span class="[kcv]">|<\/span>/g, '')).not.toMatch(/[<>]/);
+    expect(html).toContain('<span class="k">name</span>:');
+    expect(html).toContain('<span class="v">12</span>');
+  });
+});
+
+describe('what the grader found beside what counts', () => {
+  it('shows the grade of a runner failure everywhere without counting it', () => {
+    const held = good();
+    held.run.context = { requested: {}, env: [], installed_skills: [], loaded: null, unexpected: ['plugin: a', 'plugin: b'] };
+    const heldFail = failed(good());
+    heldFail.run.context = { requested: {}, env: [], installed_skills: [], loaded: null, unexpected: ['x'] };
+    expect(runnerFailureReasons(held)).toEqual(['the agent started with context the runner did not give it (2 items in run.context.unexpected)']);
+    expect(runnerFailureReasons(good())).toEqual([]);
+    expect(runnerFailureReasons(crashed(good()))).toEqual(['the agent did not run to an end the runner understood (exit error)']);
+    const out = build(results([held, heldFail, good(), failed(good())]));
+    const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'));
+    expect(data.leaderboard[0]).toMatchObject({ runs: 4, pass: 1, fail: 1, runner_failure: 2, pass_rate: { numerator: 1, denominator: 2 }, runner_failure_graded: { pass: 1, fail: 1, unsupported: 0, not_graded: 0 } });
+    expect(data.runs.map((r: { outcome: string; graded: string }) => [r.outcome, r.graded])).toEqual([['runner_failure', 'pass'], ['runner_failure', 'fail'], ['pass', 'pass'], ['fail', 'fail']]);
+    const index = readFileSync(join(out, 'index.html'), 'utf8');
+    expect(index).toContain('<td data-label="Runner failures">2<span class="sub">grader found: 1 pass, 1 fail</span></td>');
+    expect(index).toContain('class="pip pip-runner-failure held-pass"');
+    expect(index).toContain('<span class="outcome outcome-runner-failure">Runner failure</span> <span class="graded graded-fail">grader: fail</span>');
+    const page = readFileSync(join(out, files(out).filter((f) => f.startsWith('runs/'))[0]), 'utf8');
+    for (const s of ['What the grader found', '<span class="result result-pass">pass</span>', 'Does it count?', 'No. It is left out of the pass rate, because:', '<li>the agent started with context the runner did not give it (2 items in run.context.unexpected)</li>', '<li>plugin: a</li>']) expect(page).toContain(s);
+    const counted = readFileSync(join(out, files(out).filter((f) => f.startsWith('runs/'))[2]), 'utf8');
+    expect(counted).toContain('Yes. It counts in the pass rate as a pass.');
+    // The task page lists every run with both.
+    expect(readFileSync(join(out, 'tasks/fireball.html'), 'utf8').match(/<span class="graded graded-/g)).toHaveLength(4);
+  });
+
+  it('says when a run stopped at its cost cap', () => {
+    const r = good();
+    r.run.max_cost_usd = 0.5;
+    r.run.exit = 'budget';
+    expect(runHtml(build(results([r])))).toContain('cap 0.5 USD: stopped at the cap');
+  });
+});
+
+describe('what a page may load', () => {
+  it('carries the policy, one script tag of its own and no inline style or handler on every page', () => {
+    const res = results([good(), failed(good('fake-b'))]);
+    putTimeline(res, stableStringify(timeline()));
+    const out = build(res, { viewer: 'viewer/' });
+    expect(CONTENT_POLICY).toBe("default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'");
+    for (const [f, html] of htmlPages(out)) {
+      expect(html, f).toContain(`<meta http-equiv="Content-Security-Policy" content="${CONTENT_POLICY}">`);
+      expect(html.match(/<script/g), f).toHaveLength(1);
+      expect(html.match(/<link /g), f).toHaveLength(1);
+      expect(html, f).not.toMatch(/\sstyle="|<style|\son[a-z]+="|javascript:|@import|url\(/);
+      // Nothing is loaded from another origin: the only absolute links are the project's two, on the index.
+      const urls = [...html.matchAll(/(?:href|src)="([^"]*)"/g)].map((m) => m[1]).filter((u) => /^[a-z][a-z0-9+.-]*:|^\/\//i.test(u));
+      expect(urls, f).toEqual(f === 'index.html' ? ['https://github.com/jbltx/ugas-benchmark', 'https://ugas.jbltx.com'] : []);
+    }
+    const css = readFileSync(join(out, 'style.css'), 'utf8');
+    expect(css).not.toMatch(/url\(|@import|https?:|expression\(/);
+    const js = readFileSync(join(out, 'site.js'), 'utf8');
+    expect(js).not.toMatch(/fetch\(|XMLHttpRequest|WebSocket|sendBeacon|innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function|import\(|localStorage|cookie/);
+    expect(js.match(/https?:\/\/[^'"]*/g)).toEqual(['http://www.w3.org/2000/svg']);
+  });
+});
+
+describe('a site with no result yet', () => {
+  const emptyBuild = (res: string, preview = false) => { const out = join(tmp('ugas-site-out-'), 'site'); const lines = buildSite({ results: res, out, preview, viewer: null, allowEmpty: true }); return { out, lines }; };
+
+  it('builds a page that says so with --allow-empty, and refuses without it', () => {
+    const res = tmp('ugas-site-results-');
+    writeFileSync(join(res, 'README.md'), 'records go here\n');
+    expect(() => build(res)).toThrow(/holds no run at <batch>\/<task>\/<n>\/record\.json \(1 entries skipped\); nothing written \(--allow-empty builds a site that says no result is published yet\)/);
+    const { out, lines } = emptyBuild(res);
+    expect(files(out)).toEqual(['.ugas-benchmark-site', 'data.json', 'index.html', 'site.js', 'style.css']);
+    expect(lines[0]).toBe('published the site: 5 files for 0 runs read, 1 entries skipped');
+    expect(lines[1]).toBe('skipped README.md: not a batch directory');
+    const index = readFileSync(join(out, 'index.html'), 'utf8');
+    expect(index).toContain('<strong>No results are published yet.</strong>');
+    expect(index).not.toContain('Preview');
+    expect(index).not.toContain('<table');
+    expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'))).toMatchObject({ preview: false, leaderboard: [], runs: [], tasks: [] });
+    const again = emptyBuild(res);
+    for (const f of files(out)) expect(readFileSync(join(again.out, f)).equals(readFileSync(join(out, f))), f).toBe(true);
+    expect(readFileSync(join(emptyBuild(res, true).out, 'index.html'), 'utf8')).toContain(PREVIEW_BANNER);
+  });
+
+  it('still refuses a record that is invalid or that the gate refuses', () => {
+    const bad = tmp('ugas-site-results-');
+    mkdirSync(join(bad, 'b', 'fireball', '1'), { recursive: true });
+    writeFileSync(join(bad, 'b', 'fireball', '1', 'record.json'), '{}');
+    expect(() => emptyBuild(bad)).toThrow(/not valid result records, nothing written/);
+    const gated = good();
+    gated.run.driver = { name: 'fake', version: null };
+    expect(() => emptyBuild(results([gated]))).toThrow(/refused to build a publishable site/);
+  });
+
+  it('takes --allow-empty on the command line', () => {
+    const res = tmp('ugas-site-results-');
+    const out = join(tmp('ugas-site-out-'), 'site');
+    const cli = fileURLToPath(new URL('../src/site/cli.ts', import.meta.url));
+    const refused = spawnSync(process.execPath, [cli, '--results', res, '--out', out], { encoding: 'utf8' });
+    expect(refused.status).toBe(2);
+    expect(existsSync(out)).toBe(false);
+    const ok = spawnSync(process.execPath, [cli, '--results', res, '--out', out, '--allow-empty'], { encoding: 'utf8' });
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('No results are published yet.');
   });
 });
