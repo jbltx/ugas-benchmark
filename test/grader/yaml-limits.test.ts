@@ -1,32 +1,18 @@
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { gradeStatic, loadDocuments } from '../../src/grader/index.ts';
-import { JSON_TOO_DEEP, jsonTooDeep, limitFailure, loadYaml, MAX_ALIAS_COUNT, MAX_DOCUMENTS, MAX_NESTING } from '../../src/grader/yaml.ts';
+import { JSON_TOO_DEEP, jsonTooDeep, limitFailure, loadYaml, loadYamlUnguarded, MAX_ALIAS_COUNT, MAX_DOCUMENTS, MAX_NESTING } from '../../src/grader/yaml.ts';
 import { parseStream } from '../../src/runner/claude-code.ts';
 import { schemaVersions } from '../../src/runner/protocol.ts';
 import { cleanup, makeSolution, poisonFiles } from './fixtures.ts';
+import { aliasDepth, block, compact, flow, laughs, LIMIT_CASES, WITHIN_CASES } from './limits/cases.ts';
+
+const CHILD = fileURLToPath(new URL('./limits/child.ts', import.meta.url));
 
 afterEach(cleanup);
 // Large inputs on purpose: a slow CI machine needs more than the default 5 seconds.
 vi.setConfig({ testTimeout: 60_000 });
-
-/** A flow sequence nested `n` levels: `[[[...]]]`. */
-const flow = (n: number) => '['.repeat(n) + ']'.repeat(n);
-/** A block mapping nested `n` levels. */
-const block = (n: number) => Array.from({ length: n }, (_, i) => `${'  '.repeat(i)}k${i}:`).join('\n') + ' x\n';
-/** Compact block sequences nested `n` levels on one line. */
-const compact = (n: number) => `${'- '.repeat(n)}x\n`;
-/** Each anchor holds nine aliases of the one before it: 9^10 nodes once expanded. */
-function laughs(): string {
-  let s = 'a0: &a0 [x, x, x, x, x, x, x, x, x]\n';
-  for (let i = 1; i < 10; i++) s += `a${i}: &a${i} [${Array(9).fill(`*a${i - 1}`).join(', ')}]\n`;
-  return s;
-}
-/** Each anchor nests the one before it 60 levels down: within the limit as written, far past it once aliases resolve. */
-function aliasDepth(): string {
-  let s = `a0: &a0 ${flow(60)}\n`;
-  for (let i = 1; i < 5; i++) s += `a${i}: &a${i} ${'['.repeat(60)}*a${i - 1}${']'.repeat(60)}\n`;
-  return s;
-}
 
 describe('YAML limits', () => {
   it('states the limits', () => {
@@ -46,6 +32,28 @@ describe('YAML limits', () => {
     }
   });
 
+  it('every named limit is found by its own check, never by the last net', () => {
+    for (const [name, text, code] of LIMIT_CASES) {
+      expect(loadYamlUnguarded(text), name).toEqual({ ok: false, limit: code });
+      expect(loadYaml(text), name).toEqual({ ok: false, limit: code });
+    }
+    for (const [name, text] of WITHIN_CASES) expect(loadYamlUnguarded(text).ok, name).toBe(true);
+  });
+
+  it('gives the same answers with a small stack and with the default one', () => {
+    const read = (args: string[]) => {
+      const r = spawnSync(process.execPath, [...args, CHILD], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      expect(r.status, r.stderr).toBe(0);
+      return r.stdout;
+    };
+    const small = read(['--stack-size=200']);
+    expect(small).toBe(read([]));
+    for (const c of JSON.parse(small) as Array<{ name: string; guarded: unknown; unguarded: unknown }>) {
+      expect(c.unguarded, c.name).toEqual(c.guarded);
+      expect(JSON.stringify(c.guarded), c.name).not.toContain('yaml-reader-overflow');
+    }
+  });
+
   it('refuses nesting that only aliases make too deep', () => {
     expect(loadYaml(aliasDepth())).toEqual({ ok: false, limit: 'yaml-too-deep' });
   });
@@ -59,6 +67,7 @@ describe('YAML limits', () => {
   it('refuses aliases that expand past the alias budget, and a cycle', () => {
     expect(loadYaml(laughs())).toEqual({ ok: false, limit: 'yaml-alias-limit' });
     expect(loadYaml('a: &a [ *a ]\n')).toEqual({ ok: false, limit: 'yaml-alias-cycle' });
+    expect(loadYaml('%YAML 1.1\n---\na: &a {x: 1, <<: *a}\n')).toEqual({ ok: false, limit: 'yaml-alias-cycle' });
     expect(loadYaml('a: &a [1, 2]\nb: [*a, *a]\n')).toEqual({ ok: true, values: [{ a: [1, 2], b: [[1, 2], [1, 2]] }] });
   });
 
@@ -88,6 +97,8 @@ describe('files stage with a file past a limit', () => {
     ['laughs.yaml', laughs(), 'yaml-alias-limit'],
     ['cycle.yaml', 'a: &a [ *a ]\n', 'yaml-alias-cycle'],
     ['aliasdeep.yaml', aliasDepth(), 'yaml-too-deep'],
+    ['unwind.yaml', `${'- '.repeat(10_000)}x\n- y\n`, 'yaml-too-deep'],
+    ['mergecycle.yaml', '%YAML 1.1\n---\na: &a {x: 1, <<: *a}\n', 'yaml-alias-cycle'],
   ];
   for (const [name, text, code] of cases) {
     it(`${name}: fails the files stage with ${code}, the same bytes every time`, () => {
@@ -108,6 +119,16 @@ describe('runner reads with the same limits', () => {
     const notes: string[] = [];
     expect(schemaVersions(root, notes)).toEqual(['v9.9.9']);
     expect(notes).toEqual([`schema versions: poison/entities/deep.yaml: ${limitFailure('yaml-too-deep')}`]);
+  });
+
+  it('schema versions refuse a block nesting the parser cannot unwind, and a merge key cycle, before any recursive read', () => {
+    const root = makeSolution({ 'unwind.yaml': `${'- '.repeat(10_000)}x\n- y\n`, 'merge.yaml': '%YAML 1.1\n---\na: &a {x: 1, <<: *a}\n' });
+    const notes: string[] = [];
+    expect(schemaVersions(root, notes)).toEqual([]);
+    expect(notes.sort()).toEqual([
+      `schema versions: poison/entities/merge.yaml: ${limitFailure('yaml-alias-cycle')}`,
+      `schema versions: poison/entities/unwind.yaml: ${limitFailure('yaml-too-deep')}`,
+    ]);
   });
 
   it('a transcript line nested past the limit is unverified, not parsed', () => {

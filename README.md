@@ -27,7 +27,10 @@ It runs five stages in order:
    - `yaml-too-deep`: mappings and sequences nested deeper than 64 levels, counted after aliases are resolved.
    - `yaml-too-many-documents`: more than 100 documents in one file.
    - `yaml-alias-limit`: aliases (merge keys included) that expand to more than 1000 nodes, as the `yaml` package's `maxAliasCount` counts them.
-   - `yaml-alias-cycle`: an alias inside the collection it names.
+   - `yaml-alias-cycle`: an alias inside the collection it names, merge keys included.
+   - `yaml-reader-overflow`: a last net that no file within the limits above should reach; a stack overflow in the reader gets this fixed code, never its machine text.
+
+   Nesting is first bounded on the `yaml` lexer's tokens, which it reads in one loop, then counted exactly on the parser's tree, before the composer, which recurses, runs; alias cycles and nesting are checked on the composed nodes, without recursion, before any conversion to plain values.
 
    Merge keys follow the document's YAML version: a plain key under YAML 1.2, the default, and a merge under a `%YAML 1.1` directive.
    The runner reads the output's `$schema` versions with the same limits and notes a file past one, and a transcript line nested deeper than 64 levels counts as unverified (`json-too-deep`). The runtime of the behaviour stage parses the files again, and it runs only when every file passed these limits.
