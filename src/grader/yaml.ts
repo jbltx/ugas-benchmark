@@ -3,13 +3,14 @@
 // is: every limit is checked by an iterative pass before the text reaches anything recursive (the
 // `yaml` composer and `toJS`, schema validation, the reference walk), and a file beyond one is an
 // ordinary failure with a fixed code and message that holds no path and no machine text.
-import { isAlias, isCollection, isNode, isPair, isScalar, isSeq, Lexer, Parser, parseAllDocuments, type Alias, type Document, type Node, type Pair } from 'yaml';
+import { isAlias, isCollection, isNode, isPair, Lexer, Parser, parseAllDocuments, type Alias, type Document, type Node } from 'yaml';
 
 /**
- * Deepest nesting of collections read, after aliases are resolved. Only what YAML calls a collection
- * counts, as written in the text and as composed: a mapping or a sequence. A scalar is a leaf whatever
- * its tag (`!!timestamp`, `!!binary`). `!!set` counts as the mapping it is written as, `!!omap` and
- * `!!pairs` as the sequence of mappings they are written as, so two levels.
+ * Deepest nesting read, on two counts that must both stay within it: the mappings and sequences as
+ * written in the text, and the loaded value, where an array, a plain object, a `Map` or a `Set` is a
+ * level and every other value (a `Date`, a `Buffer`) a leaf. The loaded count is taken on what `toJS`
+ * produced, so tags (`!!pairs`, `!!omap`, `!!set`) and merge keys count as they act, with no rule of
+ * their own here.
  */
 export const MAX_NESTING = 64;
 /** Most YAML documents read in one file. */
@@ -48,8 +49,9 @@ const COLLECTIONS = new Set(['block-map', 'block-seq', 'flow-collection']);
 // `lineEnd`, `blockScalar`) then calls `pop` and `step` again for the next one, so one token can unwind
 // the whole stack, a few frames for each entry. The composer, `toJS` and alias resolution recurse over
 // the tree. So the parser is driven one token at a time and refused once its stack passes a fixed height,
-// then nesting is counted exactly on its tree, both before the composer runs, and the alias graph is
-// checked on the composed nodes, without recursion, before `toJS`.
+// then the written nesting is counted exactly on its tree, both before the composer runs; alias cycles
+// and a generous height of the composed nodes are checked without recursion before `toJS`; the loaded
+// nesting is counted, without recursion, on what `toJS` gave.
 //
 // Why the parser's own stack and not a count on the text or on the tokens: any such count re-states
 // what tokens mean, and each meaning it misses is a way past it. A value that reads like `---` reset
@@ -108,17 +110,20 @@ export function syntaxLimit(text: string): YamlLimitCode | null {
   return null;
 }
 
-const MERGE_TAG = 'tag:yaml.org,2002:merge';
-const isMergeName = (v: unknown): boolean => v === '<<' || (typeof v === 'symbol' && v.description === '<<');
+/**
+ * Most a composed document may reach on the generous measure below. It is several times the limit and
+ * only keeps `toJS` within a fixed stack depth; the documented count is taken on the loaded value.
+ */
+export const MAX_COMPOSED_HEIGHT = 8 * MAX_NESTING;
 
 /**
- * Alias cycles and the nesting once aliases are resolved, on the composed nodes of one document and
- * without recursion, so `toJS` only ever runs on an acyclic graph of bounded height. An alias points
- * at the last node before it, in document order, with its anchor, as `yaml` resolves it; a merge key
- * (`<<`, where the schema has one) puts the merged mapping's entries in its own mapping, one level up.
+ * Alias cycles, and a stack guard for `toJS`, on the composed nodes of one document and without
+ * recursion. The measure over-counts on purpose and knows nothing of tags or merge keys: every
+ * collection, pair and alias adds one, and an alias adds the height of what it names, so whatever a tag
+ * or a merge does with a node in `toJS`, the depth it recurses to stays under this height. An alias
+ * points at the last node before it, in document order, with its anchor, as `yaml` resolves it.
  */
 export function nodeLimit(doc: Document.Parsed): YamlLimitCode | null {
-  const merges = doc.schema.tags.some((t) => t.tag === MERGE_TAG && t.default);
   const target = new Map<Alias, Node>();
   const anchors = new Map<string, Node>();
   // Document order, as `visit` and `Alias.resolve` walk it: a node, then its items; a pair's key, then its value.
@@ -131,25 +136,17 @@ export function nodeLimit(doc: Document.Parsed): YamlLimitCode | null {
     if (n.anchor) anchors.set(n.anchor, n);
     if (isCollection(n)) for (let i = n.items.length - 1; i >= 0; i--) walk.push(n.items[i]);
   }
-  /** A merge pair's value, or the items of a sequence it holds, count one level less. */
-  const isMerge = (p: Pair): boolean => merges && isScalar(p.key) && (!p.key.type || p.key.type === 'PLAIN') && isMergeName(p.key.value);
-  type Frame = { node: unknown; kids: unknown[]; i: number; h: number; shift: number[] };
+  const kidsOf = (n: unknown): unknown[] => {
+    if (isAlias(n)) { const t = target.get(n); return t ? [t] : []; }
+    if (isPair(n)) return [n.key, n.value];
+    if (isCollection(n)) return n.items;
+    return [];
+  };
+  type Frame = { node: unknown; kids: unknown[]; i: number; h: number };
   const height = new Map<unknown, number>();
   const open = new Set<unknown>();
-  const kidsOf = (n: unknown): { kids: unknown[]; shift: number[] } => {
-    if (isAlias(n)) { const t = target.get(n); return { kids: t ? [t] : [], shift: [0] }; }
-    if (isPair(n)) {
-      if (isMerge(n)) {
-        const v = isAlias(n.value) ? target.get(n.value) : n.value;
-        if (isSeq(v)) return { kids: v.items, shift: v.items.map(() => -1) };
-        return { kids: [n.value], shift: [-1] };
-      }
-      return { kids: [n.key, n.value], shift: [0, 0] };
-    }
-    if (isCollection(n)) return { kids: n.items, shift: n.items.map(() => 1) };
-    return { kids: [], shift: [] };
-  };
-  const push = (stack: Frame[], n: unknown) => { open.add(n); stack.push({ node: n, ...kidsOf(n), i: 0, h: isCollection(n) ? 1 : 0 }); };
+  const own = (n: unknown) => (isCollection(n) || isPair(n) || isAlias(n) ? 1 : 0);
+  const push = (stack: Frame[], n: unknown) => { open.add(n); stack.push({ node: n, kids: kidsOf(n), i: 0, h: own(n) }); };
   const stack: Frame[] = [];
   push(stack, doc.contents);
   while (stack.length > 0) {
@@ -157,19 +154,58 @@ export function nodeLimit(doc: Document.Parsed): YamlLimitCode | null {
     if (top.i < top.kids.length) {
       const c = top.kids[top.i];
       const known = height.get(c);
-      if (known !== undefined) { top.h = Math.max(top.h, known + top.shift[top.i++]!); continue; }
+      if (known !== undefined) { top.h = Math.max(top.h, known + own(top.node)); top.i++; continue; }
       if (open.has(c)) return 'yaml-alias-cycle';
       push(stack, c);
       continue;
     }
     stack.pop();
     open.delete(top.node);
-    if (top.h > MAX_NESTING) return 'yaml-too-deep';
+    if (top.h > MAX_COMPOSED_HEIGHT) return 'yaml-too-deep';
     height.set(top.node, top.h);
     const parent = stack[stack.length - 1];
-    if (parent) parent.h = Math.max(parent.h, top.h + parent.shift[parent.i++]!);
+    if (parent) { parent.h = Math.max(parent.h, top.h + own(parent.node)); parent.i++; }
   }
   return null;
+}
+
+/**
+ * Nesting of a loaded value, without recursion: an array, a plain object, a `Map` or a `Set` is a level
+ * (a map's keys count as its values do); every other value, a `Date` or a `Buffer` included, is a leaf.
+ * Shared values (aliases) are measured once.
+ */
+export function valueDepth(root: unknown): number {
+  const isLevel = (v: unknown): v is object => {
+    if (v === null || typeof v !== 'object') return false;
+    if (Array.isArray(v) || v instanceof Map || v instanceof Set) return true;
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+  };
+  const kidsOf = (v: object): unknown[] => {
+    if (Array.isArray(v)) return v;
+    if (v instanceof Map) return [...v.keys(), ...v.values()];
+    if (v instanceof Set) return [...v];
+    return Object.values(v);
+  };
+  if (!isLevel(root)) return 0;
+  const depth = new Map<object, number>();
+  const stack: Array<{ v: object; kids: unknown[]; i: number; h: number }> = [{ v: root, kids: kidsOf(root), i: 0, h: 1 }];
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1]!;
+    if (top.i < top.kids.length) {
+      const c = top.kids[top.i++];
+      if (!isLevel(c)) continue;
+      const known = depth.get(c);
+      if (known !== undefined) { top.h = Math.max(top.h, known + 1); continue; }
+      stack.push({ v: c, kids: kidsOf(c), i: 0, h: 1 });
+      continue;
+    }
+    stack.pop();
+    depth.set(top.v, top.h);
+    const parent = stack[stack.length - 1];
+    if (parent) parent.h = Math.max(parent.h, top.h + 1);
+  }
+  return depth.get(root)!;
 }
 
 const firstLine = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split('\n')[0] ?? '';
@@ -202,8 +238,8 @@ export function loadYamlUnguarded(text: string): YamlLoad {
       return { ok: false, limit: null, error: firstLine(e) };
     }
   }
-  // No count on the loaded values: their shape depends on scalar tags (a timestamp is a `Date`,
-  // `!!binary` a `Buffer`), so nesting is counted only on what YAML calls a collection, above.
+  // The documented count, on what conversion produced, so tags and merge keys are counted as they act.
+  if (values.some((v) => valueDepth(v) > MAX_NESTING)) return { ok: false, limit: 'yaml-too-deep' };
   return { ok: true, values };
 }
 
@@ -211,8 +247,8 @@ export function loadYamlUnguarded(text: string): YamlLoad {
  * Every document of `text`, as plain values, or the first limit it breaks, or the first parse error
  * (`yaml`, pinned exact, words it with a line and column, never a path). Never throws. The checks run
  * in a fixed order, so the same text always gives the same answer: the parser's stack height, the
- * document count and the nesting on the syntax tree, then parse errors, then alias cycles and
- * nesting on the composed nodes, then alias expansion. A
+ * document count and the written nesting, then parse errors, then alias cycles and the composed
+ * height, then alias expansion, then the loaded nesting. A
  * `RangeError` (a stack overflow) that still escapes them is the fixed `yaml-reader-overflow`, never
  * its machine-dependent text; a test fails if it is ever what catches a case a named limit covers.
  */

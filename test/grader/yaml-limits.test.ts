@@ -12,6 +12,7 @@ import { aliasDepth, block, compact, flow, laughs, LIMIT_CASES, WITHIN_CASES } f
 
 const CHILD = fileURLToPath(new URL('./limits/child.ts', import.meta.url));
 const FUZZ_CHILD = fileURLToPath(new URL('./limits/fuzz-child.ts', import.meta.url));
+const FUZZ_REFERENCE = fileURLToPath(new URL('./limits/fuzz-reference.ts', import.meta.url));
 const FUZZ_SEED = 20261218;
 const FUZZ_COUNT = 3000;
 
@@ -108,9 +109,51 @@ describe('YAML limits', () => {
       expect(r.status, r.stderr).toBe(0);
       return r.stdout;
     };
-    const small = read(['--stack-size=100']);
+    // 200 KiB, as for the limit cases: the `yaml` composer needs more than 100 to build a document
+    // written 64 levels deep with tags and merge keys, which the tagged part of the corpus holds.
+    const small = read(['--stack-size=200']);
     expect(small).toBe(read([]));
     expect(JSON.parse(small)).not.toContain('yaml-reader-overflow');
+  });
+
+  it('on the seeded corpus, the nesting answer matches a recursive measure taken with a large stack', () => {
+    const run = (file: string, args: string[]) => {
+      const r = spawnSync(process.execPath, [...args, file, String(FUZZ_SEED), String(FUZZ_COUNT)], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(r.stdout) as unknown[];
+    };
+    const answers = run(FUZZ_CHILD, []) as string[];
+    const refs = run(FUZZ_REFERENCE, ['--stack-size=60000']) as Array<{ value: number; cst: number; agrees: boolean } | null>;
+    const texts = corpus(FUZZ_SEED, FUZZ_COUNT);
+    let measured = 0;
+    let deep = 0;
+    refs.forEach((ref, i) => {
+      const text = texts[i]!.slice(0, 120);
+      if (ref === null) { expect(answers[i], text).not.toBe('ok'); return; }
+      measured++;
+      expect(ref.agrees, text).toBe(true);
+      const over = ref.value > MAX_NESTING || ref.cst > MAX_NESTING;
+      if (answers[i] === 'ok') expect(over, text).toBe(false);
+      if (answers[i] === 'yaml-too-deep') { deep++; expect(over, text).toBe(true); }
+    });
+    // The tagged part of the corpus lands on both sides of the limit.
+    expect(measured).toBeGreaterThan(FUZZ_COUNT / 5);
+    expect(deep).toBeGreaterThan(50);
+  });
+
+  it('counts an alias in a tagged pairs sequence at its loaded depth', () => {
+    // Root, `b`, the one-entry object: three levels above the 62 of `a`.
+    expect(loadYaml(`a: &a ${flow(62)}\nb: !!pairs [{k: *a}]\n`)).toEqual({ ok: false, limit: 'yaml-too-deep' });
+    expect(loadYaml(`a: &a ${flow(61)}\nb: !!pairs [{k: *a}]\n`).ok).toBe(true);
+  });
+
+  it('merges on an explicit merge tag, quoted or not, and counts the merged mapping as one level', () => {
+    const map = (n: number) => '{k: '.repeat(n) + 'x' + '}'.repeat(n);
+    for (const key of ['!!merge <<', '!!merge "<<"']) {
+      const r = loadYaml(`a: &a ${map(63)}\nb: {${key}: *a}\n`);
+      expect(r.ok, key).toBe(true);
+      expect((r as { values: Array<{ b: unknown }> }).values[0]!.b, key).toHaveProperty('k');
+    }
   });
 
   it('refuses nesting that only aliases make too deep', () => {

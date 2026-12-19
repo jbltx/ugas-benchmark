@@ -27,13 +27,53 @@ function line(r: () => number, indent: number): string {
   return s;
 }
 
+/**
+ * A well-formed document with explicit tags (`!!pairs`, `!!omap`, `!!set`, `!!merge`, `!!binary`,
+ * `!!timestamp`), plain, quoted and tagged merge keys, anchors and aliases into each, nested around the
+ * limit so both answers come up.
+ */
+function tagged(r: () => number): string {
+  const pick = <T>(xs: T[]): T => xs[Math.floor(r() * xs.length)]!;
+  const anchors: string[] = [];
+  const maps: string[] = [];
+  let id = 0;
+  const leaf = () => pick(['x', '1', '!!binary aGVsbG8=', '!!timestamp 2024-01-01T10:00:00Z', '2024-01-01', '"<<"', ...anchors.map((a) => `*${a}`)]);
+  const node = (d: number): string => {
+    if (d <= 0) return leaf();
+    if (anchors.length > 0 && r() < 0.15) return `*${pick(anchors)}`;
+    const inner = () => node(d - 1 - (r() < 0.2 ? 1 : 0));
+    const forms: Array<() => string> = [
+      () => `[${inner()}, x]`,
+      () => `{k: ${inner()}}`,
+      () => `!!pairs [{k: ${node(d - 2)}}]`,
+      () => `!!omap [{k: ${node(d - 2)}}]`,
+      () => `!!set {? ${inner()}}`,
+      () => `{${pick(['<<', '!!merge <<', '"<<"', '!!merge "<<"', "!!merge '<<'"])}: ${maps.length > 0 && r() < 0.5 ? `*${pick(maps)}` : `{m: ${node(d - 2)}}`}, z: ${node(d - 2)}}`,
+      () => `{<<: [${maps.length > 0 ? `*${pick(maps)}` : '{q: 1}'}], y: ${inner()}}`,
+    ];
+    const f = Math.floor(r() * forms.length);
+    const s = forms[f]!();
+    if (r() < 0.3) { const a = `a${id++}`; anchors.push(a); if (f === 1 || f >= 5) maps.push(a); return `&${a} ${s}`; }
+    return s;
+  };
+  const lines: string[] = [];
+  if (r() < 0.5) lines.push('%YAML 1.1', '---');
+  const n = 1 + Math.floor(r() * 4);
+  for (let i = 0; i < n; i++) lines.push(`k${i}: ${node(i === n - 1 ? 55 + Math.floor(r() * 25) : Math.floor(r() * 40))}`);
+  return lines.join('\n');
+}
+
 /** `count` texts from `seed`. */
 export function corpus(seed: number, count: number): string[] {
   const r = rng(seed);
   const out: string[] = [];
   for (let c = 0; c < count; c++) {
     const lines: string[] = [];
-    const kind = Math.floor(r() * 4);
+    const kind = Math.floor(r() * 5);
+    if (kind === 4) {
+      out.push(tagged(r) + '\n');
+      continue;
+    }
     if (kind === 0) {
       // Random lines at random indents.
       const n = 1 + Math.floor(r() * 80);
