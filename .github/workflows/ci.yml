@@ -40,7 +40,8 @@ jobs:
       - run: pnpm bench:python-env --check
   sandbox-macos:
     # Exercises sandbox/macos.sb with sandbox-exec: the macOS-only tests with stub executables, then the
-    # preflight probes with the real Python environment and a stub agent binary. No model is called.
+    # preflight probes with the real Python environment and a stub agent binary. No model is called; the network
+    # probes make one TLS handshake with the public spec site through the probes' own proxy.
     runs-on: macos-15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -51,7 +52,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: sw_vers && python3 --version
-      - run: pnpm vitest run test/runner/sandbox.test.ts
+      - run: pnpm vitest run test/runner/sandbox.test.ts test/runner/proxy.test.ts test/runner/network.test.ts
       # The image's default python3 may be newer than the lock supports: take the newest supported one installed.
       - run: |
           py="$(command -v python3.14 || command -v python3.13 || command -v python3.12)"
@@ -73,6 +74,9 @@ jobs:
             'sandbox denies reading the home directory' 'sandbox denies writing outside the work and private directories' \
             'sandbox denies hard-linking a checkout file into the work directory' 'sandbox denies writing the Python environment' \
             'sandbox denies Unix sockets' 'sandbox allows the work and private directories' 'sandbox python imports its packages' \
-            'sandbox claude --version' 'sandbox probes leave the Python environment unchanged'; do
+            'sandbox claude --version' 'sandbox probes leave the Python environment unchanged' \
+            'sandbox network reaches a listed host through the proxy' 'sandbox network proxy refuses an unlisted host' \
+            'sandbox network denies a direct connection' 'sandbox network denies another loopback port' \
+            'sandbox network denies the DNS resolver'; do
             grep -q "^PASS $name: " preflight.log || { echo "missing: PASS $name"; exit 1; }
           done
