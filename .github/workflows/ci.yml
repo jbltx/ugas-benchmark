@@ -31,8 +31,34 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: python3 --version
       # Builds from nothing, then verifies without changing anything, then rebuilds through its marker.
+      # The default location is the per-user cache, never the checkout, which the sandbox denies.
       - run: pnpm bench:python-env
+      - run: test -d "$HOME/.cache/ugas-benchmark/python-env" && test ! -e .python-env
       - run: pnpm bench:python-env | grep 'is up to date'
       - run: pnpm bench:python-env --check
       - run: pnpm bench:python-env --rebuild
       - run: pnpm bench:python-env --check
+  sandbox-macos:
+    # Exercises sandbox/macos.sb with sandbox-exec: the macOS-only tests with stub executables, then the
+    # preflight probes with the real Python environment and a stub agent binary. No model is called.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.4
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: sw_vers && python3 --version
+      - run: pnpm vitest run test/runner/sandbox.test.ts
+      - run: pnpm bench:python-env
+      - name: Preflight probes with a stub agent binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/stub" "$RUNNER_TEMP/spec"
+          printf '#!/bin/sh\necho "0.0.0 (stub)"\n' > "$RUNNER_TEMP/stub/claude"
+          chmod +x "$RUNNER_TEMP/stub/claude"
+          echo hidden > "$RUNNER_TEMP/spec/reference.yaml"
+          pnpm bench preflight --claude-bin "$RUNNER_TEMP/stub/claude" --protect "$RUNNER_TEMP/spec" | tee preflight.log
+          test "$(grep -c '^PASS sandbox' preflight.log)" -eq 11
+          ! grep '^FAIL sandbox' preflight.log
