@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -7,6 +7,8 @@ import { exitStatus } from '../../src/runner/interrupt.ts';
 import { stubExecutable, tmp } from './helpers.ts';
 
 const HARNESS = fileURLToPath(new URL('./fixtures/interrupt-harness.ts', import.meta.url));
+const THROW_LAST = fileURLToPath(new URL('./fixtures/throw-last.ts', import.meta.url));
+const CLI = fileURLToPath(new URL('../../src/runner/cli.ts', import.meta.url));
 
 /** Every process group or pid this file started, stopped in `afterEach` whatever the test did. */
 const started: number[] = [];
@@ -47,6 +49,32 @@ setInterval(() => {}, 1000);
 `);
 }
 
+/**
+ * A stub agent whose `--version` starts a grandchild in its group that ignores SIGTERM, writes both
+ * pids to `ready` and then hangs, as a probe stuck past any signal would.
+ */
+function hangingVersion(ready: string): string {
+  return stubExecutable(`
+const { spawn } = require('node:child_process');
+const { writeFileSync, renameSync } = require('node:fs');
+process.on('SIGTERM', () => {});
+const g = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
+writeFileSync(${JSON.stringify(`${ready}.tmp`)}, process.pid + ' ' + g.pid);
+renameSync(${JSON.stringify(`${ready}.tmp`)}, ${JSON.stringify(ready)});
+setInterval(() => {}, 1000);
+`);
+}
+
+/** Starts `args` under Node in its own group, so cleanup can stop it and anything it left by one id. */
+function startNode(args: string[], cwd?: string): { child: ChildProcess; exit: Promise<{ code: number | null; stderr: string }> } {
+  const child = spawn(process.execPath, args, { cwd, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  started.push(-child.pid!);
+  let stderr = '';
+  child.stderr!.on('data', (d: Buffer) => { stderr += d.toString(); });
+  const exit = new Promise<{ code: number | null; stderr: string }>((done) => child.on('close', (code) => done({ code, stderr })));
+  return { child, exit };
+}
+
 function startHarness(stub: string, runsRoot: string, outRoot: string, throwAfter?: string): { child: ChildProcess; exit: Promise<{ code: number | null; stderr: string }> } {
   // Its own group, so cleanup can stop it and anything it left by one id.
   const child = spawn(process.execPath, [HARNESS, stub, runsRoot, outRoot, ...(throwAfter ? [throwAfter] : [])], { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -85,4 +113,51 @@ describe.skipIf(process.platform === 'win32')('runner interrupted', () => {
       expect(stderr).toMatch(/run 2: not started: the runner was interrupted/);
     }, 60_000);
   }
+});
+
+describe.skipIf(process.platform === 'win32')('runner interrupted, more paths', () => {
+  it('exits 1 when an uncaught exception is thrown from the last pending callback', async () => {
+    const { code, stderr } = await startNode([THROW_LAST]).exit;
+    expect(code, stderr).toBe(1);
+    expect(stderr).toMatch(/runner error: uncaught: Error: boom/);
+  }, 30_000);
+
+  it('a signal during the driver version probe stops the probe group at once', async () => {
+    const dir = tmp();
+    const ready = join(dir, 'ready');
+    const runsRoot = tmp('ugas-bench-runs-');
+    const outRoot = tmp('ugas-bench-out-');
+    const { child, exit } = startHarness(hangingVersion(ready), runsRoot, outRoot);
+    expect(await until(() => existsSync(ready), 20_000), 'the version probe started').toBe(true);
+    const [probe, grandchild] = readFileSync(ready, 'utf8').split(' ').map(Number) as [number, number];
+    started.push(-probe, grandchild);
+    child.kill('SIGTERM');
+    // Well before the probe's own 30 s timeout.
+    let done: { code: number | null; stderr: string } | null = null;
+    void exit.then((r) => { done = r; });
+    expect(await until(() => done !== null, 15_000), 'the runner exited before the probe timeout').toBe(true);
+    expect(done!.code, done!.stderr).toBe(143);
+    expect(await until(() => gone(-probe), 5000), 'no process of the probe group is left').toBe(true);
+    expect(await until(() => gone(grandchild), 5000), 'the grandchild is gone').toBe(true);
+    const record = JSON.parse(readFileSync(join(outRoot, 'r', 'fireball', '1', 'record.json'), 'utf8'));
+    expect(record.run.driver.version).toBe(null);
+    expect(record.run.error).toMatch(/^interrupted \(SIGTERM\)/);
+    expect(existsSync(join(outRoot, 'r', 'fireball', '2'))).toBe(false);
+  }, 60_000);
+
+  it('a signal after the first record of a real CLI batch starts no further run', async () => {
+    const total = 30;
+    const runsRoot = tmp('ugas-bench-runs-');
+    const outRoot = tmp('ugas-bench-out-');
+    const batch = join(outRoot, 'sig', 'fireball');
+    const { child, exit } = startNode([CLI, 'run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--repeat', String(total),
+      '--run-id', 'sig', '--runs-dir', runsRoot, '--out', outRoot]);
+    expect(await until(() => existsSync(join(batch, '1', 'record.json')), 30_000), 'the first record was written').toBe(true);
+    child.kill('SIGTERM');
+    const { code, stderr } = await exit;
+    expect(code, stderr).toBe(143);
+    const records = readdirSync(batch).filter((n) => existsSync(join(batch, n, 'record.json')));
+    expect(records.length).toBeLessThan(total);
+    expect(stderr).toMatch(/not started: the runner was interrupted \(SIGTERM\)/);
+  }, 60_000);
 });

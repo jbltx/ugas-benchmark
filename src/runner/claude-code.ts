@@ -27,7 +27,7 @@
  * `--strict-mcp-config` keep user skills, plugins, MCP servers and the global CLAUDE.md out
  * (read the init message's `skills`, `plugins`, `mcp_servers` and `tools`).
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
@@ -446,6 +446,50 @@ function modelFromUsage(modelUsage: unknown): string | null {
   return entries[0]?.[0] ?? null;
 }
 
+/** The most the driver's `--version` probe may take. */
+const VERSION_TIMEOUT_MS = 30_000;
+
+/**
+ * Runs a short command in its own process group, tracked like the agent's (see `interrupt.ts`), so an
+ * interrupted runner stops it and all it started at once instead of waiting for it. Never rejects.
+ */
+function probe(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string; error: string | null }> {
+  return new Promise((done) => {
+    if (interruption() !== null) { done({ code: null, stdout: '', stderr: '', error: 'not started: the runner was interrupted' }); return; }
+    const group = process.platform !== 'win32';
+    const child = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'], detached: group });
+    if (group && child.pid !== undefined) trackGroup(child.pid);
+    const killTree = () => {
+      if (child.pid === undefined) return;
+      try { if (group) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { /* already gone */ }
+    };
+    let stdout = '';
+    let stderr = '';
+    let finished = false;
+    const timers: NodeJS.Timeout[] = [];
+    const finish = (code: number | null, error: string | null) => {
+      if (finished) return;
+      finished = true;
+      for (const t of timers) clearTimeout(t);
+      killTree();
+      if (group && child.pid !== undefined) untrackGroup(child.pid);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      done({ code, stdout, stderr, error });
+    };
+    timers.push(setTimeout(() => finish(null, `timed out after ${timeoutMs} ms`), timeoutMs));
+    child.stdout!.on('data', (d: Buffer) => { stdout = (stdout + d.toString()).slice(-4000); });
+    child.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-4000); });
+    child.on('error', (e) => finish(null, e.message));
+    child.on('exit', (c, signal) => {
+      // Reap what it left in its group, then wait briefly for the pipes a leftover could hold open.
+      killTree();
+      timers.push(setTimeout(() => finish(c, signal ? `killed by ${signal}` : null), 1000));
+    });
+    child.on('close', (c, signal) => finish(c, signal ? `killed by ${signal}` : null));
+  });
+}
+
 export class ClaudeCodeDriver implements AgentDriver {
   readonly name = 'claude-code';
   readonly callsModel = true;
@@ -480,8 +524,10 @@ export class ClaudeCodeDriver implements AgentDriver {
   async version(): Promise<string> {
     if (this.binError !== null) throw new Error(this.binError);
     // The runner's own environment: its PATH holds nothing the agent can write.
-    const r = spawnSync(this.bin, ['--version'], { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', env: agentEnv(process.env, null, this.forbidden).env });
-    if (r.status !== 0) throw new Error(`${this.bin} --version failed: ${r.error?.message ?? r.stderr.trim()}`);
+    const r = await probe(this.bin, ['--version'], agentEnv(process.env, null, this.forbidden).env, VERSION_TIMEOUT_MS);
+    const stopped = interruption();
+    if (stopped !== null) throw new Error(`interrupted (${stopped.reason}): the runner stopped ${this.bin} --version`);
+    if (r.code !== 0) throw new Error(`${this.bin} --version failed: ${r.error ?? r.stderr.trim()}`);
     return r.stdout.trim().split(/\s+/)[0] ?? '';
   }
 

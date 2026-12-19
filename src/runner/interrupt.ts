@@ -4,6 +4,7 @@
 // its record as an interrupted runner failure, start no other run, and exit with the conventional
 // status. SIGKILL of the runner cannot be handled: the agent's group then survives.
 import { constants } from 'node:os';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 
 /** Why the runner is stopping, once it is: the signal, or an uncaught exception. */
 export interface Interruption {
@@ -18,6 +19,16 @@ const groups = new Set<number>();
 
 /** The interruption, or null while the runner runs normally. */
 export function interruption(): Interruption | null {
+  return current;
+}
+
+/**
+ * The interruption, after one turn of the event loop. A signal's handler runs only when the loop
+ * turns, and a chain of resolved promises never lets it: call this, not `interruption`, wherever the
+ * runner decides whether to go on, so a signal that arrived during synchronous work is seen.
+ */
+export async function checkpoint(): Promise<Interruption | null> {
+  await nextTurn();
   return current;
 }
 
@@ -86,6 +97,9 @@ export function installInterruptHandlers(options: InterruptOptions): () => void 
       process.exit(exitStatus(current));
     }
     current = next;
+    // Now, not at the end of a path that may never be reached: if the last pending callback is the one
+    // that threw, Node exits on its own as soon as the groups are stopped, with this status.
+    process.exitCode = exitStatus(next);
     options.say(`runner interrupted (${next.reason}): stopping the agent, no further run starts`);
     void stopGroups(options.graceMs).catch((e) => options.say(`runner error: cannot stop the agent: ${(e as Error).message}`)).finally(() => {
       setTimeout(() => {
