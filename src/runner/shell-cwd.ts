@@ -4,8 +4,9 @@ import { isAbsolute, resolve } from 'node:path';
  * The Bash tool keeps its working directory between calls, so a relative path in a command is relative to
  * where earlier `cd`s left the shell, not to the run's work directory. This follows `cd`, conservatively:
  * it must never place the shell inside the run when it could be elsewhere. `null` is a directory that
- * cannot be known; relative paths then keep the old reading, against the work directory, until a plain
- * absolute `cd` or the tool's "Shell cwd was reset to" notice says where the shell is.
+ * cannot be known; relative paths are then read both against the work directory and against the last known
+ * directory, carried across calls, until a plain absolute `cd` or the tool's "Shell cwd was reset to" notice
+ * says where the shell is.
  *
  * A `cd` is followed only in a plain command: segments joined by `&&` or `;`, each a simple command or a
  * pipeline, with no other shell syntax (see `plainSegments`), and a `cd` with one literal path and no flag,
@@ -44,10 +45,11 @@ function plainSegments(command: string): { text: string; piped: boolean }[] | nu
     if (c === '&' && (next === '>' || buf.endsWith('>') || buf.endsWith('<'))) { buf += c; continue; } // a redirection: `2>&1`, `&>f`
     if (c === ';') { end(); continue; }
     if (c === '|' && next !== '|') { // a pipe, `|` or `|&`: the segment is a pipeline
+      piped = true;
+      if (buf.endsWith('>')) { buf += '| '; continue; } // `>|`: what follows is a file name, not a command word
       members.push(buf.slice(memberStart));
       buf += '| ';
       memberStart = buf.length;
-      piped = true;
       if (next === '&') i++;
       continue;
     }
@@ -100,8 +102,9 @@ export function fromCwd(p: string, cwd: string | null, workdir: string | null): 
  * point, and the directory the shell is left in. Where that directory is uncertain (unknown, or a command
  * with other shell syntax that mentions `cd`), a relative path is given in both readings: against the work
  * directory (the old reading) and against the last known directory, so it is outside the run if either is.
+ * `last` is the last known directory, carried across calls while `cwd` is unknown.
  */
-export function walkCommand(command: string, cwd: string | null, workdir: string | null, guess: (segment: string) => string[]): { paths: string[]; cwd: string | null } {
+export function walkCommand(command: string, cwd: string | null, workdir: string | null, guess: (segment: string) => string[], last: string | null = cwd): { paths: string[]; cwd: string | null; last: string | null } {
   const both = (x: string, last: string | null): string[] => {
     const a = fromCwd(x, null, workdir);
     const b = fromCwd(x, last, workdir);
@@ -109,11 +112,12 @@ export function walkCommand(command: string, cwd: string | null, workdir: string
   };
   const segments = plainSegments(command);
   if (segments === null) {
-    if (!mentionsCd(command)) return { paths: guess(command).map((x) => fromCwd(x, cwd, workdir)), cwd };
-    return { paths: guess(command).flatMap((x) => both(x, cwd)), cwd: null };
+    const known = cwd ?? last;
+    if (!mentionsCd(command) && cwd !== null) return { paths: guess(command).map((x) => fromCwd(x, cwd, workdir)), cwd, last: cwd };
+    return { paths: guess(command).flatMap((x) => both(x, known)), cwd: mentionsCd(command) ? null : cwd, last: known };
   }
   let cur = cwd;
-  let last = cwd; // the last known directory, kept while `cur` is unknown
+  if (cur !== null) last = cur;
   const paths: string[] = [];
   for (const { text: s, piped } of segments) {
     for (const x of guess(s)) paths.push(...(cur === null ? both(x, last) : [fromCwd(x, cur, workdir)]));
@@ -125,10 +129,14 @@ export function walkCommand(command: string, cwd: string | null, workdir: string
       continue;
     }
     const target = cdTarget(s, cur);
-    if (target !== undefined) cur = target;
+    if (target !== undefined) {
+      // A relative `cd` while unknown keeps it unknown, but moves the last known directory too.
+      if (target === null && cur === null && last !== null) last = cdTarget(s, last) ?? last;
+      cur = target;
+    }
     if (cur !== null) last = cur;
   }
-  return { paths, cwd: cur };
+  return { paths, cwd: cur, last };
 }
 
 /** The directory a Bash tool result says the shell was put back in: only its last non-empty line counts. */

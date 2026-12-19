@@ -307,9 +307,9 @@ function expandHomeOf(p: string, home: string): string {
  * (and each `--name=value` value) is then a path to check. Anything else is not checkable: its
  * paths are a best-effort guess, kept so a visible leak is still reported.
  */
-export function commandAccess(command: string, workdir: string | null, home: string = homedir(), cwd: string | null = workdir): { paths: string[]; verifiable: boolean; cwd: string | null } {
-  const walked = walkCommand(command, cwd, workdir, (segment) => mentionedPaths(segment, home));
-  const unknown = { paths: walked.paths, verifiable: false, cwd: walked.cwd };
+export function commandAccess(command: string, workdir: string | null, home: string = homedir(), cwd: string | null = workdir, last: string | null = cwd): { paths: string[]; verifiable: boolean; cwd: string | null; last: string | null } {
+  const walked = walkCommand(command, cwd, workdir, (segment) => mentionedPaths(segment, home), last);
+  const unknown = { paths: walked.paths, verifiable: false, cwd: walked.cwd, last: walked.last };
   // Where the shell is must be known to check a command.
   if (workdir === null || cwd === null) return unknown;
   const words = command.split(' ');
@@ -327,7 +327,7 @@ export function commandAccess(command: string, workdir: string | null, home: str
     else return unknown;
   }
   if (paths.slice(1).some((p) => isInside(resolve(cwd, p), claudeDir))) return unknown;
-  return { paths: paths.map((p) => fromCwd(p, cwd, workdir)), verifiable: true, cwd };
+  return { paths: paths.map((p) => fromCwd(p, cwd, workdir)), verifiable: true, cwd, last: cwd };
 }
 
 const GLOB_CHARS = /[*?[\]{}!\\]/;
@@ -347,7 +347,7 @@ function globRoot(base: string, pattern: string): string | null {
 const str = (v: unknown): v is string => typeof v === 'string';
 
 /** One tool call: the paths it reaches, or why it cannot be checked. */
-function toolAccess(name: unknown, input: unknown, workdir: string | null, home: string, shell: { cwd: string | null } = { cwd: workdir }): { paths: string[]; unknown: string | null; coverable?: boolean; guessed?: boolean; unrecognised?: boolean } {
+function toolAccess(name: unknown, input: unknown, workdir: string | null, home: string, shell: { cwd: string | null; last?: string | null } = { cwd: workdir }): { paths: string[]; unknown: string | null; coverable?: boolean; guessed?: boolean; unrecognised?: boolean } {
   const expandHome = (p: string): string => expandHomeOf(p, home);
   const no = (why: string) => ({ paths: [] as string[], unknown: `${String(name)}: ${why}` });
   // Could not verify: covered by a proven sandbox (see `sandboxProven`).
@@ -383,8 +383,9 @@ function toolAccess(name: unknown, input: unknown, workdir: string | null, home:
     }
     case 'Bash': {
       if (!str(i.command)) return no('no command');
-      const access = commandAccess(i.command, workdir, home, shell.cwd);
+      const access = commandAccess(i.command, workdir, home, shell.cwd, shell.cwd ?? shell.last ?? null);
       shell.cwd = access.cwd; // the Bash tool keeps its directory between calls
+      shell.last = access.last; // and the last known one, read too while `cwd` is unknown
       return access.verifiable ? { paths: access.paths, unknown: null } : { paths: access.paths, unknown: i.command, coverable: true, guessed: true };
     }
     // Tools that touch no local file: the spec site, the task list, loading an installed skill,
@@ -492,7 +493,7 @@ export function parseStream(text: string, workdir: string | null = null, home: s
   const coverable: CoverableAccess[] = [];
   const guessed: string[] = [];
   // Where the agent's shell is (see shell-cwd.ts); `null` when it cannot be known.
-  const shell = { cwd: workdir };
+  const shell: { cwd: string | null; last?: string | null } = { cwd: workdir };
   const bashCalls = new Set<string>();
   text.split('\n').forEach((line, n) => {
     if (!line.trim()) return;
@@ -521,7 +522,7 @@ export function parseStream(text: string, workdir: string | null = null, home: s
         }
         // The Bash tool says when it put the shell back in the work directory: that is where it is.
         const reset = bashResetCwd(msg.message, bashCalls);
-        if (reset !== null) shell.cwd = reset;
+        if (reset !== null) shell.cwd = shell.last = reset;
         return;
       }
       case 'assistant': {
