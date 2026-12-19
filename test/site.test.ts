@@ -14,7 +14,7 @@ import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
 import { configId, configKey, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
-import { esc, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
+import { chartLegend, esc, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
 import { builtinsCell, CONTENT_POLICY, indexPage, leakCell, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
@@ -265,7 +265,7 @@ describe('untrusted content', () => {
       expect(f).toMatch(/^(\.ugas-benchmark-site|style\.css|site\.js|data\.json|index\.html|(runs|tasks)\/_?[a-z0-9-]+\.html)$/);
       if (!f.endsWith('.html')) continue;
       // The one script tag a page holds is the site's own file, written by the builder.
-      const html = readFileSync(join(out, f), 'utf8').replace(/<script src="(\.\.\/)?site\.js" defer><\/script>\n/, '');
+      const html = readFileSync(join(out, f), 'utf8').replace(/<script src="(\.\.\/)?site\.js"><\/script>\n/, '');
       expect(html).not.toMatch(/<script|<img|onerror=alert\(1\)>/);
     }
     const all = allText(out);
@@ -1290,7 +1290,7 @@ const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 const BAD = '<img src=x onerror=alert(1)>';
 const htmlPages = (out: string) => files(out).filter((f) => f.endsWith('.html')).map((f) => [f, readFileSync(join(out, f), 'utf8')] as const);
 /** A page without the one script tag the builder writes, to look for any other. */
-const noOwnScript = (html: string) => html.replace(/<script src="(\.\.\/)?site\.js" defer><\/script>\n/, '');
+const noOwnScript = (html: string) => html.replace(/<script src="(\.\.\/)?site\.js"><\/script>\n/, '');
 
 /** A valid timeline: two model responses, a read, a denied command, two writes of one file, the end. Every free string is hostile. */
 function timeline(finalText = 'name: A\n'): Timeline {
@@ -1330,6 +1330,39 @@ describe('run timeline', () => {
     expect(noOwnScript(html)).not.toMatch(/<script|<img|<\/code><\/pre>&lt;|onerror=alert\(1\)>/);
     // A step links only to a step of the same page.
     for (const m of html.matchAll(/<a href="([^"]*)" class="mark-link"/g)) expect(m[1]).toMatch(/^#step-\d+$/);
+  });
+
+  it('gives each step that wrote a file a real button, the strip a group role, and the pane a reserved slot', () => {
+    const res = results([good()]);
+    putTimeline(res, stableStringify(timeline()));
+    const html = runHtml(build(res));
+    // A step with a file has a button (shown by the style sheet only beside the pane); a step without one has none.
+    expect(html.match(/<button type="button" class="call-open" aria-pressed="false" aria-label="Show file after step \d+">Show file<\/button>/g)).toHaveLength(2);
+    expect(html).toContain('aria-label="Show file after step 3">');
+    expect(html).not.toContain('aria-label="Show file after step 1">');
+    // The strip holds links, so it is a labelled group and never an image; what is only drawn is hidden from assistive technology.
+    const strip = /<svg class="trace strip"[^>]*>/.exec(html)![0];
+    expect(strip).toContain('role="group"');
+    expect(strip).not.toContain('role="img"');
+    expect(strip).toMatch(/aria-label="The agent&#39;s 4 tool calls over 5\.0 s\. Each mark links to its step in the list below\."/);
+    expect(html).toMatch(/<svg class="trace strip"[^>]*><g aria-hidden="true">.*?<\/g><a href="#step-\d+" class="mark-link">/);
+    expect(html).toContain('<a class="skip skip-over" href="#steps">Skip the chart of tool calls</a>');
+    expect(html).toContain('<ol class="turns" id="steps">');
+    // The pane is an empty, hidden slot for the script; the script is loaded from the head without defer.
+    expect(html).toContain('<div class="player has-previews" data-player>');
+    expect(html).toContain('<div class="pane-col"><aside class="pane" aria-label="The file a step wrote" hidden></aside></div>');
+    expect(html).toContain('<script src="../site.js"></script>');
+    // A run whose steps wrote no file has no pane and no button.
+    const bare = timeline();
+    bare.events = bare.events.filter((e) => e.kind !== 'tool' || e.preview === null);
+    bare.previews = [];
+    bare.counts = { ...bare.counts, tool_calls: 2, writes: 0 };
+    expect(timelineProblem(bare)).toBeNull();
+    const res2 = results([good()]);
+    putTimeline(res2, stableStringify(bare));
+    const html2 = runHtml(build(res2));
+    expect(html2).toContain('<div class="player" data-player>');
+    expect(html2).not.toMatch(/pane-col|call-open/);
   });
 
   it('never changes a number: the index and the data are the same with a timeline, without one and with a bad one', () => {
@@ -1399,12 +1432,12 @@ describe('run timeline', () => {
     const strip = timelineStrip(t);
     expect(strip).toContain('class="unknown"');
     expect(strip).toContain('7 later events are not kept (limit MAX_TIMELINE_EVENTS)');
-    expect(strip).toMatch(/aria-label="The agent&#39;s first \d+ kept tool calls over 60\.0 s; 7 later events are not kept"/);
+    expect(strip).toMatch(/aria-label="The agent&#39;s first \d+ kept tool calls over 60\.0 s; 7 later events are not kept\. Each mark links to its step in the list below\."/);
     expect(strip).toMatch(/\d+ calls? kept</);
     expect(strip).not.toMatch(/NaN|Infinity|undefined/);
     const res = results([good()]);
     putTimeline(res, stableStringify(t));
-    expect(runHtml(build(res))).toContain('<div class="player" data-player data-cut="1">');
+    expect(runHtml(build(res))).toContain(' data-player data-cut="1">');
   });
 
   it('gives the same bytes for the same timeline from two places', () => {
@@ -1507,6 +1540,42 @@ describe('behaviour chart', () => {
     expect(html.match(/data-until=/g)).toHaveLength(1);
   });
 
+  it('reserves a readout under each chart, with a slot a column and a range over the listed changes', () => {
+    const r = good();
+    const s = r.grade.scenarios[0] as unknown as Record<string, unknown>;
+    const n = 5;
+    Object.assign(s, { states: played(n, (i) => ({ current: { [BAD]: i }, effects: i === 2 ? ['<b>burn</b>'] : [], tags: {} })).states });
+    const html = noOwnScript(runHtml(build(results([r]))));
+    const scrub = /<div class="scrub" data-scrub>.*?<\/div>/s.exec(html)![0];
+    // A native range input over the rows of the values table, named, with the first row's time as its value text.
+    expect(scrub).toMatch(new RegExp(`<label class="scrub-range"><span class="scrub-label">Step through the changes<span class="vh"> of scenario [^<]+</span></span><input type="range" min="0" max="${n - 1}" step="1" value="0" aria-valuetext="From 0 s until 1 s"></label>`));
+    expect(scrub).toContain('<p class="readout"><span class="ro-time">From 0 s until 1 s</span>');
+    // One slot a column of the table, in the table's order, each with the first row's value; the last holds what is held.
+    const columns = /<table class="plain frames-table">.*?<thead><tr><th scope="col">Time \(s\)<\/th>(.*?)<\/tr><\/thead>/s.exec(html)![1].match(/<th scope="col">/g)!.length;
+    expect(scrub.match(/data-slot/g)).toHaveLength(columns);
+    expect(scrub).toMatch(/<span class="ro-item"><span class="ro-name">[^<]*&lt;img src=x onerror=alert\(1\)&gt;<\/span> <b data-slot>0<\/b><\/span>/);
+    // The widest text the last slot will hold is laid out unseen, so the slot never grows; it is escaped like any name.
+    expect(scrub).toMatch(/<span class="ro-item ro-held"><span class="ro-name">Held \(effects, abilities, tags\)<\/span> <b data-slot>none<\/b><span class="ro-sizer" aria-hidden="true">[^<]*&lt;b&gt;burn&lt;\/b&gt;<\/span><\/span>/);
+    expect(html).not.toMatch(/<img|<script|<b>burn/);
+    // A scenario whose table lists one time only has nothing to step through.
+    Object.assign(s, { states: played(1, () => ({ current: { h: 1 }, effects: ['e'], tags: {} })).states, checks: [] });
+    const one = noOwnScript(runHtml(build(results([r]))));
+    expect(/<div class="scrub" data-scrub>.*?<\/div>/s.exec(one)?.[0] ?? '').not.toContain('type="range"');
+  });
+
+  it('explains the marks its charts use in a legend, and says in words where the map places each controller', () => {
+    const html = runHtml(build(results([good()])));
+    const legend = /<ul class="legend" aria-label="How a scenario chart is drawn">.*?<\/ul>/s.exec(html)![0];
+    expect(legend).toContain('an attribute&#39;s value'.replace('&#39;', "'"));
+    expect(legend).toContain('a check at the time it is made');
+    expect(legend).not.toContain('a limit stopped the drawing here');
+    const view = scenarioView({ scenario: 'x', status: 'graded', pass: true, checks: [], events: [], states: [], replay: { scenario: { pack: { controllers: [{ id: BAD, position: [0, 0], team: 'red' }, { id: 'b', position: [3, 4] }] } } } } as never);
+    expect(placementWords(view)).toBe(`${BAD} (team red) at 0, 0; b at 3, 4`);
+    const map = placementMap(view)!;
+    expect(map).toContain('role="img" aria-label="Controllers seen from above: &lt;img src=x onerror=alert(1)&gt; (team red) at 0, 0; b at 3, 4"');
+    expect(chartLegend([])).toBe('');
+  });
+
   it('stops a line cut by MAX_CHART_POINTS where it was cut, with no end value', () => {
     const n = 501;
     const view = scenarioView(played(n, (i) => ({ current: { [BAD]: i }, effects: [], tags: {} })) as never);
@@ -1518,14 +1587,14 @@ describe('behaviour chart', () => {
     expect(chart).toMatch(/<path class="line" d="[^"]*H571\.2"\/>/);
     expect(chart).not.toContain('line-end');
     expect(chart).toContain('class="cut"');
-    expect(chart).toContain(`0 → … (not charted from ${MAX_CHART_POINTS} s)`);
-    expect(chart).not.toContain('→ 399');
+    expect(chart).toContain(`from 0 (not charted from ${MAX_CHART_POINTS} s)`);
+    expect(chart).not.toContain('to 399');
     expect(chart).not.toContain(BAD);
     expect(view.notes.join(' ')).toContain('the line stops at 400 s, after 400 changes (limit MAX_CHART_POINTS); later values are not charted');
-    // A cut on the last frame is still a cut: no end value, no "0 → 399".
+    // A cut on the last frame is still a cut: no end value, no "0 to 399".
     const edge = scenarioChart(scenarioView(played(MAX_CHART_POINTS + 1, (i) => ({ current: { h: i }, effects: [], tags: {} })) as never), 'x');
     expect(edge).not.toContain('line-end');
-    expect(edge).toContain(`0 → … (not charted from ${MAX_CHART_POINTS} s)`);
+    expect(edge).toContain(`from 0 (not charted from ${MAX_CHART_POINTS} s)`);
     const whole = scenarioChart(scenarioView(played(5, (i) => ({ current: { h: i }, effects: [], tags: {} })) as never), 'x');
     expect(whole).toContain('line-end');
     expect(whole).not.toContain('class="cut"');

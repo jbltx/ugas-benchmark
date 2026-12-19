@@ -6,8 +6,8 @@
 import { readFileSync } from 'node:fs';
 import type { ResultRecord, ScenarioResult } from '../result.ts';
 import type { Timeline, TimelineEvent, ToolEvent } from '../timeline.ts';
-import { scenarioView, shortName, fmtValue } from './behaviour.ts';
-import { CATEGORY_LABEL, esc, fmtMs, placementMap, scenarioChart, timelineStrip, yamlHtml } from './charts.ts';
+import { scenarioView, shortName, fmtValue, type ScenarioView } from './behaviour.ts';
+import { CATEGORY_LABEL, chartLegend, esc, fmtMs, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from './charts.ts';
 import { compareStrings } from '../grader/util.ts';
 import { allowedTools, failedStage, GRADED, GRADED_LABEL, gradedOf, groupBy, NOT_COUNTED_RULE, notCountedReasons, OUTCOME_LABEL, OUTCOMES, pairKey, PASS_RATE_RULE, shellWords, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, tokenSourcesNote, type Counts, type Graded, type MatrixCell, type TokenBreakdown, type Outcome, type RunEntry, type RunSummary, type SiteData } from './model.ts';
 
@@ -138,7 +138,7 @@ export function page(ctx: PageContext, title: string, body: string): string {
 <meta http-equiv="Content-Security-Policy" content="${CONTENT_POLICY}">
 <title>${esc(fullTitle)}</title>
 <link rel="stylesheet" href="${up(ctx)}style.css">
-<script src="${up(ctx)}site.js" defer></script>
+<script src="${up(ctx)}site.js"></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -213,7 +213,7 @@ export function indexPage(ctx: PageContext, data: SiteData, runsBySlug: Map<stri
       const cell = index.get(pairKey(task, c.config_id));
       return cell === undefined ? '<td><span class="none">no run</span></td>' : cellHtml(cell);
     }).join('')}</tr>`).join('\n');
-    matrix = `<div class="scroll"><table class="matrix">
+    matrix = `<div class="scroll" data-label="Tasks by model table"><table class="matrix">
 ${caption(ctx, 'Each run of each task for each configuration, with its cost, wall time and tokens; each links to its run.')}
 <thead><tr><th scope="col">Task</th>${head}</tr></thead>
 <tbody>
@@ -224,7 +224,7 @@ ${rows}
     // data.matrix is sorted by task, then configuration: one row per occupied pair, grouped by task.
     const rows = data.matrix.map((m) => `<tr>${taskTh(m.task)}<td>${t(m.config)}</td>${cellHtml(m)}</tr>`).join('\n');
     matrix = `<p class="note">${data.tasks.length} tasks and ${data.configs.length} configurations make ${cells} cells, more than ${matrixCells} (limit MAX_MATRIX_CELLS), so each task and configuration that has runs is listed on its own row instead of a full table. No run is left out.</p>
-<div class="scroll"><table class="matrix">
+<div class="scroll" data-label="Tasks by model table"><table class="matrix">
 ${caption(ctx, 'Each run of each task for each configuration that has runs, with its cost, wall time and tokens; each links to its run.')}
 <thead><tr><th scope="col">Task</th><th scope="col">Model and driver</th><th scope="col">Runs</th></tr></thead>
 <tbody>
@@ -244,7 +244,7 @@ ${rows}
 </section>
 <section>
 <h2 id="leaderboard">Leaderboard</h2>
-<div class="scroll"><table class="board">
+<div class="scroll" data-label="Leaderboard table"><table class="board">
 ${caption(ctx, 'One row per model and driver configuration. Each square is one run and links to it.')}
 <thead><tr><th scope="col">Model and driver</th><th scope="col">Runs</th><th scope="col">Pass rate</th><th scope="col">Unsupported</th><th scope="col">Runner failures</th><th scope="col">Behaviour checks passed</th><th scope="col">Median cost</th><th scope="col">Median wall time</th><th scope="col">Median tokens (all kinds)</th></tr></thead>
 <tbody>
@@ -264,7 +264,7 @@ ${matrix}
 </section>
 <section>
 <h2 id="provenance">Provenance</h2>
-<div class="scroll"><table class="plain">
+<div class="scroll" data-label="Set-up table"><table class="plain">
 ${caption(ctx, 'What the runs were made with. "mixed" lists each value and its number of runs.')}
 <thead><tr><th scope="col">Item</th><th scope="col">Value</th></tr></thead>
 <tbody>
@@ -299,7 +299,22 @@ export interface TimelineView { timeline: Timeline | null; note: string | null; 
 export const NO_TIMELINE: TimelineView = { timeline: null, note: null, finals: new Map() };
 
 const isYaml = (rel: string) => /\.ya?ml$/i.test(rel);
-const codeBlock = (rel: string, text: string) => `<pre class="code"><code>${isYaml(rel) ? yamlHtml(text) : esc(text)}</code></pre>`;
+/**
+ * A file's text. The box scrolls both ways, so it takes keyboard focus (the arrow keys then scroll it in
+ * every browser) and has a name.
+ */
+const codeBlock = (rel: string, text: string) => `<pre class="code" tabindex="0" role="group" aria-label="${esc(`File contents: ${bound(rel, 300)}`)}"><code>${isYaml(rel) ? yamlHtml(text) : esc(text)}</code></pre>`;
+/** Lines and characters above which a check's value gets a box of fixed height that scrolls; a shorter one is shown whole. */
+const VALUE_CLIP_LINES = 10;
+const VALUE_CLIP_CHARS = 400;
+/** A check's observed or expected value as indented JSON. A long one is clipped to a box that scrolls and takes keyboard focus. */
+function valueBlock(v: unknown): string {
+  const text = bound(JSON.stringify(v ?? null, null, 1));
+  const long = text.length > VALUE_CLIP_CHARS || text.split('\n').length > VALUE_CLIP_LINES;
+  return `<pre${long ? ' class="clip" tabindex="0" role="group" aria-label="Value, scrolls"' : ''}>${esc(text)}</pre>`;
+}
+/** A box that scrolls sideways when the page is narrower than what it holds. `label` names it for the script, which makes it focusable only while it does scroll. */
+const scrollBox = (label: string, inner: string) => `<div class="scroll" data-label="${esc(label)}">${inner}</div>`;
 const listOf = (items: string[], max: number, what: string) => (items.length === 0 ? none() : `<ul class="tight">${items.slice(0, max).map((x) => `<li>${t(x, 300)}</li>`).join('')}${items.length > max ? `<li class="note">[truncated: showing ${max} of ${items.length} ${what}; ${items.length - max} more not shown]</li>` : ''}</ul>`);
 
 /** The timeline section of a run page: the strip, then every step in order with the file each write left. */
@@ -326,7 +341,7 @@ function timelineSection(view: TimelineView): string {
     const preview = p === null
       ? (e.preview_cut ? '<p class="note">The file after this step is not kept in the timeline (a limit, or text that looked like a credential).</p>' : '')
       : `<details class="preview" data-path="${esc(p.path)}"><summary>The file after this step <span class="sub">${plural(p.lines, 'line')}, ${fmtNum(p.bytes)} bytes${view.finals.get(p.path) === p.sha256 ? ', the same as the final file' : ''}</span></summary>${p.cut ? `<p class="note">truncated: showing the first ${fmtNum(Buffer.byteLength(p.text))} of ${fmtNum(p.bytes)} bytes</p>` : ''}${p.scrubbed ? '<p class="note">Paths outside the work directory in this file are replaced by &lt;path&gt;.</p>' : ''}${codeBlock(p.path, p.text)}</details>`;
-    return `<li id="step-${step}" class="call call-${e.category} is-${e.status}"><div class="call-line"><span class="call-n">${step}</span><span class="call-t">${esc(fmtMs(e.t_ms))}</span><span class="call-tool">${esc(e.tool)}</span>${where}${status === '' ? '' : `<span class="call-status">${esc(status)}</span>`}</div>${e.detail === null ? '' : `<code class="call-detail">${t(e.detail, 400)}</code>`}${preview}</li>`;
+    return `<li id="step-${step}" class="call call-${e.category} is-${e.status}"><div class="call-line"><span class="call-n">${step}</span><span class="call-t">${esc(fmtMs(e.t_ms))}</span><span class="call-tool">${esc(e.tool)}</span>${where}${status === '' ? '' : `<span class="call-status">${esc(status)}</span>`}${p === null ? '' : `<button type="button" class="call-open" aria-pressed="false" aria-label="Show file after step ${step}">Show file</button>`}</div>${e.detail === null ? '' : `<code class="call-detail">${t(e.detail, 400)}</code>`}${preview}</li>`;
   };
   const each = (e: TimelineEvent) => {
     if (e.kind === 'turn') {
@@ -344,48 +359,69 @@ function timelineSection(view: TimelineView): string {
   tl.events.forEach(each);
   close();
   const used = (['write', 'run', 'read', 'learn', 'other'] as const).filter((k) => tl.events.some((e) => e.kind === 'tool' && e.category === k));
+  // The pane is an empty slot the script fills: the style sheet reserves its place before the first paint, so nothing moves when it is filled.
+  const hasPreviews = tl.events.some((e) => e.kind === 'tool' && e.preview !== null);
   return `<p>${plural(c.tool_calls, 'tool call')} in ${plural(c.turns, 'model response')}${tl.duration_ms === null ? '' : ` over ${fmtMs(tl.duration_ms)}`}: ${plural(c.writes, 'file write')}, ${plural(c.errors, 'failed call')}, ${plural(c.denials, 'denied call')}. ${tl.clock === 'transcript' ? 'Times are the transcript\'s own, counted from its first line.' : 'The transcript carries no times, so steps are in order only.'} Tool output and the model's own text are not kept.</p>
-${cuts.length > 0 ? `<p class="note">${esc(cuts.join('; '))}.</p>\n` : ''}<div class="scroll">${timelineStrip(tl)}</div>
+${cuts.length > 0 ? `<p class="note">${esc(cuts.join('; '))}.</p>\n` : ''}${c.tool_calls > 0 ? '<a class="skip skip-over" href="#steps">Skip the chart of tool calls</a>\n' : ''}${scrollBox('Chart of tool calls', timelineStrip(tl))}
 <ul class="legend" aria-label="How a tool call is marked">${used.map((k) => `<li><span class="swatch swatch-${k}"></span>${CATEGORY_LABEL[k].toLowerCase()}</li>`).join('')}<li><span class="swatch swatch-bad"></span>a cross under a mark: the call failed or was denied</li></ul>
-<div class="player" data-player${tl.cut.events + tl.cut.previews > 0 ? ' data-cut="1"' : ''}>
-<ol class="turns">
+<div class="player${hasPreviews ? ' has-previews' : ''}" data-player${tl.cut.events + tl.cut.previews > 0 ? ' data-cut="1"' : ''}>
+<ol class="turns" id="steps">
 ${items.join('\n')}
-</ol>
+</ol>${hasPreviews ? '\n<div class="pane-col"><aside class="pane" aria-label="The file a step wrote" hidden></aside></div>' : ''}
 </div>`;
 }
 
-/** One scenario: its chart (when the record holds state frames), where it places its controllers, and its checks. */
-function scenarioSection(ctx: PageContext, s: ScenarioResult, caps: PageCaps, chart: boolean): string {
+/**
+ * The readout under a chart: the values at one time, one fixed slot a column of the values table, filled
+ * here with the first listed time. With the script, a pointer over the chart or the range input moves it
+ * through the table's rows by changing the text of the slots alone, so nothing around it moves. Without
+ * the script the style sheet does not show it: the table under it says the same.
+ */
+function readoutHtml(view: ScenarioView, name: string): string {
+  if (view.rows.length === 0) return '';
+  const first = view.rows[0];
+  const next = view.rows.length > 1 ? view.rows[1].t : view.rowsUntil;
+  const when = `From ${fmtValue(first.t)} s${next === null ? ' on' : ` until ${fmtValue(next)} s`}`;
+  const last = view.columns.length - 1;
+  // The longest text the last slot will hold, laid out unseen in the same place, so the slot is as tall from the start as it will ever be.
+  const longest = view.rows.reduce((a, r) => ((r.cells[last] ?? '').length > a.length ? r.cells[last] : a), '');
+  const slots = view.columns.map((c, k) => `<span class="ro-item${k === last ? ' ro-held' : ''}"><span class="ro-name">${t(c, 120)}</span> <b data-slot>${first.cells[k] === '' || first.cells[k] === undefined ? 'none' : t(first.cells[k], 300)}</b>${k === last && longest !== '' ? `<span class="ro-sizer" aria-hidden="true">${t(longest, 300)}</span>` : ''}</span>`).join('');
+  const range = view.rows.length < 2 ? '' : `<label class="scrub-range"><span class="scrub-label">Step through the changes<span class="vh"> of scenario ${esc(shortName(name))}</span></span><input type="range" min="0" max="${view.rows.length - 1}" step="1" value="0" aria-valuetext="${esc(when)}"></label>`;
+  return `<div class="scrub" data-scrub>${range}<p class="readout"><span class="ro-time">${esc(when)}</span>${slots}</p></div>`;
+}
+
+/** One scenario: its chart (when the record holds state frames), where it places its controllers, and its checks. `view` is null for a scenario past MAX_PAGE_CHARTS. */
+function scenarioSection(ctx: PageContext, s: ScenarioResult, caps: PageCaps, view: ScenarioView | null): string {
   const name = bound(String(s.scenario), 200);
   const replay = (s as Record<string, unknown>).replay;
   const sc = typeof replay === 'object' && replay !== null ? (replay as Record<string, unknown>).scenario : null;
   const title = typeof sc === 'object' && sc !== null && typeof (sc as Record<string, unknown>).title === 'string' ? ((sc as Record<string, unknown>).title as string) : null;
   const { shown, note } = shownChecks(s.checks, caps.checks);
-  const rows = shown.map((c) => `<tr><th scope="row">${t(String(c.check))}</th><td><span class="result result-${c.pass ? 'pass' : 'fail'}">${c.pass ? 'pass' : 'fail'}</span></td><td><pre>${t(JSON.stringify(c.observed ?? null, null, 1))}</pre></td><td><pre>${t(JSON.stringify(c.expected ?? null, null, 1))}</pre></td></tr>`).join('\n');
+  const rows = shown.map((c) => `<tr><th scope="row">${t(String(c.check))}</th><td><span class="result result-${c.pass ? 'pass' : 'fail'}">${c.pass ? 'pass' : 'fail'}</span></td><td>${valueBlock(c.observed)}</td><td>${valueBlock(c.expected)}</td></tr>`).join('\n');
   const failing = s.checks.filter((c) => c.pass !== true).length;
   let drawing: string;
-  if (chart) {
-    const view = scenarioView(s);
+  if (view !== null) {
     const map = placementMap(view);
-    const frames = view.rows.length === 0 ? '' : `<details class="frames"><summary>Values at each change</summary><div class="scroll"><table class="plain frames-table"${view.rowsUntil === null ? '' : ` data-until="${esc(String(view.rowsUntil))}"`}>
+    const frames = view.rows.length === 0 ? '' : `<details class="frames"><summary>Values at each change</summary>${scrollBox(`Values of scenario ${shortName(name)}`, `<table class="plain frames-table"${view.rowsUntil === null ? '' : ` data-until="${esc(String(view.rowsUntil))}"`}>
 ${caption(ctx, `Scenario ${name}: the charted values at each time one of them changes`)}
 <thead><tr><th scope="col">Time (s)</th>${view.columns.map((c) => `<th scope="col">${t(c, 120)}</th>`).join('')}</tr></thead>
 <tbody>
 ${view.rows.map((r) => `<tr data-t="${esc(String(r.t))}"><th scope="row">${esc(fmtValue(r.t))}</th>${r.cells.map((c) => `<td>${c === '' ? '' : t(c, 300)}</td>`).join('')}</tr>`).join('\n')}
 ${view.rowsUntil === null ? '' : `<tr class="not-listed"><th scope="row">${esc(fmtValue(view.rowsUntil))}</th><td colspan="${view.columns.length}">Values from this time on are not listed (a limit; see the note above).</td></tr>\n`}</tbody>
-</table></div></details>`;
-    drawing = view.controllers.length === 0 && view.steps.length === 0
+</table>`)}</details>`;
+    const drawn = view.controllers.length > 0 || view.steps.length > 0;
+    drawing = !drawn
       ? ''
-      : `<div class="scene${map === null ? '' : ' has-map'}"><div class="scroll">${scenarioChart(view, `Scenario ${shortName(name)} over ${fmtValue(view.duration)} seconds: attribute values, effects held and checks`)}</div>${map === null ? '' : `<figure class="map">${map}<figcaption>Where the scenario places its controllers, from above. Round and square marks are different teams.</figcaption></figure>`}</div>`;
-    drawing += `${view.notes.length > 0 ? `<p class="note">${esc(view.notes.join('; '))}.</p>` : ''}${frames}`;
+      : `<div class="scene${map === null ? '' : ' has-map'}">${scrollBox(`Chart of scenario ${shortName(name)}`, scenarioChart(view, `Scenario ${shortName(name)} over ${fmtValue(view.duration)} seconds: attribute values, effects held and checks. The table under the chart lists the same values.`))}${map === null ? '' : `<figure class="map">${map}<figcaption>Where the scenario places its controllers, seen from above: ${esc(placementWords(view))}. Round and square marks are different teams.</figcaption></figure>`}</div>`;
+    drawing += `${drawn ? readoutHtml(view, name) : ''}${view.notes.length > 0 ? `<p class="note">${esc(view.notes.join('; '))}.</p>` : ''}${frames}`;
   } else drawing = `<p class="note">No chart for this scenario: this page draws the first ${MAX_PAGE_CHARTS} (limit MAX_PAGE_CHARTS). Its checks are below.</p>`;
-  const table = `<div class="scroll"><table class="plain checks">
+  const table = `${scrollBox(`Checks of scenario ${shortName(name)}`, `<table class="plain checks">
 ${caption(ctx, `Scenario ${name}: ${s.status}, ${s.pass ? 'pass' : 'fail'}`)}
 <thead><tr><th scope="col">Check</th><th scope="col">Result</th><th scope="col">Observed</th><th scope="col">Expected</th></tr></thead>
 <tbody>
 ${rows}
 </tbody>
-</table></div>${note === null ? '' : `\n<p class="note">${esc(note)}</p>`}`;
+</table>`)}${note === null ? '' : `\n<p class="note">${esc(note)}</p>`}`;
   return `<article class="scenario scenario-${s.pass ? 'pass' : 'fail'}">
 <h3><span class="result result-${s.pass ? 'pass' : 'fail'}">${s.pass ? 'pass' : 'fail'}</span> ${esc(name)}${s.status === 'graded' ? '' : ` <span class="sub">${esc(s.status)}</span>`}</h3>
 ${title === null ? '' : `<p class="scenario-title">${t(title, 300)}</p>`}
@@ -428,7 +464,8 @@ export function runPage(ctx: PageContext, run: RunEntry, taskSlug: string, files
   }).join('\n');
   const scenarios = r.grade.scenarios;
   const scenNote = scenarios.length > caps.scenarios ? `<p class="note">truncated: showing ${caps.scenarios} of ${scenarios.length} scenarios; ${scenarios.length - caps.scenarios} more not shown. The behaviour check count above covers every scenario.</p>\n` : '';
-  const scen = scenNote + scenarios.slice(0, caps.scenarios).map((s, i) => scenarioSection(ctx, s, caps, i < MAX_PAGE_CHARTS)).join('\n');
+  const views = scenarios.slice(0, caps.scenarios).map((s, i) => (i < MAX_PAGE_CHARTS ? scenarioView(s) : null));
+  const scen = scenNote + chartLegend(views.filter((v) => v !== null)) + scenarios.slice(0, caps.scenarios).map((s, i) => scenarioSection(ctx, s, caps, views[i])).join('\n');
   const noScenario = `<p class="empty-state">No scenario was played.${stopped !== null && stopped !== 'behaviour' ? ` The ${stopped} stage did not pass, and a stage after a failing one is not run.` : ''}</p>`;
   const replayHtml = replays.length === 0 || replays.every((x) => x.href === null)
     ? '<p>Replay: not available yet</p>'
@@ -448,7 +485,7 @@ ${tiles}
 <section>
 <h2 id="stages">Stages</h2>
 <ol class="stages">${stageItems}</ol>
-<div class="scroll"><table class="plain">
+<div class="scroll" data-label="Stages table"><table class="plain">
 ${caption(ctx, 'Grade stages in order; a stage after a failing one is not run.')}
 <thead><tr><th scope="col">Stage</th><th scope="col">Status</th><th scope="col">Failures</th></tr></thead>
 <tbody>
@@ -474,7 +511,7 @@ ${filesNote ? `<p class="note">${esc(filesNote)}</p>` : ''}${fileHtml || '<p>Non
 <h2 id="record">Run record</h2>
 <h3>Flags</h3>
 ${flags}
-<div class="scroll"><table class="plain">
+<div class="scroll" data-label="Run record table"><table class="plain">
 ${caption(ctx, 'Run')}
 <tbody>
 <tr><th scope="row">Task</th><td><a href="../tasks/${taskSlug}.html">${t(r.task)}</a></td></tr>
@@ -512,7 +549,7 @@ ${note ? `<p class="note">${esc(note)}</p>` : ''}${brief === null ? '<p>The brie
 </section>
 ${runs.length === 0 ? '' : `<section>
 <h2>Runs</h2>
-<div class="scroll"><table class="plain">
+<div class="scroll" data-label="Runs table"><table class="plain">
 ${caption(ctx, 'Every run of this task; each model links to its run.')}
 <thead><tr><th scope="col">Model and driver</th><th scope="col">Outcome</th><th scope="col">Grader</th><th scope="col">Behaviour checks passed</th><th scope="col">Cost</th><th scope="col">Wall time</th><th scope="col">Tokens (all kinds)</th></tr></thead>
 <tbody>

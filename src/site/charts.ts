@@ -90,7 +90,7 @@ export function scenarioChart(view: ScenarioView, label: string): string {
       // Where the line stops: a limit on its points, the first frame not read, or the end.
       const end = Math.min(a.cut ?? D, knownEnd);
       const whole = a.cut === null && view.known === null;
-      const range = !whole ? `${fmtValue(a.first)} → … (not charted from ${fmtValue(end)} s)` : a.first === a.last ? fmtValue(a.first) : `${fmtValue(a.first)} → ${fmtValue(a.last)}`;
+      const range = !whole ? `from ${fmtValue(a.first)} (not charted from ${fmtValue(end)} s)` : a.first === a.last ? fmtValue(a.first) : `${fmtValue(a.first)} to ${fmtValue(a.last)}`;
       parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${esc(shortName(a.name))}</text><text class="lane-value" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(range)}</text>`);
       parts.push(`<rect class="lane-bg" x="${X0}" y="${n(y + 16)}" width="${X1 - X0}" height="${H}"/>`);
       let d = '';
@@ -115,15 +115,15 @@ export function scenarioChart(view: ScenarioView, label: string): string {
       for (const s of l.spans) {
         const w = Math.max(2, x(s.to) - x(s.from));
         const until = !s.held ? `to ${fmtValue(s.to)} s` : view.known === null ? 'on, still held at the end' : `on, still held in the last frame read (${fmtValue(s.to)} s on is not known)`;
-        parts.push(`<rect class="span span-${kind}${s.held ? ' span-held' : ''}" x="${n(x(s.from))}" y="${n(y + 16)}" width="${n(w)}" height="8" rx="2"><title>${esc(`${shortName(l.name)}${s.n > 1 ? ` ×${fmtValue(s.n)}` : ''}: ${fmtValue(s.from)} s ${until}`)}</title></rect>`);
+        parts.push(`<rect class="span span-${kind}${s.held ? ' span-held' : ''}" x="${n(x(s.from))}" y="${n(y + 15)}" width="${n(w)}" height="12" rx="2"><title>${esc(`${shortName(l.name)}${s.n > 1 ? ` ×${fmtValue(s.n)}` : ''}: ${fmtValue(s.from)} s ${until}`)}</title></rect>`);
         // Still held when the frames stop: an arrow head at the end says the bar does not end there.
-        if (s.held) parts.push(`<path class="held-end" d="M${n(x(s.from) + w)} ${n(y + 14)}l5 6l-5 6z"/>`);
-        if (s.n > 1 && w > 22) parts.push(`<text class="span-n" x="${n(x(s.from) + 4)}" y="${n(y + 23.5)}">×${esc(fmtValue(s.n))}</text>`);
+        if (s.held) parts.push(`<path class="held-end" d="M${n(x(s.from) + w)} ${n(y + 13)}l6 8l-6 8z"/>`);
+        if (s.n > 1 && w > 26) parts.push(`<text class="span-n" x="${n(x(s.from) + 4)}" y="${n(y + 24.5)}">×${esc(fmtValue(s.n))}</text>`);
       }
-      for (const t of l.executed) parts.push(`<line class="exec" x1="${n(x(t))}" x2="${n(x(t))}" y1="${n(y + 13)}" y2="${n(y + 27)}"/>`);
-      for (const t of l.rejected) parts.push(`<path class="rejected" d="M${n(x(t) - 3)} ${n(y + 17)}l6 6M${n(x(t) + 3)} ${n(y + 17)}l-6 6"><title>${esc(`rejected at ${fmtValue(t)} s`)}</title></path>`);
-      if (l.cut !== null) parts.push(cutMark(l.cut, y + 12, 16, `${shortName(l.name)}: not every mark from ${fmtValue(l.cut)} s on is drawn (limit MAX_LANE_MARKS)`));
-      y += 32;
+      for (const t of l.executed) parts.push(`<line class="exec" x1="${n(x(t))}" x2="${n(x(t))}" y1="${n(y + 12)}" y2="${n(y + 30)}"/>`);
+      for (const t of l.rejected) parts.push(`<path class="rejected" d="M${n(x(t) - 3)} ${n(y + 18)}l6 6M${n(x(t) + 3)} ${n(y + 18)}l-6 6"><title>${esc(`rejected at ${fmtValue(t)} s`)}</title></path>`);
+      if (l.cut !== null) parts.push(cutMark(l.cut, y + 12, 18, `${shortName(l.name)}: not every mark from ${fmtValue(l.cut)} s on is drawn (limit MAX_LANE_MARKS)`));
+      y += 34;
     }
   }
 
@@ -175,7 +175,34 @@ export function placementMap(view: ScenarioView): string | null {
     return `${shape}<text class="actor-name" x="${n(px(p.x))}" y="${n(py(p.y) - 9)}" text-anchor="middle">${esc(shortName(p.id))}</text>`;
   }).join('');
   const unit = ticks(extent)[1] ?? extent;
-  return `<svg class="placement" viewBox="0 0 ${S} ${S}" role="img" aria-label="Where the scenario places its controllers, seen from above"><rect class="lane-bg" x="1" y="1" width="${S - 2}" height="${S - 2}" rx="4"/>${dots}<line class="axis" x1="10" x2="${n(10 + unit * k)}" y1="${S - 8}" y2="${S - 8}"/><text class="tick" x="${n(14 + unit * k)}" y="${S - 5}">${esc(fmtValue(unit))}</text></svg>`;
+  return `<svg class="placement" viewBox="0 0 ${S} ${S}" role="img" aria-label="${esc(`Controllers seen from above: ${placementWords(view)}`)}"><rect class="lane-bg" x="1" y="1" width="${S - 2}" height="${S - 2}" rx="4"/>${dots}<line class="axis" x1="10" x2="${n(10 + unit * k)}" y1="${S - 8}" y2="${S - 8}"/><text class="tick" x="${n(14 + unit * k)}" y="${S - 5}">${esc(fmtValue(unit))}</text></svg>`;
+}
+
+/** Where each placed controller stands, in words: the map's text alternative. Names are untrusted: the caller escapes. */
+export function placementWords(view: ScenarioView): string {
+  return view.placed.map((p) => `${shortName(p.id)}${p.team === null ? '' : ` (team ${shortName(p.team)})`} at ${fmtValue(p.x)}, ${fmtValue(p.y)}`).join('; ');
+}
+
+/** What a scenario chart of this page draws, as a legend: only the marks at least one chart uses. Fixed text and drawings, nothing from a record. */
+export function chartLegend(views: ScenarioView[]): string {
+  const lanes = views.flatMap((v) => v.controllers);
+  const attrs = lanes.flatMap((c) => c.attributes);
+  const spans = lanes.flatMap((c) => c.spans);
+  const sw = (inner: string) => `<svg class="key" viewBox="0 0 26 14" aria-hidden="true">${inner}</svg>`;
+  const items: Array<[boolean, string, string]> = [
+    [views.some((v) => v.steps.length > 0), sw('<path class="step-mark" d="M9 3h8l-4 7z"/>'), 'something the scenario did'],
+    [attrs.length > 0, sw('<path class="line" d="M1 4H13V10H25"/>'), 'an attribute\'s value'],
+    [attrs.some((a) => a.expected.some((e) => e.pass)), sw('<path class="line" d="M1 7H25"/><circle class="chk chk-pass" cx="13" cy="7" r="4.5"/>'), 'the value a check expects, met'],
+    [attrs.some((a) => a.expected.some((e) => !e.pass)), sw('<g class="chk chk-fail"><circle class="chk-ring" cx="13" cy="7" r="6"/><path d="M9.5 3.5l7 7M16.5 3.5l-7 7"/></g>'), 'the value a check expects, not met'],
+    [spans.some((l) => l.spans.length > 0), sw('<rect class="span span-effect" x="1" y="1" width="24" height="12" rx="2"/>'), 'an effect, ability or tag while it is held'],
+    [spans.some((l) => l.spans.some((x) => x.held)), sw('<rect class="span span-effect" x="1" y="1" width="16" height="12" rx="2"/><path class="held-end" d="M17 -1l6 8l-6 8z"/>'), 'still held at the last moment charted'],
+    [spans.some((l) => l.executed.length > 0), sw('<line class="exec" x1="13" x2="13" y1="0" y2="14"/>'), 'an effect executed'],
+    [spans.some((l) => l.rejected.length > 0), sw('<path class="rejected" d="M10 4l6 6M16 4l-6 6"/>'), 'an effect rejected'],
+    [views.some((v) => v.checks.some((c) => c.t !== null)), sw('<g class="flag flag-pass"><rect x="3" y="0.75" width="20" height="12.5" rx="3"/><text x="13" y="10.5" text-anchor="middle">✓1</text></g>'), 'a check at the time it is made: ✓ passed, ✗ failed, with its number in the checks table'],
+    [views.some((v) => v.known !== null) || attrs.some((a) => a.cut !== null) || spans.some((l) => l.cut !== null), sw('<g class="cut"><line x1="13" x2="13" y1="0" y2="14"/></g>'), 'a limit stopped the drawing here; the note under the chart says which'],
+  ];
+  const shown = items.filter(([used]) => used);
+  return shown.length === 0 ? '' : `<ul class="legend" aria-label="How a scenario chart is drawn">${shown.map(([, key, words]) => `<li>${key}${words}</li>`).join('')}</ul>`;
 }
 
 export const CATEGORY_LABEL: Record<ToolCategory, string> = { write: 'Write and edit files', run: 'Run commands', read: 'Read and search', learn: 'Skills and web', other: 'Other tools' };
@@ -204,7 +231,10 @@ export function timelineStrip(tl: Timeline): string {
   const D = byTime ? tl.duration_ms! / 1000 : Math.max(1, tl.events.length - 1);
   const pos = new Map(tl.events.map((e, i) => [e, byTime ? (e.t_ms ?? 0) / 1000 : i]));
   const x = (t: number) => X0 + (Math.min(Math.max(t, 0), D) / D) * (X1 - X0);
-  const parts: string[] = [];
+  // What is drawn only (lanes, labels, axis) and the links, kept apart: the drawing is hidden from
+  // assistive technology, which gets the group's label and each link's own name.
+  const deco: string[] = [];
+  const links: string[] = [];
   let y = 4;
   // When later events were not kept, what is drawn stops at the last kept one.
   const cut = tl.cut.events > 0;
@@ -218,11 +248,11 @@ export function timelineStrip(tl: Timeline): string {
     const [min, max] = [Math.min(...vs), Math.max(...vs)];
     const H = 30;
     const yv = (v: number) => (max === min ? y + 16 + H / 2 : y + 16 + 3 + (1 - (v - min) / (max - min)) * (H - 6));
-    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">Context given to the model, in tokens</text><text class="lane-value" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(`${fmtK(vs[0])} → ${fmtK(vs[vs.length - 1])}`)}</text><rect class="lane-bg" x="${X0}" y="${n(y + 16)}" width="${X1 - X0}" height="${H}"/>`);
+    deco.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">Context given to the model, in tokens</text><text class="lane-value" x="${X1}" y="${n(y + 11)}" text-anchor="end">${esc(`${fmtK(vs[0])} to ${fmtK(vs[vs.length - 1])}`)}</text><rect class="lane-bg" x="${X0}" y="${n(y + 16)}" width="${X1 - X0}" height="${H}"/>`);
     let d = '';
     context.forEach((t, i) => { d += i === 0 ? `M${n(x(pos.get(t)!))} ${n(yv(t.context_tokens!))}` : `H${n(x(pos.get(t)!))}V${n(yv(t.context_tokens!))}`; });
-    parts.push(`<path class="line line-quiet" d="${d}H${n(x(shownEnd))}"/>`);
-    for (const t of context) parts.push(`<circle class="turn-dot" cx="${n(x(pos.get(t)!))}" cy="${n(yv(t.context_tokens!))}" r="2"><title>${esc(`Response ${t.turn}: ${t.context_tokens} tokens of context`)}</title></circle>`);
+    deco.push(`<path class="line line-quiet" d="${d}H${n(x(shownEnd))}"/>`);
+    for (const t of context) deco.push(`<circle class="turn-dot" cx="${n(x(pos.get(t)!))}" cy="${n(yv(t.context_tokens!))}" r="2"><title>${esc(`Response ${t.turn}: ${t.context_tokens} tokens of context`)}</title></circle>`);
     y += 16 + H + 8;
   }
 
@@ -231,13 +261,13 @@ export function timelineStrip(tl: Timeline): string {
   for (const cat of CATEGORY_ORDER) {
     const mine = tools.filter((e) => e.category === cat);
     if (mine.length === 0) continue;
-    parts.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${CATEGORY_LABEL[cat]}</text><text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${mine.length} ${mine.length === 1 ? 'call' : 'calls'}${cut ? ' kept' : ''}</text><line class="rail" x1="${X0}" x2="${X1}" y1="${n(y + 23)}" y2="${n(y + 23)}"/>`);
+    deco.push(`<text class="lane-name" x="${X0}" y="${n(y + 11)}">${CATEGORY_LABEL[cat]}</text><text class="lane-kind" x="${X1}" y="${n(y + 11)}" text-anchor="end">${mine.length} ${mine.length === 1 ? 'call' : 'calls'}${cut ? ' kept' : ''}</text><line class="rail" x1="${X0}" x2="${X1}" y1="${n(y + 23)}" y2="${n(y + 23)}"/>`);
     for (const e of mine) {
       const at = pos.get(e)!;
       const x0 = x(at);
       const w = byTime && e.duration_ms !== null ? Math.max(4, x(at + e.duration_ms / 1000) - x0) : 4;
       const bad = e.status === 'error' || e.status === 'denied';
-      parts.push(`<a href="#step-${stepOf.get(e)}" class="mark-link"><title>${esc(`Step ${stepOf.get(e)}. ${toolSummary(e)}`)}</title><rect class="hit" x="${n(x0 - 3)}" y="${n(y + 14)}" width="${n(w + 6)}" height="18"/><rect class="mark mark-${cat} is-${e.status}${e.preview !== null ? ' has-preview' : ''}" x="${n(x0)}" y="${n(y + 17)}" width="${n(w)}" height="12" rx="2"/>${bad ? `<path class="bad bad-${e.status}" d="M${n(x0 + w / 2 - 3)} ${n(y + 32)}l6 6M${n(x0 + w / 2 + 3)} ${n(y + 32)}l-6 6"/>` : ''}</a>`);
+      links.push(`<a href="#step-${stepOf.get(e)}" class="mark-link"><title>${esc(`Step ${stepOf.get(e)}. ${toolSummary(e)}`)}</title><rect class="hit" x="${n(x0 - 4)}" y="${n(y + 11)}" width="${n(w + 8)}" height="24"/><rect class="mark mark-${cat} is-${e.status}${e.preview !== null ? ' has-preview' : ''}" x="${n(x0)}" y="${n(y + 17)}" width="${n(w)}" height="12" rx="2"/>${bad ? `<path class="bad bad-${e.status}" d="M${n(x0 + w / 2 - 3)} ${n(y + 32)}l6 6M${n(x0 + w / 2 + 3)} ${n(y + 32)}l-6 6"/>` : ''}</a>`);
     }
     y += mine.some((e) => e.status === 'error' || e.status === 'denied') ? 44 : 36;
   }
@@ -245,9 +275,11 @@ export function timelineStrip(tl: Timeline): string {
   const end = tl.events.find((e) => e.kind === 'end');
   const endMark = end === undefined ? '' : `<line class="end-line" x1="${n(x(pos.get(end)!))}" x2="${n(x(pos.get(end)!))}" y1="2" y2="${n(bottom)}"><title>${esc(`End: ${end.outcome}`)}</title></line>`;
   const height = bottom + 24;
-  const label = `The agent's ${cut ? `first ${tools.length} kept` : tools.length} tool calls ${byTime ? `over ${fmtMs(tl.duration_ms)}` : 'in order'}${cut ? `; ${tl.cut.events} later events are not kept` : ''}`;
+  const label = `The agent's ${cut ? `first ${tools.length} kept` : tools.length} tool calls ${byTime ? `over ${fmtMs(tl.duration_ms)}` : 'in order'}${cut ? `; ${tl.cut.events} later events are not kept` : ''}. Each mark links to its step in the list below.`;
   const unknown = cut && shownEnd < D ? `<g class="unknown"><title>${esc(`${tl.cut.events} later events are not kept (limit MAX_TIMELINE_EVENTS)`)}</title><rect x="${n(x(shownEnd))}" y="2" width="${n(X1 - x(shownEnd))}" height="${n(Math.max(0, bottom - 2))}"/></g>` : '';
-  return `<svg class="trace strip" viewBox="0 0 ${W} ${n(height)}" role="img" aria-label="${esc(label)}">${endMark}${unknown}${parts.join('')}${byTime ? axis(bottom, D, x, ' s') : `<line class="axis" x1="${X0}" x2="${X1}" y1="${n(bottom)}" y2="${n(bottom)}"/><text class="tick" x="${X0}" y="${n(bottom + 16)}">in order: the transcript carries no times</text>`}</svg>`;
+  const axisHtml = byTime ? axis(bottom, D, x, ' s') : `<line class="axis" x1="${X0}" x2="${X1}" y1="${n(bottom)}" y2="${n(bottom)}"/><text class="tick" x="${X0}" y="${n(bottom + 16)}">in order: the transcript carries no times</text>`;
+  // A group, not an image: an image's children are presentational, and these marks are links.
+  return `<svg class="trace strip" viewBox="0 0 ${W} ${n(height)}" role="group" aria-label="${esc(label)}"><g aria-hidden="true">${endMark}${unknown}${deco.join('')}${axisHtml}</g>${links.join('')}</svg>`;
 }
 
 /**

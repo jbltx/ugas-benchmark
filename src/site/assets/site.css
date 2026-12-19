@@ -87,7 +87,8 @@
 *, *::before, *::after { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; scroll-padding-top: 1rem; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 400 1rem/1.5 var(--body); }
-main { max-width: 76rem; margin: 0 auto; padding: 1.5rem 1.25rem 4rem; }
+/* The page column is the container the parts lay themselves out from, whatever the window is. */
+main { max-width: 76rem; margin: 0 auto; padding: 1.5rem 1.25rem 4rem; container: page / inline-size; }
 section { margin-top: 3rem; }
 h1, h2, h3 { font-family: var(--display); font-weight: 600; line-height: 1.1; margin: 0; text-wrap: balance; }
 h1 { font-size: clamp(2.2rem, 5vw, 3.4rem); letter-spacing: -0.01em; }
@@ -95,7 +96,7 @@ h2 { font-size: 1.75rem; margin-bottom: 1rem; padding-top: 0.75rem; border-top: 
 h3 { font-size: 1.25rem; margin: 1.5rem 0 0.5rem; }
 p { margin: 0.5rem 0; max-width: 72ch; }
 a { color: var(--accent); text-underline-offset: 0.15em; }
-a:focus-visible, summary:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 code, pre { font-family: var(--mono); font-size: 0.86em; }
 pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 ul, ol { margin: 0.5rem 0; padding-left: 1.25rem; }
@@ -105,8 +106,9 @@ ul, ol { margin: 0.5rem 0; padding-left: 1.25rem; }
 .sub { display: block; font: 400 0.8rem/1.35 var(--body); letter-spacing: 0; }
 .scroll { overflow-x: auto; }
 
-.skip { position: absolute; left: -999rem; }
-.skip:focus { left: 0.5rem; top: 0.5rem; background: var(--surface); padding: 0.4rem 0.7rem; z-index: 3; }
+/* Out of sight until it takes focus, without an offset that would widen a right-to-left page. */
+.skip { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip:focus { position: static; display: inline-block; width: auto; height: auto; overflow: visible; clip-path: none; background: var(--surface); padding: 0.4rem 0.7rem; margin: 0.5rem; }
 .banner { margin: 0; max-width: none; padding: 0.45rem 1.25rem; background: var(--hold-bg); color: var(--hold); border-bottom: 2px solid var(--hold); text-align: center; }
 .preview-mark { color: var(--hold); font-weight: 600; }
 .top { display: flex; flex-wrap: wrap; gap: 0.5rem 2rem; align-items: baseline; justify-content: space-between; max-width: 76rem; margin: 0 auto; padding: 1rem 1.25rem 0; }
@@ -229,8 +231,25 @@ a.pip:hover { outline: 2px solid var(--ink); outline-offset: 1px; }
 .scene.has-map { display: grid; grid-template-columns: minmax(0, 1fr) 11rem; gap: 1rem; align-items: start; }
 .map { margin: 0; }
 .map figcaption { font-size: 0.75rem; color: var(--muted); }
-.readout { min-height: 1.4rem; margin: 0.2rem 0 0; font-size: 0.85rem; color: var(--muted); font-variant-numeric: tabular-nums; max-width: none; }
-.readout b { color: var(--ink); font-weight: 600; }
+/* The readout under a chart, for the script only. Its slots are in the page from the start, in a grid
+   of fixed cells: moving the playhead changes their text and never their place. */
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.scrub { display: none; margin-top: 0.4rem; max-width: 60rem; }
+html.js .scrub { display: block; }
+.scrub-range { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.75rem; align-items: center; font-size: 0.85rem; color: var(--muted); }
+.scrub-range input { width: 100%; min-height: 1.5rem; margin: 0; accent-color: var(--accent); }
+.readout { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: 0.15rem 1.5rem; margin: 0.3rem 0 0; max-width: none; font-size: 0.85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ro-time { grid-column: 1 / -1; color: var(--ink); font-weight: 600; }
+.ro-item { display: flex; gap: 0.75rem; justify-content: space-between; align-items: baseline; border-top: 1px solid var(--line); padding-top: 0.15rem; min-width: 0; }
+.ro-name { overflow-wrap: anywhere; min-width: 0; }
+.ro-item b { color: var(--ink); font-weight: 600; text-align: right; overflow-wrap: anywhere; min-width: 0; }
+.ro-held { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr); }
+.ro-held b, .ro-sizer { grid-area: 1 / 2; text-align: right; overflow-wrap: anywhere; }
+.ro-sizer { visibility: hidden; font-weight: 600; }
+.readout.is-unknown .ro-item { visibility: hidden; }
+@media (pointer: coarse) {
+  .scrub-range input { min-height: 2.75rem; }
+}
 details { margin-top: 0.6rem; }
 summary { cursor: pointer; font-weight: 600; }
 summary .sub { display: inline; margin-left: 0.5rem; font-weight: 400; }
@@ -263,7 +282,7 @@ summary .sub { display: inline; margin-left: 0.5rem; font-weight: 400; }
 .call-run { border-color: var(--cat-run); }
 .call-read { border-color: var(--cat-read); }
 .call-learn { border-color: var(--cat-learn); }
-.call:target, .call.is-current { outline: 2px solid var(--accent); outline-offset: -2px; }
+.call:target { outline: 2px solid var(--accent); outline-offset: -2px; }
 .call-line { display: flex; flex-wrap: wrap; gap: 0.15rem 0.75rem; align-items: baseline; }
 .call-n { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 1.6rem; }
 .call-t { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 0.8rem; min-width: 3.6rem; }
@@ -275,20 +294,44 @@ summary .sub { display: inline; margin-left: 0.5rem; font-weight: 400; }
 .is-error .call-status::before, .is-denied .call-status::before { content: "✗ "; }
 .call-detail { display: block; margin-top: 0.2rem; color: var(--muted); font-size: 0.8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .preview > summary { font-size: 0.85rem; font-weight: 400; color: var(--accent); }
-.player.js { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.25rem; align-items: start; }
-.player.js .preview { display: none; }
-.player.js .call.has-file { cursor: pointer; }
-.pane { position: sticky; top: 0.75rem; background: var(--surface); padding: 0.75rem 0.9rem; border-top: 4px solid var(--cat-write); }
-.pane-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
-.pane-title { margin: 0; flex: 1 1 12rem; font-size: 0.9rem; overflow-wrap: anywhere; }
-.pane button { font: inherit; font-size: 0.85rem; padding: 0.25rem 0.7rem; border: 1px solid var(--line); border-radius: 3px; background: var(--bg); color: var(--ink); cursor: pointer; }
-.pane button:hover:not(:disabled) { border-color: var(--ink); }
-.pane button:disabled { color: var(--muted); cursor: default; }
-.pane .code { max-height: calc(100vh - 9rem); }
-.pane-meta { font-size: 0.8rem; color: var(--muted); margin: 0.3rem 0 0; }
+/* The file pane. Without the script, and on a page too narrow for two columns, each step keeps its own
+   inline preview and none of this shows. With the script (`js` is on the root before the first paint) and
+   room for two columns, the list takes the first half and the pane's column is laid over the second: it
+   is out of the flow, so filling the pane moves nothing. */
+.call-open, .pane-col { display: none; }
+.pane button, .call-open { font: inherit; font-size: 0.85rem; min-height: 1.75rem; padding: 0.15rem 0.7rem; border: 1px solid var(--muted); border-radius: 3px; background: var(--bg); color: var(--ink); cursor: pointer; }
+.call-open { margin-left: auto; }
+.call-status + .call-open { margin-left: 0; }
+.call-open[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.pane button[aria-disabled="true"] { color: var(--muted); border-color: var(--line); cursor: default; }
+.pane { position: sticky; top: 0.75rem; display: flex; flex-direction: column; max-height: min(100%, calc(100vh - 1.5rem)); max-height: min(100%, calc(100dvh - 1.5rem)); background: var(--surface); padding: 0.75rem 0.9rem; border-top: 4px solid var(--cat-write); }
+.pane-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.pane-title { margin: 0.5rem 0 0; font-size: 0.9rem; overflow-wrap: anywhere; }
+.pane-meta { font-size: 0.8rem; color: var(--muted); margin: 0.2rem 0 0; }
+.pane-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.pane .code { flex: 1 1 auto; min-height: 0; max-height: none; }
+@media (hover: hover) {
+  .pane button:hover:not([aria-disabled="true"]), .call-open:hover { border-color: var(--ink); }
+}
+@media (pointer: coarse) {
+  .pane button, .call-open { min-height: 2.75rem; }
+}
+@media screen {
+  @container page (min-width: 60rem) {
+    html.js .player.has-previews { position: relative; min-height: 26rem; }
+    html.js .player.has-previews .turns { width: calc(50% - 0.625rem); }
+    html.js .player.has-previews .preview { display: none; }
+    html.js .player.has-previews .call-open { display: inline-block; }
+    html.js .player.has-previews .pane-col { display: block; position: absolute; top: 0; bottom: 0; right: 0; width: calc(50% - 0.625rem); }
+    html.js .player.has-previews .call.is-current { outline: 2px solid var(--accent); outline-offset: -2px; }
+  }
+}
 
 /* Drawings */
-.trace { display: block; width: 100%; min-width: 40rem; max-width: 60rem; height: auto; font-family: var(--body); }
+.trace { display: block; width: 100%; min-width: 45rem; max-width: 60rem; height: auto; font-family: var(--body); }
+.key { display: inline-block; width: 1.625rem; height: 0.875rem; flex: none; overflow: visible; font-family: var(--body); }
+.key text { font-size: 10px; font-weight: 700; }
+.key .flag-pass text { fill: var(--pass); }
 .placement { display: block; width: 100%; max-width: 11rem; height: auto; font-family: var(--body); }
 .trace text, .placement text { fill: var(--muted); font-size: 11px; }
 .strip text { paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
@@ -306,7 +349,7 @@ summary .sub { display: inline; margin-left: 0.5rem; font-weight: 400; }
 .span { fill: var(--cat-read); }
 .span-effect { fill: var(--accent); }
 .span-ability { fill: var(--cat-learn); }
-.trace .span-n { fill: var(--accent-ink); font-size: 8px; font-weight: 700; }
+.trace .span-n { fill: var(--accent-ink); font-size: 10px; font-weight: 700; }
 .exec { stroke: var(--ink); stroke-width: 1.5; }
 .rejected { stroke: var(--fail); stroke-width: 2; stroke-linecap: round; fill: none; }
 .flag rect { stroke-width: 1.5; }
@@ -325,7 +368,7 @@ summary .sub { display: inline; margin-left: 0.5rem; font-weight: 400; }
 .trace .step-label { fill: var(--ink); }
 .actor { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
 .actor-b { fill: var(--cat-run); }
-.placement .actor-name { fill: var(--ink); font-size: 9px; }
+.placement .actor-name { fill: var(--ink); font-size: 10px; }
 .rail { stroke: var(--line); stroke-width: 1; }
 .hit { fill: transparent; }
 .mark { fill: var(--cat-other); }
@@ -333,16 +376,15 @@ summary .sub { display: inline; margin-left: 0.5rem; font-weight: 400; }
 .mark-run { fill: var(--cat-run); }
 .mark-read { fill: var(--cat-read); }
 .mark-learn { fill: var(--cat-learn); }
-.mark-link:hover .mark, .mark-link:focus .mark, .mark-link.is-current .mark { stroke: var(--ink); stroke-width: 2; }
+.mark-link:focus-visible .mark, .mark-link.is-current .mark { stroke: var(--ink); stroke-width: 2; }
+.mark-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (hover: hover) {
+  .mark-link:hover .mark { stroke: var(--ink); stroke-width: 2; }
+}
 .bad { stroke: var(--fail); stroke-width: 2; stroke-linecap: round; fill: none; }
 .end-line { stroke: var(--ink); stroke-width: 1.5; }
 .playhead { stroke: var(--ink); stroke-width: 1; pointer-events: none; }
 
-@media (max-width: 62rem) {
-  .player.js { grid-template-columns: minmax(0, 1fr); }
-  .player.js .pane { position: static; order: -1; }
-  .pane .code { max-height: 22rem; }
-}
 @media (max-width: 46rem) {
   main { padding: 1rem 0.9rem 3rem; }
   .stages { grid-template-columns: 1fr; }
@@ -357,10 +399,7 @@ summary .sub { display: inline; margin-left: 0.5rem; font-weight: 400; }
   .board .big { font-size: 1.3rem; }
   .plain th[scope="row"] { width: auto; }
 }
-@media (prefers-reduced-motion: no-preference) {
-  html { scroll-behavior: smooth; }
-}
 @media print {
-  .top nav, .toc, .skip, .pane { display: none; }
+  .top nav, .toc, .skip, .pane-col, .call-open { display: none; }
   body { background: #fff; }
 }
