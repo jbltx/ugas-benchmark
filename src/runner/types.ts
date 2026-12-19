@@ -1,4 +1,4 @@
-import type { RunExit, TokenUsage } from '../result.ts';
+import type { PythonInfo, RunExit, TokenUsage } from '../result.ts';
 
 export interface AgentRunRequest {
   /** Empty work directory, skills already copied in. The agent writes `ugas/` here. */
@@ -49,6 +49,8 @@ export interface AgentDriver {
   readonly callsModel: boolean;
   /** Permission settings the agent runs with, recorded with every result. */
   readonly permissions: Record<string, unknown> | null;
+  /** The Python environment the agent had, recorded with every result; absent or null when the driver gives none. */
+  readonly python?: PythonInfo | null;
   version(): Promise<string>;
   run(request: AgentRunRequest): Promise<AgentRunInfo>;
 }
