@@ -69,6 +69,13 @@ describe('bench cli', () => {
     expect(again.stderr).toContain('already exists');
   });
 
+  it('preflight exits 1 when any item fails, such as a missing claude binary, and says how many', () => {
+    const r = bench(['preflight', '--claude-bin', join(tmp(), 'none'), '--runs-dir', tmp()]);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stdout).toMatch(/^FAIL claude binary: /m);
+    expect(r.stdout).toMatch(/^preflight: \d+ item\(s\) failed$/m);
+  });
+
   it('exits 1 when a run is recorded with a launch error, such as a missing claude binary', () => {
     const out = tmp();
     const r = bench(['run', '--driver', 'claude-code', '--model', 'm', '--task', 'fireball', '--skills-dir', fakeSkills(), '--protect', tmp(), '--claude-bin', join(tmp(), 'none'),

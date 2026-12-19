@@ -2,7 +2,9 @@
 // (exact pins with hashes), so a result never depends on the host's Python packages.
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { contains } from '../paths.ts';
+import { realish } from './workdir.ts';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { PythonInfo } from '../result.ts';
@@ -150,7 +152,6 @@ const PROBE_OUTPUT_MAX = 1024 * 1024;
 export interface EnvCheck { ok: boolean; python: string; problems: string[]; info: PythonEnvInfo | null; digest: EnvDigest | null }
 
 const lexists = (p: string): boolean => { try { lstatSync(p); return true; } catch { return false; } };
-export const realOr = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
 
 /**
  * Proves that `p` (an `-I` probe of the interpreter) is the virtual environment in `envDir`: its
@@ -160,7 +161,7 @@ export const realOr = (p: string): string => { try { return realpathSync(p); } c
 export function notOurVenv(envDir: string, p: Pick<Probe, 'prefix' | 'base_prefix'>, requireCfg = true): string | null {
   if (requireCfg && cfgText(envDir) === null) return `${envDir} holds no pyvenv.cfg`;
   if (p.prefix === p.base_prefix) return `its interpreter is not in a virtual environment (sys.prefix ${p.prefix} equals sys.base_prefix)`;
-  if (realOr(p.prefix) !== realOr(envDir)) return `its interpreter's sys.prefix ${p.prefix} is not the virtual environment in ${envDir}`;
+  if (realish(p.prefix) !== realish(envDir)) return `its interpreter's sys.prefix ${p.prefix} is not the virtual environment in ${envDir}`;
   return null;
 }
 
@@ -337,7 +338,7 @@ export function filesystemProblems(envDir: string, baseline?: EnvDigest): { prob
   return { problems: out, digest: now };
 }
 
-export const inside = (p: string, root: string): boolean => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
+export const inside = (p: string, root: string): boolean => contains(root, p);
 
 /**
  * Where code loads from: site-packages inside the environment, every distribution and locked module in
@@ -345,7 +346,7 @@ export const inside = (p: string, root: string): boolean => p === root || p.star
  * its zip beside it).
  */
 export function locationProblems(envDir: string, p: Probe): string[] {
-  const root = realOr(envDir);
+  const root = realish(envDir);
   const out: string[] = [];
   const site = p.site_packages ?? [];
   for (const s of site) if (!inside(s, root)) out.push(`site-packages ${s} is outside ${envDir}`);
@@ -478,8 +479,8 @@ function checkFinish({ envDir, python, lockText, pins, before, options }: CheckS
  * runs root, work directories); an empty or relative entry would mean the current directory.
  */
 export function runnerPath(path: string | undefined, forbidden: string[]): string {
-  const roots = forbidden.map((d) => realOr(d));
-  return (path ?? '').split(delimiter).filter((d) => d !== '' && isAbsolute(d) && !roots.some((r) => inside(realOr(d), r))).join(delimiter);
+  const roots = forbidden.map((d) => realish(d));
+  return (path ?? '').split(delimiter).filter((d) => d !== '' && isAbsolute(d) && !roots.some((r) => inside(realish(d), r))).join(delimiter);
 }
 
 /**

@@ -1,10 +1,11 @@
-import { mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { checkAccess } from '../../src/runner/leak.ts';
 import { checkOwnRoots, runRoots } from '../../src/runner/roots.ts';
 import { isRunnerFailure, runOne } from '../../src/runner/run.ts';
+import { makePrivateDir } from '../../src/runner/sandbox.ts';
 import { anchorWorkdir } from '../../src/runner/snapshot.ts';
 import { realish } from '../../src/runner/workdir.ts';
 import { loadUgasJsPlayer } from '../../src/players/ugas-js.ts';
@@ -159,4 +160,37 @@ describe('an invalidated root, read from a runner whose current directory is a p
       });
     });
   }
+});
+
+/** True when `dir` is on a filesystem that finds an entry under a differently cased name. */
+function caseInsensitive(dir: string): boolean {
+  const probe = join(dir, 'CaseProbe');
+  mkdirSync(probe);
+  try { return existsSync(join(dir, 'caseprobe')); } finally { rmSync(probe, { recursive: true }); }
+}
+
+describe('a private directory made under a temp directory spelled differently from the disk', () => {
+  const unchanged = (tmpVar: string) => {
+    const saved = process.env.TMPDIR;
+    process.env.TMPDIR = tmpVar;
+    try {
+      const priv = makePrivateDir();
+      const roots = runRoots({ work: null, private: priv, setup: null });
+      expect(roots.private).toBe(priv);
+      expect(checkOwnRoots(roots, { work: null, private: anchorWorkdir(priv) }).problems).toEqual([]);
+    } finally { process.env.TMPDIR = saved; }
+  };
+
+  it('through a symlinked parent, an unchanged private directory keeps its identity', () => {
+    const base = realish(tmp());
+    mkdirSync(join(base, 'real'));
+    symlinkSync(join(base, 'real'), join(base, 'link'));
+    unchanged(join(base, 'link'));
+  });
+
+  const base = realish(tmp());
+  it.skipIf(process.platform !== 'darwin' || !caseInsensitive(base))('in another letter case, an unchanged private directory keeps its identity', () => {
+    mkdirSync(join(base, 'MixedCase'));
+    unchanged(join(base, 'mixedcase'));
+  });
 });

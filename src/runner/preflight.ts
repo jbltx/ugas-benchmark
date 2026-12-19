@@ -10,7 +10,7 @@ import { agentEnv, resolveAgentBin, runTracked } from './claude-code.ts';
 import { checkpoint } from './interrupt.ts';
 import { VERSION } from '@ugas/spec';
 import { PINNED_VERSION } from './protocol.ts';
-import { checkPythonEnv, envBin, envPython, pythonEnvDir, realOr, type EnvCheck } from './python-env.ts';
+import { checkPythonEnv, envBin, envPython, pythonEnvDir, type EnvCheck } from './python-env.ts';
 import { listSkills } from './skills.ts';
 import { checkSkillsDir, loadSkillsLock } from './skills-lock.ts';
 import { ancestorContext, defaultRunsRoot, makeOwnedDir, realish, removeOwnedDir, REPO_ROOT } from './workdir.ts';
@@ -74,7 +74,7 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
     if (py === null) {
       const first = agentPath.split(delimiter).find((d) => d !== '' && lexecutable(join(d, 'python3')));
       py = first === undefined ? null : join(first, 'python3');
-      if (py !== null && realOr(first!) !== realOr(envBin(envDir))) py = null;
+      if (py !== null && realish(first!) !== realish(envBin(envDir))) py = null;
     }
     if (py === null) {
       const why = `the agent's python3 is not ${envPython(envDir)}`;

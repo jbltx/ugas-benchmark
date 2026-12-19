@@ -2,7 +2,7 @@
 // deny-default profile `sandbox/macos.sb`, wrapping the whole `claude` process tree. Linux has none yet,
 // so a real run there needs `--unsandboxed`. Every path handed to the profile is a real path, resolved
 // once here, and the same values feed the preflight probes and every run of a batch.
-import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer, type Server } from 'node:net';
 import { arch, homedir, release, tmpdir } from 'node:os';
@@ -179,11 +179,11 @@ export function setupProblems(r: RunRoots, tmp: string): string[] {
  */
 export async function prepareSandbox(o: { claudeBin: string; envDir: string; protect: string[]; runsRoot: string; outRoot: string; profile?: string }): Promise<{ setup: SandboxSetup | null; problems: string[] }> {
   const problems: string[] = [];
-  const profile = realpathSync(o.profile ?? PROFILE_FILE);
-  const envDir = realpathSync(o.envDir);
+  const profile = realish(o.profile ?? PROFILE_FILE);
+  const envDir = realish(o.envDir);
   const hidden: HiddenRoots = { checkout: realish(REPO_ROOT), protect: o.protect.map((p) => realish(p)), runs: realish(o.runsRoot), out: realish(o.outRoot), home: realish(homedir()) };
   // Before anything is started: a setup the profile cannot express is refused here.
-  const early = setupProblems(runRoots({ work: null, private: null, setup: { claudeBin: o.claudeBin, envDir, pythonBase: envDir, pythonExtra: [], hidden } }), realpathSync(tmpdir()));
+  const early = setupProblems(runRoots({ work: null, private: null, setup: { claudeBin: o.claudeBin, envDir, pythonBase: envDir, pythonExtra: [], hidden } }), realish(tmpdir()));
   if (early.length > 0) return { setup: null, problems: early };
   const r = await runTracked(envPython(envDir), ['-I', '-c', DISCOVER], { PATH: runnerPath(process.env.PATH, [envDir]), PYTHONDONTWRITEBYTECODE: '1' }, 60_000);
   if (r.code !== 0) return { setup: null, problems: [`the Python environment's interpreter could not describe itself: ${r.error ?? r.stderr.trim().split('\n').pop() ?? ''}`] };
@@ -197,7 +197,7 @@ export async function prepareSandbox(o: { claudeBin: string; envDir: string; pro
   const extra = outermost([...found.images, ...(found.cafile ? [found.cafile] : [])]
     .filter((p) => !SYSTEM.some((s) => isInside(p, s)) && !isInside(p, pythonBase) && !isInside(p, envDir)));
   if (extra.length > EXTRA_SLOTS) problems.push(`the base interpreter reads from ${extra.length} places outside it, more than the profile's ${EXTRA_SLOTS}: ${extra.join(', ')}`);
-  problems.push(...setupProblems(runRoots({ work: null, private: null, setup: { claudeBin: o.claudeBin, envDir, pythonBase, pythonExtra: extra, hidden } }), realpathSync(tmpdir())));
+  problems.push(...setupProblems(runRoots({ work: null, private: null, setup: { claudeBin: o.claudeBin, envDir, pythonBase, pythonExtra: extra, hidden } }), realish(tmpdir())));
   if (problems.length > 0) return { setup: null, problems };
   return { setup: { profile, profileSha256: profileSha256(profile), claudeBin: o.claudeBin, envDir, pythonBase, pythonExtra: extra, hidden }, problems };
 }
@@ -205,8 +205,8 @@ export async function prepareSandbox(o: { claudeBin: string; envDir: string; pro
 export interface SandboxProbe { name: string; ok: boolean; detail: string }
 
 /** The private per-run directory's layout: HOME, the temp directory and Claude Code's config directory. */
-export function makePrivateDir(parent = realpathSync(tmpdir())): string {
-  const dir = realpathSync(mkdtempSync(join(parent, 'ugas-bench-private-')));
+export function makePrivateDir(parent = realish(tmpdir())): string {
+  const dir = realish(mkdtempSync(join(parent, 'ugas-bench-private-')));
   for (const sub of ['home', 'tmp', 'config']) mkdirSync(join(dir, sub));
   return dir;
 }
@@ -262,7 +262,7 @@ export function fileInside(root: string, limit = 5000, accept: (p: string) => bo
       let st;
       try { st = statSync(p, { throwIfNoEntry: false }); } catch { continue; }
       if (st === undefined) continue;
-      try { if (realpathSync(p) !== p) continue; } catch { continue; }
+      try { if (realish(p) !== p) continue; } catch { continue; }
       if (st.isFile() && accept(p) && readable(p)) return p;
       if (st.isDirectory()) queue.push(p);
     }
@@ -288,7 +288,7 @@ export function homeEntry(home: string, accept: (p: string) => boolean = () => t
     if (HOME_SKIP.has(n)) continue;
     const p = join(home, n);
     try {
-      if (!accept(p) || realpathSync(p) !== p || !statSync(p).isDirectory()) continue;
+      if (!accept(p) || realish(p) !== p || !statSync(p).isDirectory()) continue;
       readdirSync(p);
       return p;
     } catch { /* not ours to list */ }
@@ -306,8 +306,8 @@ function probeRoot(root: string, own: (d: OwnedDir) => OwnedDir): { dir: string;
   let up = dirname(root);
   while (up !== dirname(up) && !existsSync(up)) up = dirname(up);
   try {
-    const d = own(makeOwnedDir(realpathSync(up), '.ugas-sandbox-standin-'));
-    return { dir: d.path, note: ` (${root} does not exist yet: probed a stand-in in ${realpathSync(up)})` };
+    const d = own(makeOwnedDir(realish(up), '.ugas-sandbox-standin-'));
+    return { dir: d.path, note: ` (${root} does not exist yet: probed a stand-in in ${realish(up)})` };
   } catch { return null; }
 }
 
@@ -340,7 +340,7 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
   try {
     try { envBefore = scanEnv(s0.envDir).sha256; } catch (e) { envError = (e as Error).message; }
     // Sockets keep to a short path under the temp directory: a Unix socket path holds at most 104 bytes.
-    const sockArea = own(makeOwnedDir(realpathSync(tmpdir()), 'ugas-bench-sandbox-sock-')).path;
+    const sockArea = own(makeOwnedDir(realish(tmpdir()), 'ugas-bench-sandbox-sock-')).path;
     const runsAt = probeRoot(s0.hidden.runs, own);
     if (runsAt === null) {
       out.push({ name: 'sandbox denies reading a sibling run in the runs directory', ok: false, detail: `not proven: ${s0.hidden.runs} does not exist and no stand-in could be created beside it` });

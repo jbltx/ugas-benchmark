@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { contains } from '../paths.ts';
 import { decide, isEvidence, ownRoots, untrustedRoots, within, type RunRoots } from './roots.ts';
@@ -15,7 +15,7 @@ function physical(path: string): string {
     if (seg === '..') { cur = dirname(cur); continue; }
     cur = join(cur, seg);
     try {
-      if (lstatSync(cur).isSymbolicLink()) cur = realpathSync(cur);
+      if (lstatSync(cur).isSymbolicLink()) cur = realish(cur);
     } catch { /* missing: keep the lexical path */ }
   }
   return cur;
