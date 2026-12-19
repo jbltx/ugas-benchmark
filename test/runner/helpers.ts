@@ -1,6 +1,7 @@
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { LOCK_FILE, markerHolds, parseLock } from '../../src/runner/python-env.ts';
 
 /** A fresh directory under the OS temp directory, outside any checkout. */
 export function tmp(prefix = 'ugas-bench-test-'): string {
@@ -31,4 +32,19 @@ export function stubExecutable(body: string): string {
   writeFileSync(path, `#!/usr/bin/env node\n${body}\n`);
   chmodSync(path, 0o755);
   return path;
+}
+
+/**
+ * A fake virtual environment whose `bin/python3` is a Node script answering the environment probe
+ * with the lock's pins for Python 3.13 (plus pip), merged with `override`. No real Python runs.
+ */
+export function fakePythonEnv(override: Record<string, unknown> = {}): string {
+  const dir = tmp('ugas-bench-pyenv-');
+  mkdirSync(join(dir, 'bin'));
+  const packages: Record<string, string> = { pip: '25.0' };
+  for (const p of parseLock(readFileSync(LOCK_FILE, 'utf8'))) if (p.marker === null || markerHolds(p.marker, '3.13.1')) packages[p.name] = p.version;
+  const probe = { version: '3.13.1', executable: join(dir, 'bin', 'python3'), prefix: dir, base_prefix: '/usr', packages, modules: { yaml: null, jsonschema: null }, ...override };
+  writeFileSync(join(dir, 'bin', 'python3'), `#!/usr/bin/env node\nconsole.log(${JSON.stringify(JSON.stringify(probe))});\n`);
+  chmodSync(join(dir, 'bin', 'python3'), 0o755);
+  return dir;
 }

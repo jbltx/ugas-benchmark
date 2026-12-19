@@ -34,6 +34,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { strictlyContains } from '../paths.ts';
 import { isInside } from './workdir.ts';
 import type { TokenUsage } from '../result.ts';
+import { pythonEnvVars, type PythonEnvInfo } from './python-env.ts';
 import type { AgentDriver, AgentRunInfo, AgentRunRequest } from './types.ts';
 
 export const TRANSCRIPT = 'transcript.jsonl';
@@ -43,6 +44,8 @@ export interface ClaudeCodeOptions {
   bin?: string;
   /** Time between SIGTERM and SIGKILL, and the most the driver waits for pipes to close after that. Default 5000. */
   graceMs?: number;
+  /** The checked Python virtual environment the agent's `python3` resolves to, and what it holds. */
+  pythonEnv?: { dir: string; info: PythonEnvInfo } | null;
 }
 
 /** The permission settings for one work directory: write there, run Python, fetch the spec site, nothing else. */
@@ -91,11 +94,15 @@ export const ENV_PASS = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', '
 /** Variables the runner sets. No bytecode caches: a `__pycache__` written into the installed skills would change their hash. */
 export const ENV_SET: Readonly<Record<string, string>> = { PYTHONDONTWRITEBYTECODE: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
 
-/** The agent's whole environment, and the names (never the values) to record. */
-export function agentEnv(from: NodeJS.ProcessEnv): { env: Record<string, string>; names: string[] } {
+/**
+ * The agent's whole environment, and the names (never the values) to record. With a Python
+ * environment directory, its `bin` comes first on PATH, `VIRTUAL_ENV` names it and the user site is off.
+ */
+export function agentEnv(from: NodeJS.ProcessEnv, pythonEnvDir: string | null = null): { env: Record<string, string>; names: string[] } {
   const env: Record<string, string> = {};
   for (const k of ENV_PASS) if (typeof from[k] === 'string') env[k] = from[k];
   Object.assign(env, ENV_SET);
+  if (pythonEnvDir !== null) Object.assign(env, pythonEnvVars(pythonEnvDir, env.PATH));
   return { env, names: Object.keys(env).sort() };
 }
 
@@ -408,6 +415,8 @@ export class ClaudeCodeDriver implements AgentDriver {
   private readonly bin: string;
   private readonly graceMs: number;
   private lastPermissions: Record<string, unknown> | null = null;
+  private readonly pythonEnvDir: string | null;
+  readonly python: PythonEnvInfo | null;
 
   constructor(options: ClaudeCodeOptions = {}) {
     // A path with a separator is resolved now, against the invoking directory: `run()` starts the
@@ -415,6 +424,8 @@ export class ClaudeCodeDriver implements AgentDriver {
     const bin = options.bin ?? 'claude';
     this.bin = /[\\/]/.test(bin) ? resolve(bin) : bin;
     this.graceMs = options.graceMs ?? 5000;
+    this.pythonEnvDir = options.pythonEnv?.dir ?? null;
+    this.python = options.pythonEnv?.info ?? null;
   }
 
   get permissions(): Record<string, unknown> | null {
@@ -431,7 +442,7 @@ export class ClaudeCodeDriver implements AgentDriver {
     const p = claudePermissions(req.workdir);
     // Record the paths relative to the work directory so records do not hold machine paths.
     this.lastPermissions = { ...p, allowedTools: p.allowedTools.map((t) => t.replace(`/${req.workdir}`, '//<workdir>')) };
-    const { env, names } = agentEnv(process.env);
+    const { env, names } = agentEnv(process.env, this.pythonEnvDir);
     let installed: string[] = [];
     try { installed = readdirSync(join(req.workdir, '.claude', 'skills')).sort(); } catch { /* none installed */ }
     const transcriptPath = join(req.runDir, TRANSCRIPT);
