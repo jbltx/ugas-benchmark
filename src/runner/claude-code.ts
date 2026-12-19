@@ -36,6 +36,7 @@ import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
 import { ensureInterruptHandlers, interruption, trackGroup, untrackGroup } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
 import { isInside, realish } from './workdir.ts';
+import { ambiguousDotDot } from './user-paths.ts';
 import type { SandboxRecord, TokenUsage } from '../result.ts';
 import { runRoots } from './roots.ts';
 import { sandboxCommand, type SandboxSetup } from './sandbox.ts';
@@ -75,6 +76,10 @@ export function resolveAgentBin(name: string, path: string | undefined, forbidde
   const roots = forbidden.map((d) => realish(d));
   const isExe = (p: string): boolean => { try { accessSync(p, constants.X_OK); return statSync(p).isFile(); } catch { return false; } };
   let found: string | null = null;
+  if (/[\\/]/.test(name)) {
+    const ambiguous = ambiguousDotDot(name);
+    if (ambiguous !== null) throw new Error(`${name}: ${ambiguous}; give the path without ".." after the link, for example its real path`);
+  }
   if (/[\\/]/.test(name)) { const abs = resolve(name); if (isExe(abs)) found = abs; else throw new Error(`${abs} is not an executable file`); }
   else {
     for (const dir of runnerPath(path, forbidden).split(delimiter)) {
