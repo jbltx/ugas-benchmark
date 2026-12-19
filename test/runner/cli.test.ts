@@ -87,7 +87,7 @@ describe('bench cli', () => {
   it('prints the cost cap and the worst case of the plan on a dry run', () => {
     const r = bench(['run', '--driver', 'claude-code', '--max-cost-usd', '0.1', '--model', 'a', '--model', 'b', '--repeat', '3', '--task', 'fireball', '--task', 'poison-dot', '--skills-dir', fakeSkills(), '--protect', tmp(), '--out', tmp(), '--dry-run']);
     expect(r.status, r.stderr).toBe(0);
-    expect(r.stdout).toContain('cost cap: 0.1 USD per agent run; at most 1.2 USD for the plan');
+    expect(r.stdout).toContain('cost cap: 0.1 USD per agent run; budget 1.2 USD in total (cap × runs); a run can pass its cap by its last request');
   });
 
   it('refuses --max-cost-usd for the fake driver and records no cap for it', () => {

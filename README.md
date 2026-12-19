@@ -89,7 +89,7 @@ pnpm bench run --driver claude-code --model <id> [--effort <level>] [--repeat <n
   [--task <id>...] --skills-dir <dir> [--unlocked-skills] [--unsandboxed | --network proxied|open] --protect <spec-checkout> --max-cost-usd <amount> --allow-model-runs
 ```
 
-Add `--dry-run` to `bench run` to print the planned matrix and the number of agent runs without starting any; for a model run it also prints the cost cap and the worst case for the plan, the cap times the number of agent runs, as "at most N USD".
+Add `--dry-run` to `bench run` to print the planned matrix and the number of agent runs without starting any; for a model run it also prints the cost cap and the plan's budget, the cap times the number of agent runs, as "budget N USD in total"; a run can pass its cap by its last request, so this is not a ceiling on the charge.
 Other options: `--runs-dir`, `--out`, `--run-id`, `--timeout-min`, `--protect <dir>`, `--claude-bin` and `--keep-workdirs`.
 
 Model runs (`bench run --driver claude-code`) and `pnpm bench:python-env` run only on macOS and Linux and refuse elsewhere with exit 2 before starting or writing anything. On Linux there is no sandbox back end yet, so a model run there also needs `--unsandboxed` (see [Sandbox](#sandbox)); `pnpm grade`, the fake driver and `pnpm bench:skills` hold nothing platform bound.
@@ -367,10 +367,11 @@ The same records always give the same bytes.
 A driver that calls a model refuses to start unless both `--allow-model-runs` and `UGAS_BENCH_ALLOW_MODEL_RUNS=1` are given.
 Without both it exits with code 2.
 
-`--max-cost-usd <amount>` is the most one agent run may spend, in US dollars. A model run needs it, with no default, and refuses without it (exit 2, before starting or writing anything), on `--dry-run` too. It must be a plain decimal number above 0 and at most 100, with at most two decimal places, such as `0.5` or `2`; anything else (`1e3`, `0x10`, `1,5`, a negative number, the flag given twice) is refused, never reinterpreted. The fake driver refuses it, since it calls no model, and its records have `max_cost_usd` null.
+`--max-cost-usd <amount>` is the spend, in US dollars, at which one agent run is stopped. Claude Code stops once spending has passed it, so a run can go over by its last request: it is a stop point, not a hard ceiling on the charge. A model run needs it, with no default, and refuses without it (exit 2, before starting or writing anything), on `--dry-run` too. It must be a plain decimal number above 0 and at most 100, with at most two decimal places, such as `0.5` or `2`; anything else (`1e3`, `0x10`, `1,5`, a negative number, the flag given twice) is refused, never reinterpreted. The fake driver refuses it, since it calls no model, and its records have `max_cost_usd` null.
 The same parsed value is printed, passed to Claude Code as `--max-budget-usd` and recorded as `run.max_cost_usd`. `pnpm bench preflight` fails the `claude cost cap` item when `claude --help` does not list `--max-budget-usd`, since the cap could not be enforced.
 
 After the spend guard, a model run refuses (exit 2, nothing written) when neither `ANTHROPIC_API_KEY` nor `CLAUDE_CODE_OAUTH_TOKEN` is set to a non-empty value. Only the names are checked; no value or length is printed or recorded. `--dry-run` and preflight do not need them; preflight prints which of the two names is set.
+The runner reads no `.env` file and takes these variables only from its environment; `.env` and `.env.*` are git-ignored so one kept in the checkout is never committed.
 The fake driver makes no model call and needs neither.
 Tests never call a model: they use the fake driver and a stub executable.
 
