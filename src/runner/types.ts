@@ -1,4 +1,4 @@
-import type { PythonInfo, RunExit, TokenUsage } from '../result.ts';
+import type { PythonInfo, RunExit, SandboxRecord, TokenUsage } from '../result.ts';
 
 export interface AgentRunRequest {
   /** Empty work directory, skills already copied in. The agent writes `ugas/` here. */
@@ -10,6 +10,8 @@ export interface AgentRunRequest {
   timeoutMs: number;
   /** Directory where the driver may write its transcript. */
   runDir: string;
+  /** The private per-run directory (HOME, temp, config), created by the runner and removed after the snapshot; null when the driver needs none. */
+  privateDir?: string | null;
 }
 
 export interface AgentRunInfo {
@@ -51,6 +53,10 @@ export interface AgentDriver {
   readonly permissions: Record<string, unknown> | null;
   /** The Python environment the agent had, recorded with every result; absent or null when the driver gives none. */
   readonly python?: PythonInfo | null;
+  /** True when each run needs a private directory from the runner (see `AgentRunRequest.privateDir`). */
+  readonly usesPrivateDir?: boolean;
+  /** The sandbox the agent ran in, recorded with every result; absent or null when the driver gives none (the fake driver). */
+  readonly sandbox?: SandboxRecord | null;
   version(): Promise<string>;
   run(request: AgentRunRequest): Promise<AgentRunInfo>;
 }
