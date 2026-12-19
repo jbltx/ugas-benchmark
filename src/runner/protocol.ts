@@ -4,9 +4,9 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseAllDocuments } from 'yaml';
 import { VERSION } from '@ugas/spec';
 import { decodeUtf8, kindOf, MAX_FILE_BYTES, walkTree } from '../grader/tree.ts';
+import { loadFailure, loadYaml } from '../grader/yaml.ts';
 
 export const PROTOCOL = 'ugas-benchmark/protocol@1';
 
@@ -47,15 +47,19 @@ export function schemaVersions(root: string, notes: string[] = []): string[] | n
   for (const e of tree.entries) {
     if (e.kind !== 'file' || !/\.ya?ml$/i.test(e.rel)) continue;
     if (e.size > MAX_FILE_BYTES) { notes.push(`schema versions: ${e.rel}: larger than ${MAX_FILE_BYTES} bytes, skipped`); continue; }
+    let text: string;
     try {
-      for (const doc of parseAllDocuments(decodeUtf8(readFileSync(join(root, e.rel))))) {
-        let v: unknown;
-        try { v = doc.toJS({ maxAliasCount: 1000 }); } catch { continue; }
-        const s = v !== null && typeof v === 'object' ? (v as Record<string, unknown>)['$schema'] : undefined;
-        if (typeof s === 'string') found.add(SCHEMA_URL.exec(s)?.[1] ?? s);
-      }
+      text = decodeUtf8(readFileSync(join(root, e.rel)));
     } catch (err) {
       notes.push(`schema versions: ${e.rel}: ${(err instanceof Error ? err.message : String(err)).split('\n')[0]}`);
+      continue;
+    }
+    // The grader's own reader, so a file it refuses is refused here with the same code and gives no version.
+    const read = loadYaml(text);
+    if (!read.ok) { notes.push(`schema versions: ${e.rel}: ${loadFailure(read)}`); continue; }
+    for (const v of read.values) {
+      const s = v !== null && typeof v === 'object' ? (v as Record<string, unknown>)['$schema'] : undefined;
+      if (typeof s === 'string') found.add(SCHEMA_URL.exec(s)?.[1] ?? s);
     }
   }
   return [...found].sort();

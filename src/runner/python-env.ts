@@ -71,12 +71,13 @@ export function expectedPackages(pins: LockPin[], pythonVersion: string): Record
 
 export const sha256Hex = (b: Buffer | string): string => createHash('sha256').update(b).digest('hex');
 
+// The POSIX layout only: the environment is built and used on the platforms of `platform.ts`.
 export function envPython(envDir: string): string {
-  return process.platform === 'win32' ? join(envDir, 'Scripts', 'python.exe') : join(envDir, 'bin', 'python3');
+  return join(envDir, 'bin', 'python3');
 }
 
 export function envBin(envDir: string): string {
-  return join(envDir, process.platform === 'win32' ? 'Scripts' : 'bin');
+  return join(envDir, 'bin');
 }
 
 /**
