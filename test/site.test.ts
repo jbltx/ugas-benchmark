@@ -4,6 +4,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirS
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadUgasJsPlayer } from '../src/players/ugas-js.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../src/result.ts';
@@ -15,7 +16,7 @@ import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTE
 import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
 import { chartLegend, esc, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
-import { bound, briefExcerpt, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, STYLE, tokenSourceCell } from '../src/site/render.ts';
+import { bound, briefExcerpt, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, SCRIPT, STYLE, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -1445,6 +1446,198 @@ describe('run timeline', () => {
   it('gives the same bytes for the same timeline from two places', () => {
     const [a, b] = [0, 1].map(() => { const res = results([good()]); putTimeline(res, stableStringify(timeline())); return build(res); });
     for (const f of files(a)) expect(readFileSync(join(b, f)).equals(readFileSync(join(a, f))), f).toBe(true);
+  });
+});
+
+describe('the file pane follows the step a reader asks for', () => {
+  // No browser is installed here: the script runs against the least of a document it needs, built from
+  // the ids, buttons and links of a run page as the builder writes it.
+  type Listener = (e: Record<string, unknown>) => void;
+  class El {
+    children: El[] = [];
+    parentNode: El | null = null;
+    hidden = false;
+    type = '';
+    private text = '';
+    private readonly attrs = new Map<string, string>();
+    private readonly on = new Map<string, Listener[]>();
+    readonly tagName: string;
+    constructor(tag: string, attrs: Record<string, string> = {}, children: Array<El | string> = []) {
+      this.tagName = tag.toUpperCase();
+      for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
+      for (const c of children) { if (typeof c === 'string') this.text = c; else this.appendChild(c); }
+    }
+    get id() { return this.attrs.get('id') ?? ''; }
+    get className() { return this.attrs.get('class') ?? ''; }
+    set className(v: string) { this.attrs.set('class', v); }
+    get textContent(): string { return this.text + this.children.map((c) => c.textContent).join(''); }
+    set textContent(v: string) { this.children = []; this.text = v; }
+    get classList() {
+      const names = () => this.className.split(' ').filter((c) => c !== '');
+      const put = (list: string[]) => { this.className = list.join(' '); };
+      return {
+        contains: (c: string) => names().includes(c),
+        add: (c: string) => { if (!names().includes(c)) put([...names(), c]); },
+        remove: (c: string) => put(names().filter((x) => x !== c)),
+      };
+    }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    setAttribute(k: string, v: string) { this.attrs.set(k, v); }
+    hasAttribute(k: string) { return this.attrs.has(k); }
+    appendChild(c: El) { c.parentNode = this; this.children.push(c); return c; }
+    cloneNode(): El { return new El(this.tagName, Object.fromEntries(this.attrs), [this.text, ...this.children.map((c) => c.cloneNode())]); }
+    addEventListener(type: string, f: Listener) { this.on.set(type, [...(this.on.get(type) ?? []), f]); }
+    listeners(type: string) { return this.on.get(type) ?? []; }
+    scrollIntoView() {}
+    /** One compound selector: a tag, classes, and attributes present, equal to or starting with a value. */
+    matches(compound: string): boolean {
+      const m = /^([a-z]+)?((?:\.[\w-]+)*)((?:\[[^\]]+\])*)$/.exec(compound);
+      if (m === null) throw new Error(`a selector this document does not know: ${compound}`);
+      if (m[1] !== undefined && this.tagName !== m[1].toUpperCase()) return false;
+      if (!m[2].split('.').filter((c) => c !== '').every((c) => this.classList.contains(c))) return false;
+      return [...m[3].matchAll(/\[([\w-]+)(?:(\^?=)"([^"]*)")?\]/g)].every(([, k, op, v]) => {
+        const have = this.getAttribute(k);
+        return have !== null && (op === undefined || (op === '=' ? have === v : have.startsWith(v)));
+      });
+    }
+    closest(compound: string): El | null { return this.matches(compound) ? this : this.parentNode === null ? null : this.parentNode.closest(compound); }
+    querySelectorAll(selector: string): El[] {
+      const parts = selector.split(' ');
+      const under = (e: El, rest: string[]): boolean => rest.length === 0 || (e.parentNode !== null && (e.parentNode.matches(rest[rest.length - 1]) ? under(e.parentNode, rest.slice(0, -1)) : under(e.parentNode, rest)));
+      const all = (e: El): El[] => e.children.flatMap((c) => [c, ...all(c)]);
+      return all(this).filter((e) => e.matches(parts[parts.length - 1]) && under(e, parts.slice(0, -1)));
+    }
+    querySelector(selector: string): El | null { return this.querySelectorAll(selector)[0] ?? null; }
+  }
+
+  /** A run page's steps in a document, with the script run on it, and what a browser does when a link is followed. */
+  function page(hash = '') {
+    const res = results([good()]);
+    putTimeline(res, stableStringify(timeline()));
+    const html = runHtml(build(res));
+    const steps = [...html.matchAll(/<li id="(step-\d+)" class="call /g)].map((m) => m[1]);
+    const withFile = [...html.matchAll(/class="call-open" aria-pressed="false" aria-label="Show file after step (\d+)">/g)].map((m) => `step-${m[1]}`);
+    const linked = [...html.matchAll(/<a href="#(step-\d+)" class="mark-link">/g)].map((m) => m[1]);
+    expect(steps).toEqual(['step-1', 'step-2', 'step-3', 'step-4']);
+    expect(withFile).toEqual(['step-3', 'step-4']);
+    expect([...linked].sort()).toEqual(steps);
+    expect(html).toContain('<aside class="pane" aria-label="The file a step wrote" hidden></aside>');
+
+    const pane = new El('aside', { class: 'pane', hidden: '' });
+    const body = new El('body', {}, [
+      new El('div', { class: 'scroll trace-box' }, [new El('svg', { class: 'trace strip', 'aria-label': 'The calls.' }, linked.map((id) => new El('a', { href: `#${id}`, class: 'mark-link' }, [new El('rect', { class: 'hit' })])))]),
+      new El('div', { class: 'player has-previews', 'data-player': '' }, [
+        new El('ol', { class: 'turns', id: 'steps' }, steps.map((id) => new El('li', { id, class: 'call' }, [
+          new El('span', { class: 'call-n' }, [id.replace('step-', '')]),
+          new El('span', { class: 'call-tool' }, ['Write']),
+          ...(withFile.includes(id) ? [
+            new El('button', { type: 'button', class: 'call-open', 'aria-pressed': 'false' }, ['Show file']),
+            new El('details', { class: 'preview', 'data-path': 'a.yaml' }, [new El('summary', {}, [new El('span', { class: 'sub' }, ['1 line'])]), new El('pre', { class: 'code' }, [`the file after ${id}`])]),
+          ] : []),
+        ]))),
+        new El('div', { class: 'pane-col' }, [pane]),
+      ]),
+    ]);
+    const onDocument = new Map<string, Listener[]>();
+    const onWindow = new Map<string, Listener[]>();
+    const listen = (map: Map<string, Listener[]>) => (type: string, f: Listener) => { map.set(type, [...(map.get(type) ?? []), f]); };
+    const root = new El('html');
+    const location = { hash };
+    const document = {
+      documentElement: root, readyState: 'complete', createElement: (name: string) => new El(name), addEventListener: listen(onDocument),
+      querySelector: (sel: string) => body.querySelector(sel), querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+    };
+    // Nothing else is given to the script: a use of `history`, or of any way to make a request, would throw here.
+    runInNewContext(SCRIPT, { document, location, window: { addEventListener: listen(onWindow) } });
+    expect(root.classList.contains('js')).toBe(true);
+
+    /** A click on `target`, as it bubbles to the document; true when a listener prevented the default action. */
+    const click = (target: El, keys: Record<string, boolean> = {}): boolean => {
+      const e = { target, button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...keys, defaultPrevented: false, preventDefault() { e.defaultPrevented = true; } };
+      for (let at: El | null = target; at !== null; at = at.parentNode) for (const f of at.listeners('click')) f(e);
+      for (const f of onDocument.get('click') ?? []) f(e);
+      return e.defaultPrevented;
+    };
+    const go = (to: string) => { if (location.hash === to) return; location.hash = to; for (const f of onWindow.get('hashchange') ?? []) f({}); };
+    return {
+      /** The step the pane shows, with the step and the mark it marks as current: all three must agree. */
+      shown: () => {
+        const title = pane.querySelector('.pane-title')?.textContent ?? '';
+        const current = body.querySelectorAll('.call.is-current').map((c) => c.id);
+        const pressed = body.querySelectorAll('.call-open[aria-pressed="true"]').map((b) => b.parentNode!.id);
+        const mark = body.querySelectorAll('.mark-link.is-current').map((a) => a.getAttribute('href'));
+        const file = pane.querySelectorAll('.pane-body .code').map((c) => c.textContent);
+        const id = current[0] ?? '';
+        expect([title, current, pressed, mark, file]).toEqual([`Step ${id.replace('step-', '')}, Write: a.yaml`, [id], [id], [`#${id}`], [`the file after ${id}`]]);
+        return id;
+      },
+      /** Follow the chart's link to a step: the pointer lands on the drawing inside the link. A fragment the address already holds fires no `hashchange`. */
+      follow: (id: string, keys: Record<string, boolean> = {}) => {
+        const a = body.querySelector(`.mark-link[href="#${id}"]`)!;
+        expect(click(a.children[0], keys)).toBe(false);
+        if (!Object.values(keys).some((k) => k)) go(`#${id}`);
+      },
+      press: (label: string) => { expect(click([...pane.querySelectorAll('button'), ...body.querySelectorAll('.call-open')].find((b) => b.getAttribute('aria-label') === label || b.textContent === label)!)).toBe(false); },
+      /** Back or forward to an entry of the history with this fragment. */
+      travel: (to: string) => go(to),
+      address: () => location.hash,
+      pane,
+    };
+  }
+
+  it('shows the last write at first, or the step the address names', () => {
+    const p = page();
+    expect(p.shown()).toBe('step-4');
+    expect(p.pane.hidden).toBe(false);
+    expect(page('#step-3').shown()).toBe('step-3');
+    // A step that wrote no file, or a fragment that is not a step, leaves the last write.
+    expect(page('#step-1').shown()).toBe('step-4');
+    expect(page('#steps').shown()).toBe('step-4');
+  });
+
+  it('shows the step of a chart link again after the buttons moved away from it, though the address did not change', () => {
+    const p = page();
+    p.follow('step-3');
+    expect([p.shown(), p.address()]).toEqual(['step-3', '#step-3']);
+    p.press('Next write');
+    expect([p.shown(), p.address()]).toEqual(['step-4', '#step-3']);
+    // The same link once more: the fragment is unchanged, so only the click says it.
+    p.follow('step-3');
+    expect([p.shown(), p.address()]).toEqual(['step-3', '#step-3']);
+    p.follow('step-4');
+    p.press('Previous write');
+    expect([p.shown(), p.address()]).toEqual(['step-3', '#step-4']);
+    p.follow('step-4');
+    expect(p.shown()).toBe('step-4');
+  });
+
+  it('does the same after "Show file", and leaves the pane alone for a link it has no file for', () => {
+    const p = page('#step-4');
+    // The "Show file" button of step 3 is the first of the two in the list.
+    p.press('Show file');
+    expect([p.shown(), p.address()]).toEqual(['step-3', '#step-4']);
+    p.follow('step-4');
+    expect(p.shown()).toBe('step-4');
+    p.follow('step-1');
+    expect([p.shown(), p.address()]).toEqual(['step-4', '#step-1']);
+  });
+
+  it('keeps a link a link: the click is never prevented, a click that opens it elsewhere changes nothing, and history is only read', () => {
+    const p = page();
+    p.follow('step-3');
+    p.press('Next write');
+    for (const key of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+      p.follow('step-3', { [key]: true });
+      expect([p.shown(), p.address()], key).toEqual(['step-4', '#step-3']);
+    }
+    // Back and forward change the fragment, and the pane follows them as before.
+    p.travel('');
+    expect(p.shown()).toBe('step-4');
+    p.travel('#step-3');
+    expect(p.shown()).toBe('step-3');
+    p.travel('#step-4');
+    expect(p.shown()).toBe('step-4');
+    expect(SCRIPT).not.toMatch(/\bhistory\s*[.[]|pushState|replaceState/);
   });
 });
 

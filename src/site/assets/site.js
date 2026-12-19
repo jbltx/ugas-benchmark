@@ -203,12 +203,21 @@
     each(opens, function (b, i) { b.addEventListener('click', function () { select(i, false); }); });
     prev.addEventListener('click', function () { select(at - 1, true); });
     next.addEventListener('click', function () { select(at + 1, true); });
-    function fromHash() {
-      var id = location.hash.slice(1);
+    function fromId(id) {
       for (var i = 0; i < calls.length; i += 1) if (calls[i].id === id) { select(i, false); return true; }
       return false;
     }
+    function fromHash() { return fromId(location.hash.slice(1)); }
     window.addEventListener('hashchange', fromHash);
+    // A link to a step of this page (a mark of the chart). The buttons above change the step shown and
+    // leave the address as it is, so following a link to the fragment the address already holds fires
+    // no `hashchange`: the click itself selects. The link stays a link: the browser still goes to the
+    // step and keeps its history, and a click that opens the link elsewhere changes nothing here.
+    document.addEventListener('click', function (e) {
+      if (e.defaultPrevented || e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      var a = e.target && e.target.closest ? e.target.closest('a[href^="#"]') : null;
+      if (a) fromId(a.getAttribute('href').slice(1));
+    });
     if (!fromHash()) select(calls.length - 1, false);
     pane.appendChild(bar);
     pane.appendChild(title);
