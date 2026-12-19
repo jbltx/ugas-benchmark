@@ -490,8 +490,9 @@ const VERSION_TIMEOUT_MS = 30_000;
 /**
  * Runs a short command in its own process group, tracked like the agent's (see `interrupt.ts`), so an
  * interrupted runner stops it and all it started at once instead of waiting for it. Never rejects.
+ * `keep`: how many of the last characters of each output stream are kept.
  */
-export function runTracked(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, cwd?: string): Promise<{ code: number | null; stdout: string; stderr: string; error: string | null }> {
+export function runTracked(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, cwd?: string, keep = 4000): Promise<{ code: number | null; stdout: string; stderr: string; error: string | null }> {
   return new Promise((done) => {
     if (interruption() !== null) { done({ code: null, stdout: '', stderr: '', error: 'not started: the runner was interrupted' }); return; }
     let child: ChildProcess;
@@ -515,8 +516,8 @@ export function runTracked(bin: string, args: string[], env: NodeJS.ProcessEnv, 
       done({ code, stdout, stderr, error });
     };
     timers.push(setTimeout(() => finish(null, `timed out after ${timeoutMs} ms`), timeoutMs));
-    child.stdout!.on('data', (d: Buffer) => { stdout = (stdout + d.toString()).slice(-4000); });
-    child.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-4000); });
+    child.stdout!.on('data', (d: Buffer) => { stdout = (stdout + d.toString()).slice(-keep); });
+    child.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-keep); });
     child.on('error', (e) => finish(null, e.message));
     child.on('exit', (c, signal) => {
       // Reap what it left in its group, then wait briefly for the pipes a leftover could hold open.
