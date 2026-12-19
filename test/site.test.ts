@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +15,9 @@ import { MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summar
 import { indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
+import { MAX_DEPTH } from '../src/grader/tree.ts';
+import { MAX_LAYOUT_NAME_BYTES } from '../src/runner/layout.ts';
+import { copyOutput } from '../src/runner/output.ts';
 import { fakeSkills, tmp } from './runner/helpers.ts';
 
 const TASKS = fileURLToPath(new URL('../tasks/', import.meta.url));
@@ -396,19 +400,20 @@ describe('limits', () => {
     refuses(res, { replayBytes: biggest - 1 }, new RegExp(`b/fireball/1/record\\.json: scenario \\d+ replay JSON is ${biggest} bytes, more than ${biggest - 1} \\(limit MAX_REPLAY_BYTES\\)`), 'viewer');
   });
 
-  it('counts collection entries apart from run archives, and bounds each archive by itself', () => {
+  it('counts collection entries apart from run archives, and stops listing an archive with a note', () => {
     const output = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`fireball/entities/e${i}.yaml`, `name: E${i}\n`]));
     const res = results([good(), good()], output);
     // root: b; b: fireball; fireball: 1, 2; each run: record.json, ugas. The 2 x 32 archive entries are not counted here.
     build(res, { limits: { collectionEntries: 8, runArchiveEntries: 32 } });
     refuses(res, { collectionEntries: 7 }, /more than 7 entries searched for records \(limit MAX_COLLECTION_ENTRIES/);
-    refuses(res, { runArchiveEntries: 31 }, /b\/fireball\/1\/ugas: more than 31 entries \(limit MAX_RUN_ARCHIVE_ENTRIES\)/);
+    const out = build(res, { limits: { runArchiveEntries: 31 } });
+    const page = readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
+    expect(page).toContain('listing stopped after 2 entries (limit MAX_RUN_ARCHIVE_ENTRIES)');
   });
 
-  it('bytes per run archive and records: at the limit passes, one over refuses', () => {
-    const res = results([good(), good()], { 'fireball/entities/a.yaml': 'name: A\n', 'fireball/entities/b.yaml': 'name: BB\n' });
-    build(res, { limits: { runArchiveBytes: 17, records: 2 } });
-    refuses(res, { runArchiveBytes: 16 }, /b\/fireball\/1\/ugas: 17 bytes, more than 16 \(limit MAX_RUN_ARCHIVE_BYTES\)/);
+  it('records: at the limit passes, one over refuses', () => {
+    const res = results([good(), good()]);
+    build(res, { limits: { records: 2 } });
     refuses(res, { records: 1 }, /more than 1 records \(limit MAX_RECORDS, reached at b\/fireball\/2\/record\.json\)/);
   });
 
@@ -426,6 +431,79 @@ describe('limits', () => {
     expect(page({ embedFiles: 2 })).toContain('truncated: showing 2 of 3 entries');
     expect(page({ embedRunBytes: 8 })).toContain('not shown: this page already embeds the most it holds');
     expect(page({ embedFileBytes: 4 })).toContain('truncated: showing 4 of 8 bytes');
+  });
+});
+
+describe('run archives never refuse the build', () => {
+  const ARCHIVE = join('b', 'fireball', '1', 'ugas');
+  /** The site built from one passing run whose archive `make` fills (nothing when null), and its run page. */
+  const site = (make: ((archive: string) => void) | null, limits?: Partial<SiteLimits>) => {
+    const res = results([good()], {});
+    if (make) make(join(res, ARCHIVE));
+    const out = build(res, { limits });
+    const page = readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
+    return { index: readFileSync(join(out, 'index.html'), 'utf8'), data: readFileSync(join(out, 'data.json'), 'utf8'), page };
+  };
+  let empty: { index: string; data: string };
+  beforeAll(() => { empty = site(null); });
+  /** The runner's own copy of an agent tree `fill` makes, as `copyOutput` archives it; the copy must be complete. */
+  const runnerCopy = (fill: (src: string) => void) => (archive: string) => {
+    const src = join(tmp('ugas-site-agent-'), 'ugas');
+    mkdirSync(src);
+    fill(src);
+    expect(copyOutput(src, archive).failed).toEqual([]);
+  };
+  const same = (s: { index: string; data: string }) => { expect(s.index).toBe(empty.index); expect(s.data).toBe(empty.data); };
+
+  it('a runner archive with an empty directory at the depth cap builds without a note', () => {
+    const s = site(runnerCopy((src) => mkdirSync(join(src, ...Array.from({ length: MAX_DEPTH + 3 }, (_, i) => `d${i}`)), { recursive: true })));
+    expect(s.page).not.toContain('deeper than');
+    expect(s.page).not.toContain('cannot be read');
+    same(s);
+  });
+
+  it('a hand-made archive deeper than the cap names what is not listed', () => {
+    const s = site((a) => { const deep = join(a, ...Array.from({ length: MAX_DEPTH }, (_, i) => `d${i}`)); mkdirSync(deep, { recursive: true }); writeFileSync(join(deep, 'x.txt'), 'x'); });
+    expect(s.page).toContain(`deeper than ${MAX_DEPTH} levels, not listed`);
+    same(s);
+  });
+
+  it('symlinks and special files: the runner leaves them out, a hand-made archive shows a note', () => {
+    const outside = tmp('ugas-site-outside-');
+    writeFileSync(join(outside, 'secret.txt'), 'SECRET');
+    same(site(runnerCopy((src) => { symlinkSync(join(outside, 'secret.txt'), join(src, 'link.yaml')); writeFileSync(join(src, 'a.yaml'), 'a: 1\n'); })));
+    const s = site((a) => {
+      mkdirSync(a);
+      symlinkSync(join(outside, 'secret.txt'), join(a, 'link.yaml'));
+      if (process.platform !== 'win32') expect(spawnSync('mkfifo', [join(a, 'pipe.yaml')]).status).toBe(0);
+    });
+    expect(s.page).toContain('symlink, not shown');
+    if (process.platform !== 'win32') expect(s.page).toContain('special file, not shown');
+    expect(s.page).not.toContain('SECRET');
+    same(s);
+  });
+
+  it('an archive that is itself a symlink or a file is a note', () => {
+    const outside = tmp('ugas-site-outside-');
+    const s = site((a) => symlinkSync(outside, a));
+    expect(s.page).toContain('ugas is a symlink, not shown');
+    same(s);
+    const f = site((a) => writeFileSync(a, 'x'));
+    expect(f.page).toContain('ugas is a file, not shown');
+    same(f);
+  });
+
+  it('more entries than the listing limit, a large file and odd names: listed up to the limits, with notes', () => {
+    const s = site(runnerCopy((src) => {
+      for (let i = 0; i < 12; i++) writeFileSync(join(src, `f${i}.txt`), 'x');
+      writeFileSync(join(src, 'big.txt'), 'y'.repeat(100));
+      writeFileSync(join(src, '<b>&amp;"\'.txt'), 'z');
+    }), { runArchiveEntries: 5, embedFileBytes: 10 });
+    expect(s.page).toContain('listing stopped after 0 entries');
+    same(s);
+    const t = site(runnerCopy((src) => writeFileSync(join(src, 'big.txt'), 'y'.repeat(100))), { embedFileBytes: 10 });
+    expect(t.page).toContain('truncated: showing 10 of 100 bytes');
+    same(t);
   });
 });
 
@@ -537,6 +615,31 @@ describe('page caps', () => {
     expect(html).not.toContain('Scenario third');
     expect(html).toContain('[truncated: showing 1 of 3 failures; 2 more not shown]');
     expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8')).runs[0].scenarios).toBe(3);
+  });
+});
+
+describe('task folder names', () => {
+  it('reads the title and brief of task ids up to the layout limit, with bounded page names', () => {
+    for (const len of [MAX_NAME_BYTES, MAX_NAME_BYTES + 1, MAX_LAYOUT_NAME_BYTES]) {
+      const id = 't'.repeat(len);
+      const tasksDir = tmp('ugas-site-tasks-');
+      // A file system with a shorter name limit fails here, loudly: the runner could not write such a task either.
+      mkdirSync(join(tasksDir, id));
+      writeFileSync(join(tasksDir, id, 'task.json'), JSON.stringify({ title: `Title ${len}` }));
+      writeFileSync(join(tasksDir, id, 'brief.md'), `Brief ${len}.`);
+      const r = good();
+      r.task = id;
+      delete (r as { brief_sha256?: string }).brief_sha256;
+      const out = join(tmp('ugas-site-out-'), 'site');
+      buildSite({ results: results([r]), out, preview: false, viewer: null, tasksDir });
+      const page = files(out).find((f) => f.startsWith('tasks/'))!;
+      expect(page).toBe(`tasks/${taskSlug(id)}.html`);
+      expect(Buffer.byteLength(page.split('/')[1])).toBeLessThanOrEqual(MAX_NAME_BYTES);
+      const html = readFileSync(join(out, page), 'utf8');
+      expect(html).toContain(`Title ${len}`);
+      expect(html).toContain(`Brief ${len}.`);
+      expect(html).not.toContain('not a task folder name');
+    }
   });
 });
 
