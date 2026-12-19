@@ -219,8 +219,24 @@ describe('a secret-named key keeps its name and loses its value', () => {
       'max_tokens: 4096', 'context_tokens: 123456789012', 'https://example.test/a/b@c',
       // Quoted: a short value, a variable reference after an auth scheme, and a value closed before 8 characters.
       'password: "a b c"', "token: 'not yet'", '"Authorization": "Bearer $TOKEN"', "--token 'Bearer ${TOKEN}'", 'token: "abc" + "defghijkl"',
+      // Several blanks or a tab after the scheme: still a variable reference.
+      '"Authorization": "Bearer   $LONG_TOKEN"', '"Authorization": "Bearer\t$LONG_TOKEN"', "Authorization: 'Basic \t  ${CREDS}'",
     ];
     for (const k of keep) expect(redactKeyed(k), k).toEqual({ text: k, redacted: 0 });
+  });
+
+  it('ends a single-quoted value at its closing quote: a backslash there is literal', () => {
+    const A = ['first', 'fake', 'value'].join('-');
+    const B = ['second', 'fake', 'value'].join('-');
+    for (const [text, want] of [
+      [`password: 'abc\\${A}\\'\ntoken: '${B}'`, `password: '[redacted]'\ntoken: '[redacted]'`],
+      [`password: 'it''s ${A}'\ntoken: '${B}'`, `password: '[redacted]'\ntoken: '[redacted]'`],
+      [`{password: '${A}\\', token: '${B}'}`, `{password: '[redacted]', token: '[redacted]'}`],
+    ]) {
+      expect(redactKeyed(text), text).toEqual({ text: want, redacted: 2 });
+      const out = scrub(text, { workdir: [], forbidden: [], secrets: [] }).text ?? '';
+      for (const v of [A, B]) expect(out.includes(v.slice(0, 8)) || out.includes(v.slice(-8)), out).toBe(false);
+    }
   });
 
   it('stays linear on pathological input: every pattern returns on a bounded worst case', () => {
@@ -229,7 +245,7 @@ describe('a secret-named key keeps its name and loses its value', () => {
       'a_'.repeat(n), '-'.repeat(n), `${'x_'.repeat(30)}token`.repeat(n / 64), 'token:'.repeat(n / 6), `"api_key":"`.repeat(n / 11),
       'a://b:'.repeat(n / 6), `a://${'b'.repeat(255)}:`.repeat(n / 260), '--token '.repeat(n / 8), `password=${'x'.repeat(n)}`,
       // Quoted values: a quote that never closes, one that closes too soon each time, escapes only, and the other quote all along.
-      `token:"${'x'.repeat(n)}`, 'token:"x'.repeat(n / 8), `token:"${'\\'.repeat(n)}`, `token:'${'token:"'.repeat(n / 7)}`, `--token "${'Token '.repeat(n / 6)}`,
+      `token:"${'x'.repeat(n)}`, 'token:"x'.repeat(n / 8), `token:"${'\\'.repeat(n)}`, `token:'${'token:"'.repeat(n / 7)}`, `--token "${'Token '.repeat(n / 6)}`, `token:'${"''".repeat(n / 2)}`, `token:'${'\\'.repeat(n)}`, `token:"Bearer${' '.repeat(n)}`,
     ]) {
       expect(typeof redactKeyed(bad).text).toBe('string');
     }

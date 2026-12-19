@@ -145,12 +145,21 @@ const SCHEME = String.raw`(?:Bearer|Basic|Token)[ \t]+`;
 const BARE = String.raw`(?![$\[])[^\s"'\x60,;&<>{}\[\]()]{8,}`;
 /**
  * A quoted value: everything after the opening quote `q` up to the closing one, or to the end of the text
- * when none closes it; white space and line ends are part of it, and `\` takes the next character with it.
+ * when none closes it; white space and line ends are part of it. In double quotes `\` takes the next
+ * character with it; in single quotes it is literal and `''` is a quote inside the value.
  * 8 characters or more. The whole value goes, never its first word: the words after it are as much the
  * secret (a pass phrase, the lines of a key block). A variable reference, alone or after an auth scheme, is
  * not a value. One quantifier over two alternatives that cannot start alike: linear in the input.
  */
-const quoted = (q: string) => String.raw`(?![$\[]|${SCHEME}[$\[])(?:[^${q}\\]|\\[\s\S]){8,}`;
+const quoted = (q: string) => {
+  // Leading blanks and a scheme are looked through, so a scheme match that gave back its trailing blanks
+  // cannot make a variable reference or a redaction mark look like a value.
+  const notRef = String.raw`(?![ \t]*(?:${SCHEME})?[$\[])`;
+  // Single quotes (YAML, shell): a backslash is literal and only a doubled quote (YAML) stays inside, so a
+  // value never runs past its closing quote into the next key. Double quotes: `\` escapes the next character.
+  const body = q === "'" ? String.raw`(?:[^']|'')` : String.raw`(?:[^${q}\\]|\\[\s\S])`;
+  return String.raw`${notRef}${body}{8,}`;
+};
 /** Command-line flag: --api-key value, --token=value, --password "value". */
 const flag = (q: string, value: string) => new RegExp(String.raw`(?<head>(?<![\w-])--${SECRET_KEY}(?:=|[ \t]+)${q})(?<value>${value})`, 'gi');
 /** JSON, YAML, env, shell, HTTP header, URL query: key, optional closing quote, `=` or `:`, optional quote and auth scheme. */
