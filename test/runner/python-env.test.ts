@@ -406,3 +406,33 @@ describe('review round 4: every read inside the environment goes through one saf
     expect(checkPythonEnv({ envDir: dir }).ok).toBe(false);
   });
 });
+
+describe('pnpm bench:python-env stops its children on a signal', () => {
+  const cli = (envDir: string) => spawnSync(process.execPath, [join(REPO_ROOT, 'src', 'runner', 'python-env-cli.ts')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', UGAS_BENCH_PYTHON_ENV: envDir } });
+  it('a SIGTERM during the build stops the child group, exits 143, and leaves a marked directory without digest that a later run refuses', async () => {
+    const { spawn } = await import('node:child_process');
+    const base = tmp('ugas-bench-pyenv-int-');
+    const envDir = join(base, 'env');
+    const pids = join(base, 'pids');
+    // A host python3: answers the version question, then hangs in `-m venv` with a grandchild in its group.
+    const host = join(base, 'python3');
+    writeFileSync(host, `#!/bin/sh\ncase "$2" in\n  -c) echo 3.13 ;;\n  -m) /bin/sleep 60 & echo "$$ $!" > ${JSON.stringify(pids)}; wait ;;\nesac\n`);
+    chmodSync(host, 0o755);
+    const child = spawn(process.execPath, [join(REPO_ROOT, 'src', 'runner', 'python-env-cli.ts'), '--python', host], { env: { PATH: process.env.PATH ?? '', UGAS_BENCH_PYTHON_ENV: envDir }, stdio: 'ignore' });
+    const deadline = Date.now() + 20_000;
+    while (!existsSync(pids) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    expect(existsSync(pids)).toBe(true);
+    await new Promise((r) => setTimeout(r, 200));
+    const status = new Promise<number | null>((done) => child.on('exit', (c, s) => done(s === null ? c : -1)));
+    child.kill('SIGTERM');
+    expect(await status).toBe(143);
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    for (const p of readFileSync(pids, 'utf8').trim().split(' ').map(Number)) expect(alive(p), `pid ${p}`).toBe(false);
+    // What a failed build leaves: the marker, no digest; a later run refuses it, --rebuild may remove it.
+    expect(existsSync(join(envDir, OWNER_FILE))).toBe(true);
+    expect(existsSync(join(envDir, DIGEST_FILE))).toBe(false);
+    const again = cli(envDir);
+    expect(again.status).toBe(1);
+    expect(again.stderr).toContain('--rebuild');
+  }, 40_000);
+});

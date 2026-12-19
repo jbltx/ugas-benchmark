@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,4 +90,30 @@ export function prepareWorkdir(dir: string): string {
     throw e;
   }
   return realish(dir);
+}
+
+/**
+ * A directory one call created with a single exclusive `mkdir` under a random name, and its identity
+ * right after. The runner's rule for removal: only such a directory, told to nothing else, is ever
+ * removed recursively, and only once its identity is confirmed (see `removeOwnedDir`). A shared
+ * directory (the runs root, the results directory, a parent made on the way) is never removed.
+ */
+export interface OwnedDir { path: string; dev: number; ino: number }
+
+/** Creates `<parent>/<prefix><random>` with `mkdtemp` (one exclusive `mkdir`) and records its identity. */
+export function makeOwnedDir(parent: string, prefix: string): OwnedDir {
+  const path = mkdtempSync(join(parent, prefix));
+  const st = lstatSync(path);
+  return { path, dev: st.dev, ino: st.ino };
+}
+
+/**
+ * Removes an `OwnedDir` recursively once `lstat` shows it is still that very directory (same device and
+ * inode, not a link). Throws, removing nothing, when it is not. Links inside are unlinked, never followed.
+ */
+export function removeOwnedDir(d: OwnedDir): void {
+  let st;
+  try { st = lstatSync(d.path); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e; }
+  if (!st.isDirectory() || st.dev !== d.dev || st.ino !== d.ino) throw new Error(`${d.path} is no longer the directory this call created; left as it is`);
+  rmSync(d.path, { recursive: true, force: false });
 }

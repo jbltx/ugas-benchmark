@@ -97,43 +97,75 @@ export interface InterruptOptions {
   say: (line: string) => void;
 }
 
+/** The options in force, or null while no handler is installed. */
+let installed: InterruptOptions | null = null;
+
+/** What `ensureInterruptHandlers` installs when no caller installed handlers first. */
+export const DEFAULT_INTERRUPT_OPTIONS: InterruptOptions = { graceMs: 5000, recordMs: 60_000, say: (line) => process.stderr.write(`${line}\n`) };
+
+/** True while the handlers are installed. */
+export function interruptHandlersInstalled(): boolean {
+  return installed !== null;
+}
+
 /**
  * Handle SIGINT, SIGTERM, SIGHUP and an uncaught exception the same way: record the interruption,
  * stop every tracked group, and leave the current run time to finish its record, after which the
  * process exits regardless. A second signal kills the groups and exits at once. The main path must
- * call `exitIfInterrupted` when it is done. Returns a function that removes the handlers.
+ * call `exitIfInterrupted` (or check `checkpoint`) when it is done. Installed once per process: a
+ * second call only replaces the options. Returns a function that removes the handlers.
  */
 export function installInterruptHandlers(options: InterruptOptions): () => void {
-  const begin = (next: Interruption) => {
-    if (current !== null) {
-      signalGroups('SIGKILL');
-      process.exit(exitStatus(current));
-    }
-    current = next;
-    // Now, not at the end of a path that may never be reached: if the last pending callback is the one
-    // that threw, Node exits on its own as soon as the groups are stopped, with this status.
-    process.exitCode = exitStatus(next);
-    options.say(`runner interrupted (${next.reason}): stopping the agent, no further run starts`);
-    void stopGroups(options.graceMs).catch((e) => options.say(`runner error: cannot stop the agent: ${(e as Error).message}`)).finally(() => {
-      setTimeout(() => {
-        options.say('runner interrupted: the current run did not finish its record in time');
-        process.exit(exitStatus(next));
-      }, options.recordMs).unref();
-    });
-  };
-  const onSignal = (signal: NodeJS.Signals) => begin({ signal, reason: signal });
-  const onError = (e: unknown) => {
-    options.say(`runner error: uncaught: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
-    begin({ signal: null, reason: 'uncaught exception' });
-  };
-  for (const s of INTERRUPT_SIGNALS) process.on(s, onSignal);
-  process.on('uncaughtException', onError);
-  process.on('unhandledRejection', onError);
+  const first = installed === null;
+  installed = options;
+  if (first) {
+    for (const s of INTERRUPT_SIGNALS) process.on(s, onSignal);
+    process.on('uncaughtException', onError);
+    process.on('unhandledRejection', onError);
+  }
   return () => {
+    if (installed === null) return;
+    installed = null;
     for (const s of INTERRUPT_SIGNALS) process.off(s, onSignal);
     process.off('uncaughtException', onError);
     process.off('unhandledRejection', onError);
   };
+}
+
+/**
+ * Installs the handlers with the default options unless some are installed already. `startTracked`
+ * calls it before every child it starts, so no tracked child can ever run without a handler that stops its group.
+ */
+export function ensureInterruptHandlers(): void {
+  if (installed === null) installInterruptHandlers(DEFAULT_INTERRUPT_OPTIONS);
+}
+
+function begin(next: Interruption): void {
+  const options = installed ?? DEFAULT_INTERRUPT_OPTIONS;
+  if (current !== null) {
+    signalGroups('SIGKILL');
+    process.exit(exitStatus(current));
+  }
+  current = next;
+  // Now, not at the end of a path that may never be reached: if the last pending callback is the one
+  // that threw, Node exits on its own as soon as the groups are stopped, with this status.
+  process.exitCode = exitStatus(next);
+  options.say(`runner interrupted (${next.reason}): stopping the agent, no further run starts`);
+  void stopGroups(options.graceMs).catch((e) => options.say(`runner error: cannot stop the agent: ${(e as Error).message}`)).finally(() => {
+    setTimeout(() => {
+      options.say('runner interrupted: the current run did not finish its record in time');
+      process.exit(exitStatus(next));
+    }, options.recordMs).unref();
+  });
+}
+
+function onSignal(signal: NodeJS.Signals): void {
+  begin({ signal, reason: signal });
+}
+
+function onError(e: unknown): void {
+  (installed ?? DEFAULT_INTERRUPT_OPTIONS).say(`runner error: uncaught: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
+  begin({ signal: null, reason: 'uncaught exception' });
 }
 
 /** Exit with the interruption's status, if there was one. Call when the main path is done. */

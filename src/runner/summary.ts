@@ -15,6 +15,8 @@ export interface SummaryRow {
   python_changed: number;
   /** Runs whose installed skills did not match the skills lock (`run.skills_lock.matches` false). */
   skills_off_lock: number;
+  /** Runs started with `--unsandboxed` (`run.sandbox.unsandboxed` true). */
+  unsandboxed: number;
 }
 
 const mean = (xs: number[]): number | null => (xs.length === 0 ? null : xs.reduce((a, b) => a + b, 0) / xs.length);
@@ -45,6 +47,7 @@ export function summarize(runId: string, records: ResultRecord[]): { run_id: str
         mean_wall_time_s: mean(rs.flatMap((r) => (r.run.wall_time_s === null ? [] : [r.run.wall_time_s]))),
         python_changed: rs.filter((r) => r.run.python?.matches_after_run === false).length,
         skills_off_lock: rs.filter((r) => r.run.skills_lock?.matches === false).length,
+        unsandboxed: rs.filter((r) => r.run.sandbox?.unsandboxed === true).length,
       };
     });
   return { run_id: runId, rows };

@@ -31,8 +31,48 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: python3 --version
       # Builds from nothing, then verifies without changing anything, then rebuilds through its marker.
+      # The default location is the per-user cache, never the checkout, which the sandbox denies.
       - run: pnpm bench:python-env
+      - run: test -d "$HOME/.cache/ugas-benchmark/python-env" && test ! -e .python-env
       - run: pnpm bench:python-env | grep 'is up to date'
       - run: pnpm bench:python-env --check
       - run: pnpm bench:python-env --rebuild
       - run: pnpm bench:python-env --check
+  sandbox-macos:
+    # Exercises sandbox/macos.sb with sandbox-exec: the macOS-only tests with stub executables, then the
+    # preflight probes with the real Python environment and a stub agent binary. No model is called.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.4
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: sw_vers && python3 --version
+      - run: pnpm vitest run test/runner/sandbox.test.ts
+      # The image's default python3 may be newer than the lock supports: take the newest supported one installed.
+      - run: |
+          py="$(command -v python3.14 || command -v python3.13 || command -v python3.12)"
+          test -n "$py" && "$py" --version
+          pnpm bench:python-env --python "$py"
+      - name: Preflight probes with a stub agent binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/stub" "$RUNNER_TEMP/spec"
+          printf '#!/bin/sh\necho "0.0.0 (stub)"\n' > "$RUNNER_TEMP/stub/claude"
+          chmod +x "$RUNNER_TEMP/stub/claude"
+          echo hidden > "$RUNNER_TEMP/spec/reference.yaml"
+          # The preflight's own exit status decides (non-zero when any item fails or is not proven); no line may
+          # start with FAIL; each probe the README lists must pass by name, whatever else is added later.
+          set -o pipefail
+          pnpm bench preflight --claude-bin "$RUNNER_TEMP/stub/claude" --protect "$RUNNER_TEMP/spec" | tee preflight.log
+          ! grep '^FAIL' preflight.log
+          for name in 'sandbox' 'sandbox denies reading the checkout' 'sandbox denies reading protected root 1' \
+            'sandbox denies reading a sibling run in the runs directory' 'sandbox denies reading the results directory' \
+            'sandbox denies reading the home directory' 'sandbox denies writing outside the work and private directories' \
+            'sandbox denies hard-linking a checkout file into the work directory' 'sandbox denies writing the Python environment' \
+            'sandbox denies Unix sockets' 'sandbox allows the work and private directories' 'sandbox python imports its packages' \
+            'sandbox claude --version' 'sandbox probes leave the Python environment unchanged'; do
+            grep -q "^PASS $name: " preflight.log || { echo "missing: PASS $name"; exit 1; }
+          done
