@@ -137,6 +137,15 @@
               "scenario": { "type": "string" },
               "status": { "enum": ["graded", "unsupported", "error"] },
               "pass": { "type": "boolean" },
+              "trace": {
+                "description": "The spec's run trace. Only its scenario and events are relied on.",
+                "type": "object",
+                "required": ["scenario", "events"],
+                "properties": {
+                  "scenario": { "type": "string" },
+                  "events": { "type": "array" }
+                }
+              },
               "checks": {
                 "type": "array",
                 "items": {

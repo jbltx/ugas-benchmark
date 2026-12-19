@@ -19,6 +19,7 @@ describe('record determinism (poison-dot)', () => {
       expect(second, solution).toBe(first);
       expect(first.includes(repoRoot), `${solution}: grade holds ${repoRoot}`).toBe(false);
       expect(first).toContain('"replay"');
+      expect(first).toContain('"trace"');
     }
   });
 });
