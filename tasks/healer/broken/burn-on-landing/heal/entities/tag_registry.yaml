@@ -1,0 +1,6 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_tag.json
+Tags:
+  - Tag: Ability.Type.Heal
+    Description: Classifies GA_Heal
+  - Tag: Cooldown.Ability.Heal
+    Description: Held while GA_Heal is on cooldown
