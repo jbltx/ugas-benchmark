@@ -114,7 +114,8 @@ describe('user paths are resolved the way the kernel resolves them', () => {
     chmodSync(bin, 0o755);
     // A forbidden directory reached through link/..: the entry is dropped, not kept as `base/bin`.
     expect(runnerPath(via('bin'), [join(t, 'other', 'bin')])).toBe('');
-    expect(runnerPath(via('bin'), [join(t, 'base', 'bin')])).toBe(via('bin'));
+    // Where the text puts it is weighed too (evidence cumulative): the base runner read it as `base/bin` and dropped it.
+    expect(runnerPath(via('bin'), [join(t, 'base', 'bin')])).toBe('');
     // An entry the kernel cannot reach is kept, as before: it holds nothing to run.
     symlinkSync(join(t, 'gone'), join(t, 'dangling'));
     expect(runnerPath([join(t, 'dangling', 'bin'), '/usr/bin'].join(delimiter), [])).toBe([join(t, 'dangling', 'bin'), '/usr/bin'].join(delimiter));

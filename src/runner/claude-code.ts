@@ -35,12 +35,12 @@ import { strictlyContains } from '../paths.ts';
 import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
 import { ensureInterruptHandlers, interruption, trackGroup, untrackGroup } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
-import { isInside, namedPath, realish } from './workdir.ts';
+import { forbiddenRoot, isInside, namedPath, realish } from './workdir.ts';
 import type { SandboxRecord, TokenUsage } from '../result.ts';
 import { runRoots } from './roots.ts';
 import { sandboxCommand, type SandboxSetup } from './sandbox.ts';
 import { startProxy, type ProxyOptions, type RunProxy } from './proxy.ts';
-import { envBin, inside, pythonEnvVars, runnerPath, type PythonEnvInfo } from './python-env.ts';
+import { envBin, pythonEnvVars, runnerPath, type PythonEnvInfo } from './python-env.ts';
 
 export { runnerPath };
 import type { AgentDriver, AgentRunInfo, AgentRunRequest } from './types.ts';
@@ -72,22 +72,24 @@ export interface ClaudeCodeOptions {
  * directory) is refused: the agent could have planted it there.
  */
 export function resolveAgentBin(name: string, path: string | undefined, forbidden: string[]): string {
-  const roots = forbidden.map((d) => realish(d));
   const isExe = (p: string): boolean => { try { accessSync(p, constants.X_OK); return statSync(p).isFile(); } catch { return false; } };
+  // `typed`: the candidate as written (the argument, or a PATH entry and the name). It is refused when any
+  // reading of it lies in any form of a forbidden root (`forbiddenRoot`): a symlink the agent placed there,
+  // as the binary or as one of its parents, never selects the binary, wherever it points.
+  let typed: string | null = null;
   let found: string | null = null;
-  // The name as given (`namedPath`): parents resolved the way the kernel does, the binary itself not followed,
-  // so a link placed in a forbidden root is refused below even when its target lies outside.
-  if (/[\\/]/.test(name)) { const abs = namedPath(name); if (isExe(abs)) found = abs; else throw new Error(`${abs} is not an executable file`); }
+  // The name as given (`namedPath`): parents resolved the way the kernel does, the binary itself not followed.
+  if (/[\\/]/.test(name)) { const abs = namedPath(name); if (isExe(abs)) { typed = name; found = abs; } else throw new Error(`${abs} is not an executable file`); }
   else {
     for (const dir of runnerPath(path, forbidden).split(delimiter)) {
       if (dir === '') continue;
       const at = namedPath(`${dir}${sep}${name}`);
-      if (isExe(at)) { found = at; break; }
+      if (isExe(at)) { typed = `${dir}${sep}${name}`; found = at; break; }
     }
     if (found === null) throw new Error(`${name} is not on PATH (the Python environment's bin and the runs directory are not searched)`);
   }
   const real = realish(found);
-  const bad = roots.find((r) => inside(real, r) || inside(found!, r));
+  const bad = forbiddenRoot(typed!, forbidden) ?? forbiddenRoot(found, forbidden);
   if (bad !== undefined) throw new Error(`${found} lies inside ${bad}, which the agent can write; refusing to start it`);
   return real;
 }
@@ -606,7 +608,7 @@ export class ClaudeCodeDriver implements AgentDriver {
     this.lastPermissions = { ...p, allowedTools: p.allowedTools.map((t) => t.replace(`/${req.workdir}`, '//<workdir>')) };
     const privateDir = req.privateDir ?? null;
     // Never a binary the agent could have written: none was found, or it lies in this work directory.
-    const refused = this.binError ?? (inside(this.bin, realish(req.workdir)) ? `${this.bin} lies inside the work directory` : null)
+    const refused = this.binError ?? (forbiddenRoot(this.bin, [req.workdir]) !== undefined ? `${this.bin} lies inside the work directory` : null)
       ?? (this.sandboxSetup !== null && privateDir === null ? 'a sandboxed run needs a private directory' : null);
     // The proxied mode: this run's own proxy, started only for an agent that will start, after every refusal
     // and the interrupt check. It is registered for interrupt cleanup as it listens, and closed below on every path.

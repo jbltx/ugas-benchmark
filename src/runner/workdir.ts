@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contains } from '../paths.ts';
 
@@ -25,7 +25,8 @@ function realTail(p: string): string {
   while (!existsSync(p)) {
     const parent = dirname(p);
     if (parent === p) break;
-    tail.unshift(p.slice(parent.length).replace(/^[\\/]/, ''));
+    // `basename`, never a hand-written strip: on POSIX a backslash is a name character, even after `/`.
+    tail.unshift(basename(p));
     p = parent;
   }
   return join(realpathSync.native(p), ...tail);
@@ -89,6 +90,40 @@ export function namedPath(path: string, cwd: string = process.cwd(), windows: bo
   }
   if (names.length === 0) return anchor as NamedPath;
   return under(realish(names.slice(0, -1).reduce(under, anchor)), names[names.length - 1]!) as NamedPath;
+}
+
+/** The base runner's reading: the text cleaned by `path.resolve`, then the longest existing ancestor resolved. */
+export function lexicalRealish(path: string, cwd: string = process.cwd()): string {
+  return realTail(resolve(cwd, path));
+}
+
+/**
+ * Every reading of a path a check must weigh: the text made absolute (`path.resolve`), the base runner's
+ * reading of it (`lexicalRealish`), the name as given (`namedPath`), the kernel's reading (`realish`), and
+ * the place each component of the text lies in: each ancestor of the `path.resolve` text named (`namedPath`)
+ * with the rest appended as names, so a symlink at any position is weighed where it lies as well as where it leads.
+ * They differ only around symlinks; for a path with no symlink in it, all are one.
+ */
+export function readings(path: string, cwd: string = process.cwd()): string[] {
+  const lexical = resolve(cwd, path);
+  const out = new Set([lexical, lexicalRealish(path, cwd), namedPath(path, cwd), realish(path, cwd)]);
+  const rest: string[] = [];
+  for (let p = lexical; ; p = dirname(p)) {
+    out.add(join(namedPath(p, cwd), ...rest));
+    if (dirname(p) === p) break;
+    rest.unshift(basename(p));
+  }
+  return [...out];
+}
+
+/**
+ * The first of `roots` that `path` lies in (or is) under any reading of either, or undefined. For a refusal
+ * ("must not be inside"): evidence is cumulative, so one reading inside one form of a root is enough.
+ * Never for an exemption, which must hold under every reading. Relative paths are taken from `cwd`.
+ */
+export function forbiddenRoot(path: string, roots: readonly string[], cwd: string = process.cwd()): string | undefined {
+  const mine = readings(path, cwd);
+  return roots.find((r) => { const forms = readings(r, cwd); return mine.some((p) => forms.some((f) => contains(f, p))); });
 }
 
 export function isInside(child: string, parent: string): boolean {

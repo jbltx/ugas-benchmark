@@ -24,11 +24,13 @@ function baseRealish(p: string, cwd: string): string {
   return join(realpathSync.native(p), ...tail);
 }
 
-const ALPHABET = ['a', 'b', 'link', 'dlink', 'file', 'missing', '.', '..', ''];
+// On POSIX a backslash is a file name character, never a separator: `a\` is a directory, `\b` a file, `c\d` missing.
+const ALPHABET = ['a', 'b', 'link', 'dlink', 'file', 'missing', '.', '..', '', ...(process.platform === 'win32' ? [] : ['a\\', '\\b', 'c\\d'])];
 
 /** Each directory holds a, b (to depth), file, link (to a directory elsewhere with the same shape) and dlink (dangling). */
 function populate(dir: string, depth: number, elsewhere: string): void {
   writeFileSync(join(dir, 'file'), 'f\n');
+  if (process.platform !== 'win32') { mkdirSync(join(dir, 'a\\')); writeFileSync(join(dir, '\\b'), 'b\n'); }
   symlinkSync(join(elsewhere, 'gone'), join(dir, 'dlink'));
   if (depth === 0) return;
   for (const n of ['a', 'b']) { mkdirSync(join(dir, n)); populate(join(dir, n), depth - 1, elsewhere); }
@@ -106,9 +108,9 @@ describe('namedPath and realish keep every path shape as path.resolve read it, e
         }
       }
     }
-    expect(checked).toBeGreaterThan(20000);
+    expect(checked).toBeGreaterThan(process.platform === 'win32' ? 20000 : 80000);
     expect(links).toBeGreaterThan(1000);
-  }, 120_000);
+  }, 300_000);
 
   it('the lexical shapes one by one', () => {
     const t = scratch('ugas-bench-named-shapes-');
