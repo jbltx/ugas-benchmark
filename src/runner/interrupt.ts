@@ -49,6 +49,11 @@ export function untrackGroup(pid: number): void {
   groups.delete(pid);
 }
 
+/** The groups tracked now, leaders' pids in the order they were tracked. */
+export function trackedGroups(): number[] {
+  return [...groups];
+}
+
 /** Signal every tracked group. Only "no such process" is ignored: the group is already gone. */
 function signalGroups(signal: NodeJS.Signals): void {
   for (const pid of groups) {

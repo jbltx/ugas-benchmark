@@ -27,13 +27,14 @@
  * `--strict-mcp-config` keep user skills, plugins, MCP servers and the global CLAUDE.md out
  * (read the init message's `skills`, `plugins`, `mcp_servers` and `tools`).
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { strictlyContains } from '../paths.ts';
 import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
 import { interruption, trackGroup, untrackGroup } from './interrupt.ts';
+import { platformRefusal } from './platform.ts';
 import { isInside } from './workdir.ts';
 import type { TokenUsage } from '../result.ts';
 import { envBin, inside, pythonEnvVars, realOr, runnerPath, type PythonEnvInfo } from './python-env.ts';
@@ -446,6 +447,20 @@ function modelFromUsage(modelUsage: unknown): string | null {
   return entries[0]?.[0] ?? null;
 }
 
+/**
+ * The only way this driver starts a process: in its own process group, registered for interrupt
+ * cleanup (see `interrupt.ts`) in the same synchronous step that starts it, so no exception handler
+ * or signal can run between the two. Throws, starting nothing, on a platform without process groups
+ * (see `platform.ts`). A child without a pid was never started; its `error` event follows.
+ */
+export function startTracked(bin: string, args: string[], options: Omit<SpawnOptions, 'detached'>, platform: NodeJS.Platform = process.platform): ChildProcess {
+  const refused = platformRefusal(`starting ${bin}`, platform);
+  if (refused !== null) throw new Error(refused);
+  const child = spawn(bin, args, { ...options, detached: true });
+  if (child.pid !== undefined) trackGroup(child.pid);
+  return child;
+}
+
 /** The most the driver's `--version` probe may take. */
 const VERSION_TIMEOUT_MS = 30_000;
 
@@ -456,12 +471,11 @@ const VERSION_TIMEOUT_MS = 30_000;
 function probe(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string; error: string | null }> {
   return new Promise((done) => {
     if (interruption() !== null) { done({ code: null, stdout: '', stderr: '', error: 'not started: the runner was interrupted' }); return; }
-    const group = process.platform !== 'win32';
-    const child = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'], detached: group });
-    if (group && child.pid !== undefined) trackGroup(child.pid);
+    let child: ChildProcess;
+    try { child = startTracked(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { done({ code: null, stdout: '', stderr: '', error: (e as Error).message }); return; }
     const killTree = () => {
       if (child.pid === undefined) return;
-      try { if (group) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { /* already gone */ }
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
     };
     let stdout = '';
     let stderr = '';
@@ -472,7 +486,7 @@ function probe(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: n
       finished = true;
       for (const t of timers) clearTimeout(t);
       killTree();
-      if (group && child.pid !== undefined) untrackGroup(child.pid);
+      if (child.pid !== undefined) untrackGroup(child.pid);
       child.stdout?.destroy();
       child.stderr?.destroy();
       done({ code, stdout, stderr, error });
@@ -548,17 +562,14 @@ export class ClaudeCodeDriver implements AgentDriver {
       if (refused !== null) { done({ code: null, timedOut: false, spawnError: refused }); return; }
       // An interrupted runner starts no agent.
       if (interruption() !== null) { done({ code: null, timedOut: false, spawnError: null }); return; }
-      // Its own process group, so a timeout or exit can signal every descendant, not only the agent.
-      const child = spawn(this.bin, claudeArgs(req), { cwd: req.workdir, env, stdio: ['ignore', out, 'pipe'], detached: process.platform !== 'win32' });
-      // Tracked so an interrupted runner stops the whole group (see `interrupt.ts`).
-      const group = process.platform !== 'win32' ? child.pid : undefined;
-      if (group !== undefined) trackGroup(group);
+      // Its own process group, so a timeout or exit can signal every descendant, not only the agent,
+      // and tracked so an interrupted runner stops the whole group. Not started where that is impossible.
+      let child: ChildProcess;
+      try { child = startTracked(this.bin, claudeArgs(req), { cwd: req.workdir, env, stdio: ['ignore', out, 'pipe'] }); } catch (e) { done({ code: null, timedOut: false, spawnError: (e as Error).message }); return; }
+      const group = child.pid;
       const killTree = (signal: NodeJS.Signals) => {
         if (child.pid === undefined) return;
-        try {
-          if (process.platform === 'win32') child.kill(signal);
-          else process.kill(-child.pid, signal);
-        } catch { /* already gone */ }
+        try { process.kill(-child.pid, signal); } catch { /* already gone */ }
       };
       let timedOut = false;
       let finished = false;

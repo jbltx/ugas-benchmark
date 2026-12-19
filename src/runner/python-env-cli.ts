@@ -9,6 +9,7 @@
 // Exit 0 when the environment matches, 1 when it does not or on refusal, 2 on usage.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync } from 'node:fs';
+import { platformRefusal } from './platform.ts';
 import { checkPythonEnv, claimEnvDir, claimLost, envPython, LOCK_FILE, notOurVenv, OWNER_FILE, ownedByUs, probePython, pythonEnvDir, REBUILD_HINT, removeOwnedEnv, runnerPath, setEnvWritable, SUPPORTED_PYTHON, writeEnvDigest } from './python-env.ts';
 
 const USAGE = 'usage: pnpm bench:python-env [--python <python3>] [--rebuild | --check]';
@@ -27,6 +28,12 @@ for (let i = 0; i < args.length; i += 1) {
 }
 if (checkOnly && rebuild) {
   process.stderr.write(`--check and --rebuild do not go together\n${USAGE}\n`);
+  process.exit(2);
+}
+// Before anything is read, started or written: the environment exists only on the supported platforms.
+const refused = platformRefusal('pnpm bench:python-env');
+if (refused !== null) {
+  process.stderr.write(`${refused}\n`);
   process.exit(2);
 }
 

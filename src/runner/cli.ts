@@ -22,6 +22,7 @@ import { summarize } from './summary.ts';
 import type { AgentDriver } from './types.ts';
 import { ancestorContext, defaultRunsRoot, REPO_ROOT } from './workdir.ts';
 import { checkpoint, exitStatus, installInterruptHandlers } from './interrupt.ts';
+import { platformRefusal } from './platform.ts';
 
 const USAGE = `usage:
   pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...] [options]
@@ -111,6 +112,9 @@ async function main(): Promise<number> {
     models = ['fake'];
     makeDriver = (t) => new FakeDriver(roots.get(t.task.id)!);
   } else {
+    // Before anything is started or written: an agent runs only on the supported platforms.
+    const refused = platformRefusal('pnpm bench run --driver claude-code');
+    if (refused !== null) usage(refused);
     if (single['--solution']) usage('--solution is for the fake driver');
     models = multi['--model'] ?? usage('--driver claude-code needs --model');
     if (!skillsDir) usage('--driver claude-code needs --skills-dir');
