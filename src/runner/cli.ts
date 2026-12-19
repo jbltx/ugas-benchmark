@@ -5,7 +5,7 @@
 // (whatever the grades), 1 when a run failed to run or threw, 2 on usage or guard refusal.
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { loadUgasJsPlayer } from '../players/ugas-js.ts';
 import { stableStringify } from '../result.ts';
 import { listTasks, type LoadedTask } from '../task.ts';
@@ -16,13 +16,14 @@ import { FakeDriver } from './fake.ts';
 import { BatchExistsError, reserveBatchDir, writeAll, writeAtomic } from './files.ts';
 import { ALLOW_FLAG, spendGuard } from './guard.ts';
 import { preflight } from './preflight.ts';
-import { checkPythonEnv, pythonEnvDir, type EnvDigest, type PythonEnvInfo } from './python-env.ts';
+import { checkPythonEnv, type EnvDigest, type PythonEnvInfo } from './python-env.ts';
 import { isRunnerFailure, runBatch, type MatrixEnd } from './run.ts';
 import { listSkills } from './skills.ts';
 import { checkSkillsDir, loadSkillsLock, SKILLS_LOCK_FILE, type LoadedSkillsLock } from './skills-lock.ts';
 import { summarize } from './summary.ts';
 import type { AgentDriver } from './types.ts';
-import { ancestorContext, defaultRunsRoot, realish, REPO_ROOT } from './workdir.ts';
+import { ancestorContext, REPO_ROOT } from './workdir.ts';
+import { runnerPaths, type RunnerPaths } from './user-paths.ts';
 import { checkpoint, exitStatus, installInterruptHandlers, releaseAll } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
 import { NETWORK_FLAG, NETWORK_MODES, type NetworkMode } from './network.ts';
@@ -78,8 +79,13 @@ async function main(): Promise<number> {
   if (networkArg !== undefined && !(NETWORK_MODES as readonly string[]).includes(networkArg)) usage(`${NETWORK_FLAG} must be ${NETWORK_MODES.join(' or ')}`);
   // The sandboxed default: every connection goes through the run's own allow-list proxy.
   const network: NetworkMode = (networkArg as NetworkMode | undefined) ?? 'proxied';
+  // Every path from the user, once, the way the kernel resolves it; a path that cannot be is refused here,
+  // before anything is written or started. Everything below uses only these values.
+  let paths: RunnerPaths;
+  try { paths = runnerPaths({ runsDir: single['--runs-dir'], out: single['--out'], protect: multi['--protect'], skillsDir: single['--skills-dir'] || undefined }); } catch (e) { usage((e as Error).message); }
+  const { runsRoot, outRoot, protect, envDir, skillsDir } = paths;
   if (command === 'preflight') {
-    const items = await preflight({ network, claudeBin: single['--claude-bin'], skillsDir: single['--skills-dir'] ?? null, runsDir: resolve(single['--runs-dir'] ?? defaultRunsRoot()), protect: (multi['--protect'] ?? []).map((p) => realish(p)) });
+    const items = await preflight({ network, claudeBin: single['--claude-bin'], skillsDir, pythonEnv: envDir, runsDir: runsRoot, protect });
     for (const it of items) say(1, `${it.ok ? 'PASS' : 'FAIL'} ${it.name}: ${it.detail}`);
     const failed = items.filter((it) => !it.ok).length;
     say(1, failed === 0 ? 'preflight: ready for a real run' : `preflight: ${failed} item(s) failed`);
@@ -105,7 +111,6 @@ async function main(): Promise<number> {
   // The sandbox of a model run, resolved and probed once below, after the guards; the same values for every run.
   let sandbox: SandboxSetup | null = null;
   let sandboxRec: SandboxRecord | null = null;
-  const skillsDir = single['--skills-dir'] ? resolve(single['--skills-dir']) : null;
   if (skillsDir && !existsSync(skillsDir)) usage(`no such skills dir ${skillsDir}`);
   // Skills are installed exactly or not at all: refuse before any run starts.
   if (skillsDir) {
@@ -146,11 +151,6 @@ async function main(): Promise<number> {
   const idProblem = givenId === null ? null : layoutNameProblem(givenId);
   if (idProblem !== null) usage(`--run-id ${JSON.stringify(givenId)} ${idProblem}`);
   let runId = givenId ?? newId();
-  // Real paths where they exist, resolved once: the guards, the sandbox and every run use these values.
-  const runsRoot = realish(single['--runs-dir'] ?? defaultRunsRoot());
-  const outRoot = realish(single['--out'] ?? join(REPO_ROOT, 'results'));
-  const protect = (multi['--protect'] ?? []).map((p) => realish(p));
-  const envDir = realish(pythonEnvDir());
   let agentBin: string | null = null;
 
   const plan = tasks.flatMap((t) => models.flatMap((m) => Array.from({ length: repeat }, () => ({ task: t, model: m }))));

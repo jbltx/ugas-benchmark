@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, sy
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { userPath } from '../../src/outputs.ts';
 import { validateResult } from '../../src/result.ts';
 import { ClaudeCodeDriver, resolveAgentBin } from '../../src/runner/claude-code.ts';
 import { preflight } from '../../src/runner/preflight.ts';
@@ -292,10 +293,10 @@ describe('preflight', () => {
     const skills = fakeSkills();
     symlinkSync(join(skills, 'ugas-author', 'SKILL.md'), join(skills, 'ugas-author', 'scripts', 'l.md'));
     const none = join(tmp(), 'none');
-    const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: none, python: none, skillsDir: skills, runsDir: join(top, 'runs'), fetchImpl: okFetch });
+    const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: none, python: none, skillsDir: skills, runsDir: userPath('--runs-dir', join(top, 'runs')), fetchImpl: okFetch });
     expect(items.find((i) => i.name === 'runs dir')).toMatchObject({ ok: false, detail: expect.stringContaining(join(top, 'CLAUDE.md')) });
     expect(items.find((i) => i.name === 'skills dir')).toMatchObject({ ok: false, detail: expect.stringContaining('scripts/l.md: symlink') });
-    expect((await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: none, python: none, runsDir: join(tmp(), 'runs'), fetchImpl: okFetch })).find((i) => i.name === 'runs dir')!.ok).toBe(true);
+    expect((await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: none, python: none, runsDir: userPath('--runs-dir', join(tmp(), 'runs')), fetchImpl: okFetch })).find((i) => i.name === 'runs dir')!.ok).toBe(true);
   });
 
   it('fails a skills dir with a folder that has no SKILL.md; dot folders and tests are not skills', async () => {
@@ -360,7 +361,7 @@ describe('preflight', () => {
     process.env.PATH = [join(dir, 'bin'), join(runs, 'w1'), '', '.', saved ?? ''].join(delimiter);
     try {
       for (const checkEnv of [goodEnv, () => ({ ok: false, python: '', problems: ['changed'], info: null, digest: null })]) {
-        const items = await preflight({ platform: 'linux', pythonEnv: dir, runsDir: runs, checkEnv, claudeBin: host, fetchImpl: okFetch });
+        const items = await preflight({ platform: 'linux', pythonEnv: dir, runsDir: userPath('--runs-dir', runs), checkEnv, claudeBin: host, fetchImpl: okFetch });
         expect(items[0]!.ok).toBe(true);
       }
       const driver = new ClaudeCodeDriver({ bin: host, forbidden: [runs], pythonEnv: { dir, info: goodEnv().info } });

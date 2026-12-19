@@ -4,7 +4,7 @@
 // --write writes the lock from a directory, for when the pin moves; it never replaces an existing
 // lock without --force. No network and no git: the operator obtains the directory (see the README).
 // Exit 0 on a match or a written lock, 1 on a difference or refusal, 2 on usage.
-import { resolve } from 'node:path';
+import { userPath } from '../outputs.ts';
 import { checkSkillsDir, loadSkillsLock, lockText, pathExists, publishLock, SKILLS_LOCK_FILE } from './skills-lock.ts';
 
 const USAGE = `usage:
@@ -33,13 +33,15 @@ function fail(text: string): never {
   process.exit(1);
 }
 
-const lockPath = resolve(opt['--lock'] ?? SKILLS_LOCK_FILE);
+// Each path once, the way the kernel resolves it (`userPath`); a path that cannot be is refused here.
+const flagPath = (flag: string, input: string): string => { try { return userPath(flag, input); } catch (e) { return usage((e as Error).message); } };
+const lockPath = opt['--lock'] === undefined ? SKILLS_LOCK_FILE : flagPath('--lock', opt['--lock']);
 if ((opt['--check'] === undefined) === (opt['--write'] === undefined)) usage('give exactly one of --check and --write');
 
 if (opt['--check'] !== undefined) {
   for (const f of ['--repository', '--tag', '--commit', '--path']) if (opt[f] !== undefined) usage(`${f} goes with --write only`);
   if (force) usage('--force goes with --write only');
-  const dir = resolve(opt['--check']);
+  const dir = flagPath('--check', opt['--check']);
   let loaded;
   try { loaded = loadSkillsLock(lockPath); } catch (e) { fail(`cannot read ${lockPath}: ${(e as Error).message}`); }
   const { skills, problems } = checkSkillsDir(dir, loaded.lock);
@@ -54,7 +56,7 @@ if (opt['--check'] !== undefined) {
 
 const missing = ['--repository', '--tag', '--commit', '--path'].filter((f) => opt[f] === undefined);
 if (missing.length > 0) usage(`--write needs ${missing.join(', ')}`);
-const dir = resolve(opt['--write']!);
+const dir = flagPath('--write', opt['--write']!);
 let text: string;
 try {
   text = lockText(dir, { repository: opt['--repository']!, tag: opt['--tag']!, commit: opt['--commit']!, path: opt['--path']! });

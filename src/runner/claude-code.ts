@@ -40,7 +40,8 @@ import type { SandboxRecord, TokenUsage } from '../result.ts';
 import { runRoots } from './roots.ts';
 import { sandboxCommand, type SandboxSetup } from './sandbox.ts';
 import { startProxy, type ProxyOptions, type RunProxy } from './proxy.ts';
-import { envBin, inside, pythonEnvVars, runnerPath, type PythonEnvInfo } from './python-env.ts';
+import { envBin, hostEntry, inside, pythonEnvVars, runnerPath, type PythonEnvInfo } from './python-env.ts';
+import { userPath } from '../outputs.ts';
 
 export { runnerPath };
 import type { AgentDriver, AgentRunInfo, AgentRunRequest } from './types.ts';
@@ -75,16 +76,18 @@ export function resolveAgentBin(name: string, path: string | undefined, forbidde
   const roots = forbidden.map((d) => realish(d));
   const isExe = (p: string): boolean => { try { accessSync(p, constants.X_OK); return statSync(p).isFile(); } catch { return false; } };
   let found: string | null = null;
-  if (/[\\/]/.test(name)) { const abs = resolve(name); if (isExe(abs)) found = abs; else throw new Error(`${abs} is not an executable file`); }
+  // Resolved the way the kernel resolves it (`userPath`), never by cleaning `..` as text.
+  if (/[\\/]/.test(name)) { const abs = userPath('--claude-bin', name); if (isExe(abs)) found = abs; else throw new Error(`${abs} is not an executable file`); }
   else {
     for (const dir of runnerPath(path, forbidden).split(delimiter)) {
       if (dir === '') continue;
-      if (isExe(join(dir, name))) { found = join(dir, name); break; }
+      const real = hostEntry(dir);
+      if (real !== null && isExe(join(real, name))) { found = join(real, name); break; }
     }
     if (found === null) throw new Error(`${name} is not on PATH (the Python environment's bin and the runs directory are not searched)`);
   }
   const real = realish(found);
-  const bad = roots.find((r) => inside(real, r) || inside(resolve(found!), r));
+  const bad = roots.find((r) => inside(real, r) || inside(found!, r));
   if (bad !== undefined) throw new Error(`${found} lies inside ${bad}, which the agent can write; refusing to start it`);
   return real;
 }

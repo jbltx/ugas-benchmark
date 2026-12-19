@@ -108,6 +108,17 @@ export function canonical(input: string, cwd: string = process.cwd()): Canonical
   return { input, path, kind: st.isDirectory() ? 'directory' : st.isFile() ? 'file' : 'other', dirOnly };
 }
 
+/**
+ * The one function for a path that comes from the user (a flag, an environment variable, a default
+ * built from HOME, the temp or the cache directory): `canonical`, with a refusal that names where the
+ * path came from. Resolve once at the edge and give this value to every later check and action.
+ */
+export function userPath(source: string, input: string, cwd: string = process.cwd()): CanonicalPath {
+  try { return canonical(input, cwd).path; } catch (e) {
+    throw new Error(`${source} ${JSON.stringify(input)}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 /** The path of `c` as a file destination; refuses an input that can only name a directory. */
 export function fileTarget(c: Canonical): CanonicalPath {
   if (c.dirOnly) throw new Error(`${c.input}: a file path cannot end with "${sep}", "." or ".."`);

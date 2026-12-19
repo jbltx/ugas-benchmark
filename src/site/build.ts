@@ -6,7 +6,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSy
 import { basename, dirname, join } from 'node:path';
 import { MAX_DEPTH, readDirBounded, type EntryKind, type TreeEntry } from '../grader/tree.ts';
 import { compareStrings } from '../grader/util.ts';
-import { canonical } from '../outputs.ts';
+import { canonical, userPath as sharedUserPath } from '../outputs.ts';
 import { contains } from '../paths.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../result.ts';
 import { ARCHIVE_DIR, isRunNumber, layoutNameProblem, RECORD_FILE, SUMMARY_FILE } from '../runner/layout.ts';
@@ -764,9 +764,7 @@ export function publish(out: string, state: OutState, staged: Staged, seams: Pub
  * component, `..` after a symlink included, through realpath). Every check and every action uses this value.
  */
 function userPath(flag: string, input: string): string {
-  try { return canonical(input).path; } catch (e) {
-    throw new SiteError(`${flag} ${JSON.stringify(input)}: ${e instanceof Error ? e.message : String(e)}`);
-  }
+  try { return sharedUserPath(flag, input); } catch (e) { throw new SiteError(e instanceof Error ? e.message : String(e)); }
 }
 
 /** The whole build: read, check, gate, render, publish. Returns lines to print. */

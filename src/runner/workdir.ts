@@ -1,18 +1,37 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { child, userPath, type CanonicalPath } from '../outputs.ts';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contains } from '../paths.ts';
 
 export const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
-/** Outside any checkout: under the OS temp directory. */
-export function defaultRunsRoot(): string {
-  return join(tmpdir(), 'ugas-benchmark-runs');
+/** The OS temp directory (TMPDIR), resolved once the way the kernel resolves it. */
+export function tempRoot(): CanonicalPath {
+  return userPath('the temp directory (TMPDIR)', tmpdir());
 }
 
-/** Resolve symlinks and case of the longest existing ancestor (macOS /var is /private/var, /USERS is /Users). */
+/** The home directory (HOME), resolved once the way the kernel resolves it. */
+export function homeRoot(): CanonicalPath {
+  return userPath('the home directory (HOME)', homedir());
+}
+
+/** Outside any checkout: under the OS temp directory. */
+export function defaultRunsRoot(): CanonicalPath {
+  return child(tempRoot(), 'ugas-benchmark-runs');
+}
+
+/**
+ * Resolve symlinks and case of the longest existing ancestor (macOS /var is /private/var, /USERS is /Users)
+ * of a path the runner built itself: absolute, with no `.` or `..` component. Anything else is refused,
+ * because cleaning `..` as text would undo a symlink before it (`base/link/..` is not `base`); a path from
+ * the user goes through `userPath` (`src/outputs.ts`) instead. On every path it accepts, the result is the
+ * one `canonical` gives when `canonical` accepts it too.
+ */
 export function realish(path: string): string {
+  if (!isAbsolute(path)) throw new Error(`realish: ${JSON.stringify(path)} is not absolute; resolve user input with userPath`);
+  if (path.split(sep).some((c) => c === '.' || c === '..')) throw new Error(`realish: ${JSON.stringify(path)} has a "." or ".." component; resolve user input with userPath`);
   let p = resolve(path);
   const tail: string[] = [];
   while (!existsSync(p)) {
