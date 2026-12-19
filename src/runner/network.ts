@@ -171,3 +171,6 @@ export function contacts(log: ProxyLogEntry[]): NetworkContact[] {
   };
   return [...kept, ...other('allowed'), ...other('refused')];
 }
+
+/** The spec site: the one host the network probes contact through the proxy (a TLS handshake, a public page). Never the model API. */
+export const SPEC_HOST = 'ugas.jbltx.com';

@@ -1,4 +1,4 @@
-import type { PythonInfo, RunExit, SandboxRecord, TokenUsage } from '../result.ts';
+import type { NetworkContact, PythonInfo, RunExit, SandboxRecord, TokenUsage } from '../result.ts';
 import type { RunRoots } from './roots.ts';
 import type { SandboxSetup } from './sandbox.ts';
 
@@ -39,6 +39,8 @@ export interface AgentRunInfo {
    * `unexpected`, anything beyond the installed skills. A non-empty `unexpected` is a runner failure.
    */
   context?: AgentContext | null;
+  /** What the run's network proxy was asked for (see `contacts` in network.ts); null or absent without one. */
+  network?: NetworkContact[] | null;
 }
 
 export interface AgentContext {

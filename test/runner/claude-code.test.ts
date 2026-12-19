@@ -188,3 +188,18 @@ setTimeout(() => process.exit(0), 100);`);
     expect(info).toMatchObject({ model: null, effort: null });
   });
 });
+
+describe('the proxied agent environment', () => {
+  it('points every proxy variable, in both cases, at the proxy address, empties NO_PROXY, and keeps nonessential traffic off', async () => {
+    const { proxyVars, agentEnv: env } = await import('../../src/runner/claude-code.ts');
+    const v = proxyVars('http://127.0.0.1:4321');
+    for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) expect(v[k], k).toBe('http://127.0.0.1:4321');
+    expect(v.NO_PROXY).toBe('');
+    expect(v.no_proxy).toBe('');
+    expect(v).toMatchObject({ CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_PROXY_RESOLVES_HOSTS: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false', NODE_USE_ENV_PROXY: '1' });
+    // A caller's own proxy settings never pass; without a proxy the agent gets none.
+    expect(env({ PATH: '/bin', HTTPS_PROXY: 'http://evil:1', NO_PROXY: '*' }).env).not.toHaveProperty('HTTPS_PROXY');
+    expect(env({ PATH: '/bin', NO_PROXY: '*' }, null, [], null, 'http://127.0.0.1:9').env.NO_PROXY).toBe('');
+  });
+});
+

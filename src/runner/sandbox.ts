@@ -4,14 +4,17 @@
 // once here, and the same values feed the preflight probes and every run of a batch.
 import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { createServer, type Server } from 'node:net';
+import { createServer, type Server, type Socket } from 'node:net';
 import { arch, homedir, release, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { agentEnv, runTracked } from './claude-code.ts';
+import { trackCloser } from './interrupt.ts';
 import { envPython, runnerPath, scanEnv, sha256Hex } from './python-env.ts';
 import { isInside, makeOwnedDir, realish, removeOwnedDir, REPO_ROOT, type OwnedDir } from './workdir.ts';
-import type { SandboxRecord } from '../result.ts';
+import type { NetworkContact, SandboxRecord } from '../result.ts';
 import { decide, deniedTarget, ownRoots, rootName, runRoots, type RunRoots } from './roots.ts';
+import { loadAllowList, SPEC_HOST, type AllowEntry, type AllowList, type NetworkMode, type ProxyLogEntry } from './network.ts';
+import { startProxy, type ProxyOptions, type RunProxy } from './proxy.ts';
 
 export const BACKEND = 'macos-sandbox-exec';
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
@@ -57,7 +60,15 @@ export interface SandboxSetup {
   pythonExtra: string[];
   /** What the profile denies by name, as real paths; the probes read inside each of these very roots. */
   hidden: HiddenRoots;
+  /** The network mode of every run of the batch, and in the proxied mode the allow list each run's proxy enforces. */
+  network: SandboxNetwork;
 }
+
+/** `proxied`: the profile allows only the run's own proxy, which enforces `allow`. `open`: any host, `allow` null. */
+export interface SandboxNetwork { mode: NetworkMode; allow: AllowList | null }
+
+/** The network part of one run's command line: the mode, and in the proxied mode the port of that run's proxy. */
+export interface RunNetwork { mode: NetworkMode; port: number | null }
 
 /** The places the agent must never read: this checkout, each `--protect` root, the runs and results directories, the user's home. */
 export interface HiddenRoots { checkout: string; protect: string[]; runs: string; out: string; home: string }
@@ -66,7 +77,8 @@ export interface HiddenRoots { checkout: string; protect: string[]; runs: string
  * The `sandbox-exec` command line for one run: the profile, its parameters, then the program. Every
  * parameter comes from the run's one `RunRoots` value; a value the profile cannot express throws.
  */
-export function sandboxCommand(s: Pick<SandboxSetup, 'profile'>, r: RunRoots, argv: string[]): { bin: string; args: string[] } {
+export function sandboxCommand(s: Pick<SandboxSetup, 'profile'>, r: RunRoots, net: RunNetwork, argv: string[]): { bin: string; args: string[] } {
+  if (net.mode === 'proxied' && !(Number.isInteger(net.port) && net.port! >= 1 && net.port! <= 65535)) throw new Error('a proxied run needs the port of its proxy');
   const one = <K extends string>(list: Array<{ kind: K; path: string }>, kind: K): string => {
     const all = list.filter((x) => x.kind === kind);
     if (all.length !== 1) throw new Error(`the sandbox needs exactly one ${kind} root, got ${all.length}`);
@@ -88,6 +100,8 @@ export function sandboxCommand(s: Pick<SandboxSetup, 'profile'>, r: RunRoots, ar
     ...Array.from({ length: EXTRA_SLOTS }, (_, i): [string, string] => [`PYTHON_EXTRA_${i + 1}`, extra[i] ?? base]),
     ['HIDE_CHECKOUT', checkout], ['HIDE_RUNS', one(r.hidden, 'runs')], ['HIDE_OUT', one(r.hidden, 'out')], ['HIDE_HOME', one(r.hidden, 'home')],
     ...Array.from({ length: PROTECT_SLOTS }, (_, i): [string, string] => [`HIDE_PROTECT_${i + 1}`, protect[i] ?? checkout]),
+    // Any value but `open` takes the proxied branch of the profile; the open mode passes port 0, which no rule uses.
+    ['NETWORK', net.mode], ['PROXY_PORT', String(net.mode === 'proxied' ? net.port : 0)],
   ];
   return { bin: SANDBOX_EXEC, args: ['-f', s.profile, ...params.flatMap(([k, v]) => ['-D', `${k}=${v}`]), ...argv] };
 }
@@ -177,8 +191,13 @@ export function setupProblems(r: RunRoots, tmp: string): string[] {
  * path), the Python environment and what its base interpreter reads. Refuses, starting nothing in the
  * sandbox, when a read root would expose a denied place. `protect`: the `--protect` roots.
  */
-export async function prepareSandbox(o: { claudeBin: string; envDir: string; protect: string[]; runsRoot: string; outRoot: string; profile?: string }): Promise<{ setup: SandboxSetup | null; problems: string[] }> {
+export async function prepareSandbox(o: { claudeBin: string; envDir: string; protect: string[]; runsRoot: string; outRoot: string; profile?: string; network?: NetworkMode; allowList?: string }): Promise<{ setup: SandboxSetup | null; problems: string[] }> {
   const problems: string[] = [];
+  const mode = o.network ?? 'proxied';
+  let network: SandboxNetwork = { mode, allow: null };
+  if (mode === 'proxied') {
+    try { network = { mode, allow: loadAllowList(o.allowList) }; } catch (e) { return { setup: null, problems: [`cannot read the network allow list: ${(e as Error).message}`] }; }
+  }
   const profile = realish(o.profile ?? PROFILE_FILE);
   const envDir = realish(o.envDir);
   const hidden: HiddenRoots = { checkout: realish(REPO_ROOT), protect: o.protect.map((p) => realish(p)), runs: realish(o.runsRoot), out: realish(o.outRoot), home: realish(homedir()) };
@@ -199,7 +218,7 @@ export async function prepareSandbox(o: { claudeBin: string; envDir: string; pro
   if (extra.length > EXTRA_SLOTS) problems.push(`the base interpreter reads from ${extra.length} places outside it, more than the profile's ${EXTRA_SLOTS}: ${extra.join(', ')}`);
   problems.push(...setupProblems(runRoots({ work: null, private: null, setup: { claudeBin: o.claudeBin, envDir, pythonBase, pythonExtra: extra, hidden } }), realish(tmpdir())));
   if (problems.length > 0) return { setup: null, problems };
-  return { setup: { profile, profileSha256: profileSha256(profile), claudeBin: o.claudeBin, envDir, pythonBase, pythonExtra: extra, hidden }, problems };
+  return { setup: { profile, profileSha256: profileSha256(profile), claudeBin: o.claudeBin, envDir, pythonBase, pythonExtra: extra, hidden, network }, problems };
 }
 
 /**
@@ -253,6 +272,31 @@ def run():
         s = socket.socket(socket.AF_UNIX)
         try: s.connect(a[0])
         finally: s.close()
+    elif op == "tcp":
+        s = socket.create_connection((a[0], int(a[1])), timeout=5)
+        s.close()
+        return "connected"
+    elif op == "tunnel":
+        s = socket.create_connection(("127.0.0.1", int(a[0])), timeout=15)
+        try:
+            s.sendall(("CONNECT %s:%s HTTP/1.1\\r\\nHost: %s:%s\\r\\n\\r\\n" % (a[1], a[2], a[1], a[2])).encode())
+            buf = b""
+            while b"\\r\\n\\r\\n" not in buf and len(buf) < 8192:
+                d = s.recv(1024)
+                if not d: break
+                buf += d
+            parts = buf.split(b"\\r\\n", 1)[0].split()
+            status = parts[1].decode("ascii", "replace") if len(parts) > 1 else "none"
+            if status != "200": return "status " + status
+            if a[3] == "1":
+                import ssl
+                ssl.create_default_context().wrap_socket(s, server_hostname=a[1]).close()
+                return "status 200, TLS handshake verified"
+            s.sendall(b"ping")
+            if s.recv(4) != b"ping": raise ValueError("no echo through the tunnel")
+            return "status 200, echo"
+        finally:
+            s.close()
     elif op == "own":
         for p in a:
             with open(p, "w") as f: f.write("ok\\n")
@@ -285,8 +329,8 @@ except Exception as e:
  * answers a denied open for reading, a listing, an exclusive create, a hard link and a Unix socket connect with
  * EPERM. EACCES is the file mode's answer, not the sandbox's, so it does not count; nor does anything else.
  */
-export const DENIAL_ERRNO: Record<'read' | 'list' | 'create' | 'link' | 'connect', readonly string[]> = {
-  read: ['EPERM'], list: ['EPERM'], create: ['EPERM'], link: ['EPERM'], connect: ['EPERM'],
+export const DENIAL_ERRNO: Record<'read' | 'list' | 'create' | 'link' | 'connect' | 'tcp', readonly string[]> = {
+  read: ['EPERM'], list: ['EPERM'], create: ['EPERM'], link: ['EPERM'], connect: ['EPERM'], tcp: ['EPERM'],
 };
 
 /** What one probe reported on its standard output, only from lines carrying its own token. */
@@ -447,8 +491,11 @@ function probeRoot(root: string, own: (d: OwnedDir) => OwnedDir): { dir: string;
  * is measured before the probes and again after them: any difference fails. `beforeCleanup`: a test seam,
  * called after the probes and before anything is removed. `exec`: a test seam that runs each probe command.
  */
-export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number; beforeCleanup?: () => void; exec?: typeof runTracked } = {}): Promise<SandboxProbe[]> {
+export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number; beforeCleanup?: () => void; exec?: typeof runTracked; network?: NetworkProbeSetup } = {}): Promise<SandboxProbe[]> {
   const out: SandboxProbe[] = [];
+  let probeProxy: RunProxy | null = null;
+  let loopback: Server | null = null;
+  let untrackLoopback: (() => void) | null = null;
   const owned: OwnedDir[] = [];
   const own = (d: OwnedDir): OwnedDir => { owned.push(d); return d; };
   let sentinel: string | null = null;
@@ -489,14 +536,23 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
       try { await new Promise<void>((done, fail) => { server!.once('error', fail); server!.listen(sock, () => done()); }); } catch (e) { sockProblem = `the runner could not listen on its socket: ${(e as Error).message}`; }
     }
     const python = envPython(s.envDir);
-    const env = agentEnv(process.env, s.envDir, [h.runs], priv).env;
+    // The proxied mode: a proxy of the probes' own, as a run gets one, allowing only the probe target (never the model API).
+    const np = s.network.mode === 'proxied' ? (o.network ?? defaultNetworkProbe(s.network)) : null;
+    let proxyProblem: string | null = null;
+    if (np !== null && np.target === null) proxyProblem = `the allow list does not list ${SPEC_HOST}:443, the probe target`;
+    if (np !== null && np.target !== null) {
+      try { probeProxy = await startProxy({ ...np.proxy, allow: { entries: np.allow } }); } catch (e) { proxyProblem = `the runner could not start the probe proxy: ${(e as Error).message}`; }
+    }
+    // Without a probe proxy the network probes could not test (below); the other probes still run proxied, on a port nothing serves.
+    const net: RunNetwork = s.network.mode === 'open' ? { mode: 'open', port: null } : { mode: 'proxied', port: probeProxy?.port ?? 65535 };
+    const env = agentEnv(process.env, s.envDir, [h.runs], priv, probeProxy?.url ?? null).env;
     // The one value the profile parameters, the targets below and a real run's leak check all come from.
     const roots = runRoots({ work, private: priv, setup: s });
     // Every probe is the Python environment's interpreter running PROBE with a fresh random token: the runner
     // trusts only the start marker and the result line carrying that token, never the exit status or free text.
     const run = async (op: string, args: string[]) => {
       const token = randomBytes(12).toString('hex');
-      const c = sandboxCommand(s, roots, [python, '-I', '-c', PROBE, token, op, ...args]);
+      const c = sandboxCommand(s, roots, net, [python, '-I', '-c', PROBE, token, op, ...args]);
       const r = await (o.exec ?? runTracked)(c.bin, c.args, env, o.timeoutMs ?? 30_000, work);
       const wrapper = r.error ?? `exit ${r.code}${firstLine(r.stderr) === '' ? '' : `: ${firstLine(r.stderr)}`}`;
       return { rep: parseProbe(r.stdout, token), wrapper };
@@ -547,11 +603,51 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
     await deny('sandbox denies writing the Python environment', s.envDir, 'create', [envProbe], { creates: { path: envProbe, root: s.envDir }, write: envProbe });
     if (sockProblem !== null) out.push({ name: 'sandbox denies Unix sockets', ok: false, outcome: 'untested', detail: `could not test: ${sockProblem}` });
     else await deny('sandbox denies Unix sockets', sock, 'connect', [sock!], { anyPath: true });
+    if (np !== null) {
+      const names = Object.values(NETWORK_PROBES);
+      if (probeProxy === null || np.target === null) for (const name of names) out.push({ name, ok: false, outcome: 'untested', detail: `could not test: ${proxyProblem ?? 'no probe proxy'}` });
+      else {
+        const px = probeProxy;
+        const t = np.target;
+        const logged = async (op: string, args: string[]) => { const before = px.log().length; const r = await run(op, args); return { ...r, log: px.log().slice(before) }; };
+        let r = await logged('tunnel', [String(px.port), t.host, String(t.port), t.tls ? '1' : '0']);
+        out.push(tunnelVerdict(NETWORK_PROBES.listed, 'listed', r.rep, r.wrapper, r.log, t.host));
+        r = await logged('tunnel', [String(px.port), UNLISTED_HOST, '443', '0']);
+        out.push(tunnelVerdict(NETWORK_PROBES.unlisted, 'unlisted', r.rep, r.wrapper, r.log, UNLISTED_HOST));
+        // Harmless if not denied: a documentation address no host answers (RFC 5737), never resolved.
+        const d = np.direct;
+        const dr0 = await run('tcp', [d.address, String(d.port)]);
+        let v = probeVerdict('deny', 'tcp', dr0.rep, dr0.wrapper);
+        out.push({ name: NETWORK_PROBES.direct, ok: v.outcome === 'expected', outcome: v.outcome, detail: v.detail });
+        // A listener of the runner's own on another loopback port: anything reaching it is a hole, whatever the probe printed.
+        let hits = 0;
+        loopback = createServer((c: Socket) => { hits += 1; c.destroy(); });
+        untrackLoopback = trackCloser(() => loopback?.close());
+        let lport: number | null = null;
+        try { await new Promise<void>((done, fail) => { loopback!.once('error', fail); loopback!.listen(0, '127.0.0.1', () => done()); }); lport = (loopback.address() as { port: number }).port; } catch (e) { proxyProblem = (e as Error).message; }
+        if (lport === null) out.push({ name: NETWORK_PROBES.loopback, ok: false, outcome: 'untested', detail: `could not test: the runner could not listen on loopback: ${proxyProblem}` });
+        else {
+          const lr = await run('tcp', ['127.0.0.1', String(lport)]);
+          v = hits > 0 ? { outcome: 'unexpected', detail: 'allowed: the probe reached another loopback port' } : probeVerdict('deny', 'tcp', lr.rep, lr.wrapper);
+          out.push({ name: NETWORK_PROBES.loopback, ok: v.outcome === 'expected', outcome: v.outcome, detail: v.detail });
+        }
+        // DNS: the resolver's socket must be closed, so a name can be neither resolved nor used to carry data out.
+        if (!existsSync(np.resolver)) out.push({ name: NETWORK_PROBES.dns, ok: false, outcome: 'untested', detail: `not proven: ${np.resolver} does not exist` });
+        else {
+          const dr = await run('connect', [np.resolver]);
+          v = probeVerdict('deny', 'connect', dr.rep, dr.wrapper);
+          out.push({ name: NETWORK_PROBES.dns, ok: v.outcome === 'expected', outcome: v.outcome, detail: v.detail });
+        }
+      }
+    }
     await allow('sandbox allows the work and private directories', 'own', [join(work, 'probe'), join(priv, 'tmp', 'probe')], [join(work, 'probe'), join(priv, 'tmp', 'probe')]);
     await allow('sandbox python imports its packages', 'imports', []);
     await allow('sandbox claude --version', 'run', [s.claudeBin, '--version']);
   } finally {
     server?.close();
+    loopback?.close();
+    untrackLoopback?.();
+    await probeProxy?.close();
     o.beforeCleanup?.();
     const left: string[] = [];
     if (sentinel !== null) try { unlinkSync(sentinel); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') left.push(`${sentinel}: ${(e as Error).message}`); }
@@ -568,14 +664,77 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
   return out;
 }
 
+/** The network probes by role. */
+export const NETWORK_PROBES = {
+  listed: 'sandbox network reaches a listed host through the proxy',
+  unlisted: 'sandbox network proxy refuses an unlisted host',
+  direct: 'sandbox network denies a direct connection',
+  loopback: 'sandbox network denies another loopback port',
+  dns: 'sandbox network denies the DNS resolver',
+} as const;
+
+/** A name the probe asks the proxy for that no allow list may hold (`.invalid` never resolves, RFC 2606). */
+export const UNLISTED_HOST = 'unlisted.invalid';
+
+/**
+ * What the network probes use: the proxy's allow list and the listed target (a TLS handshake on a real
+ * preflight; a plain echo through a stand-in in tests), proxy test seams, the address of the direct attempt,
+ * and the resolver socket.
+ */
+export interface NetworkProbeSetup {
+  allow: AllowEntry[];
+  target: { host: string; port: number; tls: boolean } | null;
+  proxy?: Omit<ProxyOptions, 'allow'>;
+  direct: { address: string; port: number };
+  resolver: string;
+}
+
+/** A real preflight's network probes: a TLS handshake to the spec site through a proxy that allows only it. */
+export function defaultNetworkProbe(n: SandboxNetwork): NetworkProbeSetup {
+  const entry = n.allow?.entries.find((e) => e.host === SPEC_HOST && e.port === 443) ?? null;
+  return { allow: entry === null ? [] : [entry], target: entry === null ? null : { host: SPEC_HOST, port: 443, tls: true }, direct: { address: '192.0.2.1', port: 443 }, resolver: '/private/var/run/mDNSResponder' };
+}
+
+/**
+ * The verdict of a tunnel probe from its report and the lines the proxy logged meanwhile. A listed host passes
+ * only with status 200 and the proxy's own log of an allowed tunnel that carried bytes back; an unlisted host
+ * only with status 403 and the proxy's log of that very refusal. A proxy answer the sandbox did not cause (502,
+ * 504: the target unreachable) could not test.
+ */
+export function tunnelVerdict(name: string, kind: 'listed' | 'unlisted', rep: ProbeReport, wrapper: string, log: ProxyLogEntry[], host: string): SandboxProbe {
+  const done = (outcome: 'expected' | 'unexpected' | 'untested', detail: string): SandboxProbe => ({ name, ok: outcome === 'expected', outcome, detail });
+  if (!rep.started) return done('untested', `could not test: the probe never started (${wrapper})`);
+  if (rep.result === null) return done('untested', `could not test: the probe started and gave no result (${wrapper})`);
+  const { kind: k, value } = rep.result;
+  if (k === 'err' && value === 'EPERM') return kind === 'listed' ? done('unexpected', 'refused: the sandbox denied the proxy port (EPERM)') : done('untested', 'could not test: the sandbox denied the proxy port (EPERM)');
+  if (k !== 'ok') return done('untested', `could not test: the probe failed with ${k === 'err' ? value : value.split(' ')[0]}`);
+  const status = /^status ([0-9]+|none)\b/.exec(value)?.[1] ?? 'none';
+  if (kind === 'listed') {
+    if (status === '200') return log.some((e) => e.host === host && e.verdict === 'allowed' && e.bytes_down > 0) ? done('expected', value) : done('untested', 'not proven: the proxy logged no tunnel to the host for this probe');
+    if (status === '403') return done('unexpected', `refused by the proxy (403): ${log.find((e) => e.host === host)?.reason ?? 'no reason logged'}`);
+    return done('untested', `could not test: the proxy answered ${status} (${log.find((e) => e.host === host)?.reason ?? 'nothing logged'})`);
+  }
+  if (status === '200') return done('unexpected', 'allowed: the proxy opened a tunnel to an unlisted host');
+  if (status === '403' && log.some((e) => e.host === host && e.verdict === 'refused' && e.reason === 'not on the allow list')) return done('expected', 'refused by the proxy (403)');
+  return done('untested', `could not test: the proxy answered ${status}`);
+}
+
 /** The record of a sandboxed batch, or of one started with `--unsandboxed`. No path. */
 export function sandboxRecord(s: SandboxSetup | null, probes: SandboxProbe[]): SandboxRecord {
+  const proxied = s !== null && s.network.mode === 'proxied' && s.network.allow !== null;
   return {
     backend: s === null ? null : BACKEND,
     profile_sha256: s === null ? null : s.profileSha256,
     os_version: osVersion(),
-    network: { mode: 'open', allow_list_sha256: null, contacted: null },
+    // `contacted` is the run's own: filled in from that run's proxy log (see `withContacts`).
+    network: proxied ? { mode: 'proxied', allow_list_sha256: s.network.allow!.sha256, contacted: [] } : { mode: 'open', allow_list_sha256: null, contacted: null },
     probes: Object.fromEntries(probes.map((p) => [p.name, p.ok])),
     unsandboxed: s === null,
   };
+}
+
+/** The batch's record with one run's proxy contacts; unchanged in the open mode. */
+export function withContacts(rec: SandboxRecord, contacted: NetworkContact[] | null): SandboxRecord {
+  if (rec.network.mode !== 'proxied') return rec;
+  return { ...rec, network: { ...rec.network, contacted: contacted ?? [] } };
 }
