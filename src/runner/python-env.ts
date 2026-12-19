@@ -2,8 +2,8 @@
 // (exact pins with hashes), so a result never depends on the host's Python packages.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
-import { delimiter, join, resolve } from 'node:path';
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
 import type { PythonInfo } from '../result.ts';
 import { REPO_ROOT } from './workdir.ts';
 
@@ -79,20 +79,40 @@ export function envBin(envDir: string): string {
   return join(envDir, process.platform === 'win32' ? 'Scripts' : 'bin');
 }
 
-/** Run isolated (`-I`: no PYTHONPATH, no user site, no current directory on sys.path); prints JSON. */
+/**
+ * Run isolated (`-I`: no PYTHONPATH, no user site, no current directory on sys.path) with a filtered
+ * environment; prints JSON. Every location is a real path, so the check sees where code really loads from.
+ */
 const PROBE = `
-import json, sys, importlib, importlib.metadata as md
-mods = {}
+import json, os, sys, sysconfig, importlib, importlib.metadata as md
+R = os.path.realpath
+mods, files = {}, {}
 for m in sys.argv[1:]:
     try:
-        importlib.import_module(m); mods[m] = None
+        mod = importlib.import_module(m); mods[m] = None
+        f = getattr(mod, "__file__", None); files[m] = R(f) if f else None
     except Exception as e:
-        mods[m] = repr(e)
+        mods[m] = repr(e); files[m] = None
+dists, paths = {}, {}
+for d in md.distributions():
+    n = d.metadata["Name"]; dists[n] = d.version
+    p = getattr(d, "_path", None); paths[n] = R(str(p)) if p is not None else None
+sp = sysconfig.get_paths()
 print(json.dumps({"version": "%d.%d.%d" % sys.version_info[:3], "executable": sys.executable, "prefix": sys.prefix, "base_prefix": sys.base_prefix,
-  "packages": {d.metadata["Name"]: d.version for d in md.distributions()}, "modules": mods}))
+  "packages": dists, "modules": mods, "dist_paths": paths, "module_files": files, "sys_path": [R(x) for x in sys.path],
+  "site_packages": sorted({R(sp["purelib"]), R(sp["platlib"])}), "stdlib": sorted({R(sp["stdlib"]), R(sp["platstdlib"])})}))
 `;
 
-export interface Probe { version: string; executable: string; prefix: string; base_prefix: string; packages: Record<string, string>; modules: Record<string, string | null> }
+export interface Probe {
+  version: string; executable: string; prefix: string; base_prefix: string; packages: Record<string, string>; modules: Record<string, string | null>;
+  /** Real path of each distribution's metadata directory (null when unknown). */
+  dist_paths: Record<string, string | null>;
+  /** Real path of each locked module's file (null when it did not import). */
+  module_files: Record<string, string | null>;
+  sys_path: string[];
+  site_packages: string[];
+  stdlib: string[];
+}
 
 export type ProbeFn = (python: string) => Probe;
 
@@ -119,13 +139,32 @@ export function notOurVenv(envDir: string, p: Pick<Probe, 'prefix' | 'base_prefi
   return null;
 }
 
-/** Written at build time inside the environment; holds the digest of every other entry. */
+/** Written first, into the empty directory this command just created: the proof that it made it. */
+export const OWNER_FILE = '.ugas-bench-owner';
+export const OWNER_TEXT = 'made by pnpm bench:python-env\n';
+/** Written once, last, at the end of a build from nothing: the digest of every other entry and the .pth files. */
 export const DIGEST_FILE = '.ugas-bench-digest.json';
+export const REBUILD_HINT = 'rebuild it with pnpm bench:python-env --rebuild';
+
+/** True when `envDir` is a real directory (not a link) holding the marker this command writes. */
+export function ownedByUs(envDir: string): boolean {
+  try {
+    if (!lstatSync(envDir).isDirectory()) return false;
+    const m = join(envDir, OWNER_FILE);
+    return lstatSync(m).isFile() && readFileSync(m, 'utf8') === OWNER_TEXT;
+  } catch { return false; }
+}
+
+/** Removes an environment this command made: write permission back first (links skipped), then the tree. Refuses anything without the marker. */
+export function removeOwnedEnv(envDir: string): void {
+  if (!ownedByUs(envDir)) throw new Error(`${envDir} holds no ${OWNER_FILE} marker from pnpm bench:python-env; it is left as it is`);
+  setEnvWritable(envDir, true);
+  rmSync(envDir, { recursive: true });
+}
 
 /**
- * A digest of the environment's file list: every entry below `envDir` (not the root itself, not the
- * digest file) with its type, size and modification time, and a link's target. Contents are not read:
- * a change that keeps size and modification time is not seen.
+ * A digest of the whole environment: every entry below `envDir` (not the root, not the digest file)
+ * with its type, a link's target, and a file's sha256 over its contents (a few megabytes in all).
  */
 export function envDigest(envDir: string): string {
   const lines: string[] = [];
@@ -136,22 +175,70 @@ export function envDigest(envDir: string): string {
       const r = rel === '' ? name : `${rel}/${name}`;
       const st = lstatSync(abs);
       if (st.isSymbolicLink()) lines.push(`l ${r} -> ${readlinkSync(abs)}`);
-      else if (st.isDirectory()) { lines.push(`d ${r} ${st.mtimeMs}`); walk(abs, r); }
-      else lines.push(`f ${r} ${st.size} ${st.mtimeMs}`);
+      else if (st.isDirectory()) { lines.push(`d ${r}`); walk(abs, r); }
+      else lines.push(`f ${r} ${sha256Hex(readFileSync(abs))}`);
     }
   };
   walk(envDir, '');
   return sha256Hex(lines.join('\n'));
 }
 
-export function writeEnvDigest(envDir: string): void {
-  writeFileSync(join(envDir, DIGEST_FILE), `${JSON.stringify({ sha256: envDigest(envDir) })}\n`);
+/** Every `.pth` file in a `site-packages` below `envDir`, relative, sorted. */
+export function pthFiles(envDir: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, rel: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const abs = join(dir, name);
+      const r = rel === '' ? name : `${rel}/${name}`;
+      const st = lstatSync(abs);
+      if (st.isDirectory() && !st.isSymbolicLink()) walk(abs, r);
+      else if (name.endsWith('.pth') && rel.split('/').pop() === 'site-packages') out.push(r);
+    }
+  };
+  walk(envDir, '');
+  return out;
 }
 
-function digestProblem(envDir: string): string | null {
-  let stored: string;
-  try { stored = (JSON.parse(readFileSync(join(envDir, DIGEST_FILE), 'utf8')) as { sha256: string }).sha256; } catch { return `${envDir} holds no readable ${DIGEST_FILE}; run pnpm bench:python-env`; }
-  return stored === envDigest(envDir) ? null : `files in ${envDir} changed since pnpm bench:python-env built it`;
+export function writeEnvDigest(envDir: string): void {
+  writeFileSync(join(envDir, DIGEST_FILE), `${JSON.stringify({ sha256: envDigest(envDir), pth: pthFiles(envDir) })}\n`);
+}
+
+function digestProblems(envDir: string): string[] {
+  if (!ownedByUs(envDir)) return [`${envDir} holds no ${OWNER_FILE} marker, so pnpm bench:python-env did not make it`];
+  let stored: { sha256: string; pth: string[] };
+  try { stored = JSON.parse(readFileSync(join(envDir, DIGEST_FILE), 'utf8')) as typeof stored; } catch { return [`${envDir} holds no readable ${DIGEST_FILE}, so its build did not finish`]; }
+  const out: string[] = [];
+  const known = new Set(stored.pth ?? []);
+  for (const f of pthFiles(envDir)) if (!known.has(f)) out.push(`${f} was not there at build time`);
+  if (stored.sha256 !== envDigest(envDir)) out.push(`files in ${envDir} changed since pnpm bench:python-env built it`);
+  return out;
+}
+
+const inside = (p: string, root: string): boolean => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
+
+/**
+ * Where code loads from: site-packages inside the environment, every distribution and locked module in
+ * it, and every sys.path entry inside the environment or the base interpreter's standard library (or
+ * its zip beside it).
+ */
+export function locationProblems(envDir: string, p: Probe): string[] {
+  const root = realOr(envDir);
+  const out: string[] = [];
+  const site = p.site_packages ?? [];
+  for (const s of site) if (!inside(s, root)) out.push(`site-packages ${s} is outside ${envDir}`);
+  const inSite = (x: string): boolean => site.some((s) => inside(x, s)) && inside(x, root);
+  for (const [n, d] of Object.entries(p.dist_paths ?? {})) if (d === null || !inSite(d)) out.push(`distribution ${n} is loaded from outside ${envDir}: ${d ?? 'unknown location'}`);
+  for (const [m, f] of Object.entries(p.module_files ?? {})) if (p.modules[m] === null && (f === null || !inSite(f))) out.push(`module ${m} is loaded from outside ${envDir}: ${f ?? 'unknown location'}`);
+  const std = p.stdlib ?? [];
+  const zipOk = (x: string): boolean => x.endsWith('.zip') && std.some((s) => dirname(x) === dirname(s) && basename(x).startsWith('python'));
+  for (const x of p.sys_path ?? []) if (!inside(x, root) && !std.some((s) => inside(x, s)) && !zipOk(x)) out.push(`sys.path holds ${x}, outside ${envDir} and the standard library`);
+  return out;
+}
+
+function cfgProblem(envDir: string): string | null {
+  let text: string;
+  try { text = readFileSync(join(envDir, 'pyvenv.cfg'), 'utf8'); } catch { return `${envDir} holds no pyvenv.cfg`; }
+  return /^\s*include-system-site-packages\s*=\s*false\s*$/m.test(text) ? null : `${envDir}/pyvenv.cfg does not say include-system-site-packages = false`;
 }
 
 /**
@@ -177,10 +264,11 @@ export function setEnvWritable(envDir: string, writable: boolean): void {
 /**
  * Checks the environment against the lock: interpreter present and supported, the virtual environment
  * in `envDir`, installed set equal to the lock (names and versions, nothing missing, nothing extra
- * beyond pip, setuptools and wheel), modules import, and (unless a probe is injected) the file list
- * unchanged since the build.
+ * beyond pip, setuptools and wheel), modules import, every location inside the environment, and (unless
+ * a probe is injected) `include-system-site-packages = false`, the marker, no new `.pth` file and the
+ * digest unchanged since the build. `building`: the digest is not written yet, so it is not checked.
  */
-export function checkPythonEnv(options: { envDir?: string; lockFile?: string; probe?: ProbeFn } = {}): EnvCheck {
+export function checkPythonEnv(options: { envDir?: string; lockFile?: string; probe?: ProbeFn; building?: boolean } = {}): EnvCheck {
   const envDir = options.envDir ?? pythonEnvDir();
   const python = envPython(envDir);
   const problems: string[] = [];
@@ -208,7 +296,11 @@ export function checkPythonEnv(options: { envDir?: string; lockFile?: string; pr
   }
   for (const [n, v] of Object.entries(have)) if (want[n] === undefined) problems.push(`${n} ${v} is installed but not in the lock`);
   for (const [m, err] of Object.entries(p.modules)) if (err !== null) problems.push(`import ${m} failed: ${err}`);
-  if (!options.probe) { const d = digestProblem(envDir); if (d !== null) problems.push(d); }
+  problems.push(...locationProblems(envDir, p));
+  if (!options.probe) {
+    const c = cfgProblem(envDir); if (c !== null) problems.push(c);
+    if (!options.building) problems.push(...digestProblems(envDir));
+  }
   const packages: Record<string, string> = {};
   for (const n of Object.keys(have).sort()) packages[n] = have[n]!;
   return { ok: problems.length === 0, python: p.executable, problems, info: { version: p.version, packages, lock_sha256: sha256Hex(lockText) } };

@@ -30,6 +30,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: python3 --version
+      # Builds from nothing, then verifies without changing anything, then rebuilds through its marker.
       - run: pnpm bench:python-env
-      - run: pnpm bench:python-env
+      - run: pnpm bench:python-env | grep 'is up to date'
+      - run: pnpm bench:python-env --check
+      - run: pnpm bench:python-env --rebuild
       - run: pnpm bench:python-env --check

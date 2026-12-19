@@ -1,17 +1,20 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { agentEnv } from '../../src/runner/claude-code.ts';
-import { checkPythonEnv, DIGEST_FILE, envDigest, expectedPackages, setEnvWritable, writeEnvDigest, LOCK_FILE, markerHolds, parseLock, pythonEnvDir, sha256Hex, type Probe } from '../../src/runner/python-env.ts';
+import { checkPythonEnv, DIGEST_FILE, envDigest, expectedPackages, setEnvWritable, writeEnvDigest, LOCK_FILE, markerHolds, OWNER_FILE, parseLock, removeOwnedEnv, pythonEnvDir, sha256Hex, type Probe } from '../../src/runner/python-env.ts';
 import { REPO_ROOT } from '../../src/runner/workdir.ts';
 import { fakePythonEnv, tmp } from './helpers.ts';
 
 const pins = parseLock(readFileSync(LOCK_FILE, 'utf8'));
 const lockFor = (v: string) => expectedPackages(pins, v);
+const site = join(pythonEnvDir(), 'lib', 'python3.13', 'site-packages');
 const probe = (over: Partial<Probe> = {}, version = '3.13.1'): Probe => ({
   version, executable: '/venv/bin/python3', prefix: pythonEnvDir(), base_prefix: '/usr',
-  packages: { pip: '25.0', ...lockFor(version) }, modules: { yaml: null, jsonschema: null }, ...over,
+  packages: { pip: '25.0', ...lockFor(version) }, modules: { yaml: null, jsonschema: null },
+  dist_paths: { pyyaml: join(site, 'pyyaml.dist-info') }, module_files: { yaml: join(site, 'yaml', '__init__.py'), jsonschema: join(site, 'jsonschema', '__init__.py') },
+  sys_path: ['/usr/lib/python313.zip', '/usr/lib/python3.13', site], site_packages: [site], stdlib: ['/usr/lib/python3.13'], ...over,
 });
 
 describe('python lock', () => {
@@ -107,50 +110,53 @@ describe('review round: python environment', () => {
 });
 
 describe('pnpm bench:python-env refuses what it did not make', () => {
-  const cli = (envDir: string) => spawnSync(process.execPath, [join(REPO_ROOT, 'src', 'runner', 'python-env-cli.ts')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', UGAS_BENCH_PYTHON_ENV: envDir } });
-  const stubEnv = (probeOut: (dir: string) => object, venvCfg: boolean) => {
-    const dir = tmp('ugas-bench-notvenv-');
-    mkdirSync(join(dir, 'bin'));
-    const log = join(dir, 'argv.log');
-    const out = JSON.stringify(JSON.stringify({ version: '3.13.1', executable: join(dir, 'bin', 'python3'), packages: {}, modules: {}, ...probeOut(dir) }));
-    // Logs every call; answers the minor-version and prefix probes; anything else "succeeds" silently.
-    writeFileSync(join(dir, 'bin', 'python3'), `#!/usr/bin/env node\nconst fs = require('node:fs'); fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + ' PIP_REQUIRE_VIRTUALENV=' + process.env.PIP_REQUIRE_VIRTUALENV + '\\n');\nconst a = process.argv.join(' '); if (a.includes('version_info[:2]')) console.log('3.13'); else if (a.includes(' -c ')) console.log(${out});\n`);
-    chmodSync(join(dir, 'bin', 'python3'), 0o755);
-    if (venvCfg) writeFileSync(join(dir, 'pyvenv.cfg'), 'home = /usr/bin\n');
-    return { dir, log };
+  const cli = (envDir: string, extra: string[] = []) => spawnSync(process.execPath, [join(REPO_ROOT, 'src', 'runner', 'python-env-cli.ts'), ...extra], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', UGAS_BENCH_PYTHON_ENV: envDir } });
+  // A host interpreter stub: logs every call; `-m venv <dir>` makes <dir>/bin/python3 (itself) and pyvenv.cfg;
+  // answers the minor-version and prefix probes; anything else "succeeds" silently.
+  const hostStub = (log: string): string => {
+    const py = join(tmp('ugas-bench-host-'), 'python3');
+    writeFileSync(py, `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path'); const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, argv.join(' ') + ' PIP_REQUIRE_VIRTUALENV=' + process.env.PIP_REQUIRE_VIRTUALENV + '\\n');
+const a = argv.join(' ');
+if (a.includes('-m venv')) { const d = argv[argv.length - 1]; fs.mkdirSync(path.join(d, 'bin'), { recursive: true }); fs.copyFileSync(__filename, path.join(d, 'bin', 'python3')); fs.chmodSync(path.join(d, 'bin', 'python3'), 0o755); fs.writeFileSync(path.join(d, 'pyvenv.cfg'), 'include-system-site-packages = false\\n'); }
+else if (a.includes('version_info[:2]')) console.log('3.13');
+else if (a.includes(' -c ')) { const d = fs.realpathSync(path.dirname(path.dirname(__filename))); console.log(JSON.stringify({ version: '3.13.1', executable: __filename, prefix: d, base_prefix: '/usr', packages: {}, modules: {}, dist_paths: {}, module_files: {}, sys_path: [], site_packages: [], stdlib: [] })); }
+`);
+    chmodSync(py, 0o755);
+    return py;
   };
-  const pipCalls = (log: string) => (existsSync(log) ? readFileSync(log, 'utf8') : '').split('\n').filter((l) => l.includes('-m pip') || l.includes('-m venv'));
+  const pipCalls = (log: string) => (existsSync(log) ? readFileSync(log, 'utf8') : '').split('\n').filter((l) => l.includes('-m pip'));
 
-  it('never runs pip with a host interpreter: no pyvenv.cfg, or prefix equal to base_prefix, or a prefix elsewhere', () => {
-    const cases = [
-      stubEnv((d) => ({ prefix: d, base_prefix: '/usr' }), false),
-      stubEnv(() => ({ prefix: '/usr', base_prefix: '/usr' }), true),
-      stubEnv(() => ({ prefix: '/elsewhere', base_prefix: '/usr' }), true),
-    ];
-    for (const { dir, log } of cases) {
-      const r = cli(dir);
-      expect(r.status, r.stderr).toBe(1);
-      expect(r.stderr).toContain('is not a virtual environment made by pnpm bench:python-env');
-      expect(pipCalls(log)).toEqual([]);
+  it('refuses an existing directory it did not make, runs no pip, and leaves it alone, with or without --rebuild', () => {
+    for (const extra of [[], ['--rebuild']]) {
+      const dir = tmp();
+      writeFileSync(join(dir, 'keep.txt'), 'x');
+      const log = join(tmp(), 'argv.log');
+      const r = cli(dir, ['--python', hostStub(log), ...extra]);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toMatch(/no .*marker/);
+      expect(readFileSync(join(dir, 'keep.txt'), 'utf8')).toBe('x');
+      expect(existsSync(log) ? readFileSync(log, 'utf8') : '').toBe('');
     }
   });
 
-  it('runs pip only after the proof, with PIP_REQUIRE_VIRTUALENV, then leaves the environment read-only with its digest', () => {
-    const { dir, log } = stubEnv((d) => ({ prefix: d, base_prefix: '/usr' }), true);
-    cli(dir);
-    expect(pipCalls(log)).toEqual([expect.stringMatching(/^-I -m pip install --require-hashes .* PIP_REQUIRE_VIRTUALENV=1$/)]);
-    expect(existsSync(join(dir, DIGEST_FILE))).toBe(true);
-    expect(statSync(join(dir, 'bin', 'python3')).mode & 0o222).toBe(0);
-    setEnvWritable(dir, true);
-  });
-
-  it('refuses an existing directory that holds no virtual environment, and leaves it alone', () => {
-    const dir = tmp();
-    writeFileSync(join(dir, 'keep.txt'), 'x');
-    const r = cli(dir);
+  it('builds from nothing: marker first, pip only inside the new venv with PIP_REQUIRE_VIRTUALENV, and a failed build gets no digest', () => {
+    const dir = join(tmp(), 'env');
+    const log = join(tmp(), 'argv.log');
+    const r = cli(dir, ['--python', hostStub(log)]);
     expect(r.status).toBe(1);
-    expect(r.stderr).toContain('is not a virtual environment made by pnpm bench:python-env');
-    expect(readFileSync(join(dir, 'keep.txt'), 'utf8')).toBe('x');
+    expect(pipCalls(log)).toEqual([expect.stringMatching(/^-I -m pip install --require-hashes .* PIP_REQUIRE_VIRTUALENV=1$/)]);
+    expect(readFileSync(join(dir, OWNER_FILE), 'utf8')).toContain('pnpm bench:python-env');
+    expect(existsSync(join(dir, DIGEST_FILE))).toBe(false);
+    // A later run takes it for unfinished: verify fails, no pip; --rebuild may remove it because of the marker.
+    const again = cli(dir, ['--python', hostStub(log)]);
+    expect(again.status).toBe(1);
+    expect(again.stderr).toContain('did not finish');
+    expect(pipCalls(log)).toHaveLength(1);
+    const re = cli(dir, ['--python', hostStub(log), '--rebuild']);
+    expect(re.stdout).toContain('removed');
+    expect(pipCalls(log)).toHaveLength(2);
   });
 });
 
@@ -172,5 +178,95 @@ describe('environment digest and read-only', () => {
     setEnvWritable(dir, true);
     writeFileSync(join(dir, 'lib', 'a.py'), 'ab');
     expect(envDigest(dir)).not.toBe(before);
+  });
+});
+
+describe('review round 2: an environment is trusted only if this command built it from nothing', () => {
+  const cli = (envDir: string, extra: string[] = []) => spawnSync(process.execPath, [join(REPO_ROOT, 'src', 'runner', 'python-env-cli.ts'), ...extra], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', UGAS_BENCH_PYTHON_ENV: envDir } });
+
+  it('finding 1: never runs pip on an existing environment and never rewrites its digest, even after a same-size edit', () => {
+    const dir = fakePythonEnv();
+    const log = join(dir, 'argv.log');
+    // Log every call to the environment's interpreter, then answer as before.
+    const py = join(dir, 'bin', 'python3');
+    writeFileSync(py, readFileSync(py, 'utf8').replace('\n', `\nrequire('node:fs').appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');\n`));
+    writeEnvDigest(dir);
+    const file = join(dir, 'lib', 'site-packages', 'yaml.py');
+    const st = statSync(file);
+    writeFileSync(file, '# evil\n');
+    utimesSync(file, st.atime, st.mtime);
+    const digestBefore = readFileSync(join(dir, DIGEST_FILE), 'utf8');
+    const r = cli(dir);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('--rebuild');
+    expect((existsSync(log) ? readFileSync(log, 'utf8') : '')).not.toContain('-m pip');
+    expect(readFileSync(join(dir, DIGEST_FILE), 'utf8')).toBe(digestBefore);
+    expect(readFileSync(file, 'utf8')).toBe('# evil\n');
+  });
+
+  it('says up to date for an unchanged environment it built', () => {
+    const r = cli(fakePythonEnv());
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('up to date');
+  });
+
+  it('the digest covers contents: a change that keeps size and modification time is seen', () => {
+    const dir = fakePythonEnv();
+    const before = envDigest(dir);
+    const file = join(dir, 'lib', 'site-packages', 'yaml.py');
+    const st = statSync(file);
+    writeFileSync(file, '# evil\n');
+    utimesSync(file, st.atime, st.mtime);
+    expect(envDigest(dir)).not.toBe(before);
+    expect(checkPythonEnv({ envDir: dir }).problems.join()).toContain('changed since');
+  });
+
+  it('finding 2: refuses locked packages or modules loaded from outside the environment, foreign sys.path entries and system site packages', () => {
+    const outside = '/opt/elsewhere/site-packages';
+    const cases: Array<[Partial<Probe>, string]> = [
+      [{ dist_paths: { pyyaml: `${outside}/PyYAML-6.0.3.dist-info` } }, 'outside'],
+      [{ module_files: { yaml: `${outside}/yaml/__init__.py`, jsonschema: null } }, 'outside'],
+      [{ sys_path: [outside] }, 'sys.path'],
+    ];
+    for (const [over, text] of cases) {
+      const r = checkPythonEnv({ probe: () => probe(over) });
+      expect(r.ok, text).toBe(false);
+      expect(r.problems.join('\n')).toContain(text);
+    }
+    const dir = fakePythonEnv();
+    setEnvWritable(dir, true);
+    writeFileSync(join(dir, 'pyvenv.cfg'), 'home = /usr/bin\ninclude-system-site-packages = true\n');
+    expect(checkPythonEnv({ envDir: dir }).problems.join()).toContain('include-system-site-packages');
+  });
+
+  it('finding 2: a .pth file added after the build fails the check', () => {
+    const dir = fakePythonEnv();
+    writeFileSync(join(dir, 'lib', 'site-packages', 'evil.pth'), '/opt/elsewhere\n');
+    expect(checkPythonEnv({ envDir: dir }).problems.join()).toContain('evil.pth');
+  });
+
+  it('refuses a directory without the marker, even with --rebuild, and leaves it alone', () => {
+    const dir = fakePythonEnv();
+    rmSync(join(dir, OWNER_FILE));
+    for (const extra of [[], ['--rebuild']]) {
+      const r = cli(dir, extra);
+      expect(r.status).toBe(1);
+      expect(existsSync(join(dir, 'pyvenv.cfg'))).toBe(true);
+    }
+  });
+
+  it('removes a read-only tree only when its marker proves this command made it, never following a symlink', () => {
+    const outside = join(tmp(), 'host-python');
+    writeFileSync(outside, 'x');
+    const dir = fakePythonEnv();
+    symlinkSync(outside, join(dir, 'bin', 'python-link'));
+    setEnvWritable(dir, false);
+    removeOwnedEnv(dir);
+    expect(existsSync(dir)).toBe(false);
+    expect(readFileSync(outside, 'utf8')).toBe('x');
+    const foreign = tmp();
+    writeFileSync(join(foreign, 'keep.txt'), 'x');
+    expect(() => removeOwnedEnv(foreign)).toThrow('marker');
+    expect(existsSync(join(foreign, 'keep.txt'))).toBe(true);
   });
 });

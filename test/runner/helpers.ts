@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LOCK_FILE, markerHolds, parseLock, writeEnvDigest } from '../../src/runner/python-env.ts';
+import { LOCK_FILE, markerHolds, OWNER_FILE, OWNER_TEXT, parseLock, writeEnvDigest } from '../../src/runner/python-env.ts';
 
 /** A fresh directory under the OS temp directory, outside any checkout. */
 export function tmp(prefix = 'ugas-bench-test-'): string {
@@ -39,16 +39,23 @@ export function stubExecutable(body: string): string {
  * with the lock's pins for Python 3.13 (plus pip), merged with `override`. No real Python runs.
  */
 export function fakePythonEnv(override: Record<string, unknown> = {}): string {
-  const dir = tmp('ugas-bench-pyenv-');
+  const dir = realpathSync(tmp('ugas-bench-pyenv-'));
   mkdirSync(join(dir, 'bin'));
+  writeFileSync(join(dir, OWNER_FILE), OWNER_TEXT);
+  const site = join(dir, 'lib', 'site-packages');
   const packages: Record<string, string> = { pip: '25.0' };
   for (const p of parseLock(readFileSync(LOCK_FILE, 'utf8'))) if (p.marker === null || markerHolds(p.marker, '3.13.1')) packages[p.name] = p.version;
-  const probe = { version: '3.13.1', executable: join(dir, 'bin', 'python3'), prefix: dir, base_prefix: '/usr', packages, modules: { yaml: null, jsonschema: null }, ...override };
+  const dist_paths = Object.fromEntries(Object.keys(packages).map((n) => [n, join(site, `${n}.dist-info`)]));
+  const probe = {
+    version: '3.13.1', executable: join(dir, 'bin', 'python3'), prefix: dir, base_prefix: '/usr', packages, modules: { yaml: null, jsonschema: null },
+    dist_paths, module_files: { yaml: join(site, 'yaml.py'), jsonschema: join(site, 'jsonschema', '__init__.py') },
+    sys_path: ['/usr/lib/python313.zip', '/usr/lib/python3.13', site], site_packages: [site], stdlib: ['/usr/lib/python3.13'], ...override,
+  };
   writeFileSync(join(dir, 'bin', 'python3'), `#!/usr/bin/env node\nconsole.log(${JSON.stringify(JSON.stringify(probe))});\n`);
   chmodSync(join(dir, 'bin', 'python3'), 0o755);
-  writeFileSync(join(dir, 'pyvenv.cfg'), 'home = /usr/bin\n');
-  mkdirSync(join(dir, 'lib', 'site-packages'), { recursive: true });
-  writeFileSync(join(dir, 'lib', 'site-packages', 'yaml.py'), '# fake\n');
+  writeFileSync(join(dir, 'pyvenv.cfg'), 'home = /usr/bin\ninclude-system-site-packages = false\n');
+  mkdirSync(site, { recursive: true });
+  writeFileSync(join(site, 'yaml.py'), '# fake\n');
   writeEnvDigest(dir);
   return dir;
 }

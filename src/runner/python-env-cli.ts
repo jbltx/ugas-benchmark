@@ -1,21 +1,32 @@
-// pnpm bench:python-env [--python <host python3>] [--check]
-// Creates (or updates) the agent's Python virtual environment from python/requirements.lock with
-// hash checking, then checks it. Safe to run twice. --check only checks. Exit 0 when the environment
-// matches the lock, 1 when it does not, 2 on usage.
+// pnpm bench:python-env [--python <host python3>] [--rebuild] [--check]
+// Two paths only. No directory: build the agent's Python virtual environment from nothing, from
+// python/requirements.lock with hash checking, and write its marker first and its digest last. A
+// directory: verify it, change nothing, and refuse on any difference. Pip never runs on an existing
+// environment and an existing digest is never rewritten. --rebuild removes the directory first, only
+// when its marker proves this command made it. --check only verifies (also when nothing exists).
+// Exit 0 when the environment matches, 1 when it does not or on refusal, 2 on usage.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
-import { checkPythonEnv, envPython, LOCK_FILE, notOurVenv, probePython, pythonEnvDir, setEnvWritable, SUPPORTED_PYTHON, writeEnvDigest } from './python-env.ts';
+import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { checkPythonEnv, envPython, LOCK_FILE, notOurVenv, OWNER_FILE, OWNER_TEXT, ownedByUs, probePython, pythonEnvDir, REBUILD_HINT, removeOwnedEnv, setEnvWritable, SUPPORTED_PYTHON, writeEnvDigest } from './python-env.ts';
 
+const USAGE = 'usage: pnpm bench:python-env [--python <python3>] [--rebuild | --check]';
 const args = process.argv.slice(2);
 let host = 'python3';
 let checkOnly = false;
+let rebuild = false;
 for (let i = 0; i < args.length; i += 1) {
   if (args[i] === '--python' && args[i + 1] !== undefined) host = args[++i]!;
   else if (args[i] === '--check') checkOnly = true;
+  else if (args[i] === '--rebuild') rebuild = true;
   else {
-    process.stderr.write(`unknown argument ${args[i]}\nusage: pnpm bench:python-env [--python <python3>] [--check]\n`);
+    process.stderr.write(`unknown argument ${args[i]}\n${USAGE}\n`);
     process.exit(2);
   }
+}
+if (checkOnly && rebuild) {
+  process.stderr.write(`--check and --rebuild do not go together\n${USAGE}\n`);
+  process.exit(2);
 }
 
 // Only PATH and HOME, plus switches that keep pip off user config and the user site, and make pip refuse
@@ -39,41 +50,51 @@ function minorOf(python: string): string {
   return r.stdout.trim();
 }
 
-/** Before any pip call: the interpreter must be the virtual environment in envDir. Never repaired or deleted. */
-function proveOurs(): string {
-  const py = envPython(envDir);
-  const refuse = (why: string): never => fail(`${envDir} is not a virtual environment made by pnpm bench:python-env (${why}); it is left as it is. Remove it yourself or set UGAS_BENCH_PYTHON_ENV to another directory.`);
-  if (!existsSync(py)) refuse(`no interpreter at ${py}`);
-  let p;
-  try { p = probePython(py); } catch (e) { return refuse((e as Error).message); }
-  const why = notOurVenv(envDir, p);
-  if (why !== null) refuse(why);
-  return py;
-}
+const exists = (): boolean => { try { lstatSync(envDir); return true; } catch { return false; } };
 
-if (!checkOnly) {
-  const exists = existsSync(envDir);
-  if (exists && !(statSync(envDir).isDirectory() && readdirSync(envDir).length === 0)) {
-    const py = proveOurs();
-    process.stdout.write(`using the existing environment ${envDir} (Python ${minorOf(py)})\n`);
-  } else {
-    const minor = minorOf(host);
-    if (!(SUPPORTED_PYTHON as readonly string[]).includes(minor)) fail(`${host} is Python ${minor}; supported: ${SUPPORTED_PYTHON.join(', ')}. Pass --python <path>.`);
-    step(host, ['-I', '-m', 'venv', envDir]);
+function verify(): never {
+  const check = checkPythonEnv();
+  if (!check.ok) {
+    for (const p of check.problems) process.stderr.write(`FAIL ${p}\n`);
+    const how = ownedByUs(envDir) ? REBUILD_HINT : `${envDir} has no marker from this command, so it will not remove it: remove it yourself or set UGAS_BENCH_PYTHON_ENV to another directory, then run pnpm bench:python-env`;
+    fail(`the environment does not match ${LOCK_FILE}; nothing was changed. To fix it, ${how}`);
   }
-  const py = proveOurs();
-  setEnvWritable(envDir, true);
-  // Hashes required, wheels only (nothing is built), no dependency resolution beyond the lock, public PyPI only.
-  step(py, ['-I', '-m', 'pip', 'install', '--require-hashes', '--only-binary', ':all:', '--no-deps', '--no-input', '--index-url', 'https://pypi.org/simple', '-r', LOCK_FILE]);
-  // The file list as built, then no write permission: a speed bump against changes, not a barrier.
-  writeEnvDigest(envDir);
-  setEnvWritable(envDir, false);
+  const info = check.info!;
+  process.stdout.write(`PASS ${check.python}: Python ${info.version}; ${Object.entries(info.packages).map(([n, v]) => `${n} ${v}`).join(', ')}; lock sha256 ${info.lock_sha256}\n`);
+  process.stdout.write(`${envDir} is up to date\n`);
+  process.exit(0);
 }
 
-const check = checkPythonEnv();
-if (!check.ok) {
-  for (const p of check.problems) process.stderr.write(`FAIL ${p}\n`);
-  fail(`the environment does not match ${LOCK_FILE}${checkOnly ? '' : `; to rebuild it, run chmod -R u+w ${envDir} && rm -rf ${envDir}, then run again`}`);
+if (checkOnly || (exists() && !rebuild)) verify();
+
+if (rebuild && exists()) {
+  if (!ownedByUs(envDir)) fail(`${envDir} holds no ${OWNER_FILE} marker from pnpm bench:python-env, so it is left as it is. Remove it yourself or set UGAS_BENCH_PYTHON_ENV to another directory.`);
+  try { removeOwnedEnv(envDir); } catch (e) { fail(`could not remove ${envDir}: ${(e as Error).message}`); }
+  process.stdout.write(`removed ${envDir}\n`);
 }
-const info = check.info!;
-process.stdout.write(`PASS ${check.python}: Python ${info.version}; ${Object.entries(info.packages).map(([n, v]) => `${n} ${v}`).join(', ')}; lock sha256 ${info.lock_sha256}\n`);
+
+// Build from nothing. The marker goes in first, so a build that stops midway can be removed with
+// --rebuild; the digest goes in last, so such a build is never taken for a finished environment.
+const minor = minorOf(host);
+if (!(SUPPORTED_PYTHON as readonly string[]).includes(minor)) fail(`${host} is Python ${minor}; supported: ${SUPPORTED_PYTHON.join(', ')}. Pass --python <path>.`);
+mkdirSync(envDir, { recursive: true });
+writeFileSync(join(envDir, OWNER_FILE), OWNER_TEXT, { flag: 'wx' });
+// No --system-site-packages: the check requires include-system-site-packages = false.
+step(host, ['-I', '-m', 'venv', envDir]);
+const py = envPython(envDir);
+if (!existsSync(py)) fail(`no interpreter at ${py} after creating the environment`);
+let probe;
+try { probe = probePython(py); } catch (e) { fail((e as Error).message); }
+const why = notOurVenv(envDir, probe);
+if (why !== null) fail(`${envDir} is not a virtual environment: ${why}`);
+// Hashes required, wheels only (nothing is built), no dependency resolution beyond the lock, public PyPI only.
+step(py, ['-I', '-m', 'pip', 'install', '--require-hashes', '--only-binary', ':all:', '--no-deps', '--no-input', '--index-url', 'https://pypi.org/simple', '-r', LOCK_FILE]);
+const built = checkPythonEnv({ building: true });
+if (!built.ok) {
+  for (const p of built.problems) process.stderr.write(`FAIL ${p}\n`);
+  fail(`the new environment does not match ${LOCK_FILE}; it holds no digest, so it is not trusted. ${REBUILD_HINT}`);
+}
+// The digest, once, then no write permission: a speed bump against changes, not a barrier.
+writeEnvDigest(envDir);
+setEnvWritable(envDir, false);
+verify();
