@@ -8,7 +8,8 @@ import { loadUgasJsPlayer } from '../../src/players/ugas-js.ts';
 import { stableStringify, validateResult } from '../../src/result.ts';
 import { FakeDriver } from '../../src/runner/fake.ts';
 import { buildPrompt, PINNED_VERSION, PROTOCOL, promptSuffix, sha256 } from '../../src/runner/protocol.ts';
-import { isRunnerFailure, runOne } from '../../src/runner/run.ts';
+import { isRunnerFailure, runBatch, runOne } from '../../src/runner/run.ts';
+import { lockText, parseSkillsLock } from '../../src/runner/skills-lock.ts';
 import type { AgentDriver } from '../../src/runner/types.ts';
 import { isInside, REPO_ROOT } from '../../src/runner/workdir.ts';
 import { listTasks } from '../../src/task.ts';
@@ -196,5 +197,71 @@ describe('archive failure', () => {
     expect(record.run.workdir).toBe('deleted');
     expect(isRunnerFailure(record)).toBe(false);
     expect(readdirSync(join(base, 'out')).filter((n) => n.startsWith('.snapshot-'))).toEqual([]);
+  });
+
+  describe('skills lock', () => {
+    const source = { repository: 'o/r', tag: 't', commit: 'f'.repeat(40), path: 'skills' };
+    const run = async (dir: string, lockFrom: string, unlocked: boolean, enforced = true, driver: AgentDriver = new FakeDriver(t.reference)) => {
+      const base = tmp();
+      const skillsLock = { loaded: parseSkillsLock(lockText(lockFrom, source)), unlocked, enforced };
+      const record = await runOne({ task: t, driver, solution: 'reference', model: null, effort: null, skillsDir: dir, workdir: join(base, 'w'), runDir: join(base, 'o'), runId: 'r', player, timeoutMs: 1000, skillsLock });
+      return { record, skillsLock };
+    };
+
+    it('records the source, the lock sha256 and a match, and keeps the grade free of it', async () => {
+      const { record, skillsLock } = await run(skillsDir, skillsDir, false);
+      expect(validateResult(record)).toBe(true);
+      expect(record.run.skills_lock).toEqual({ source, lock_sha256: skillsLock.loaded.sha256, matches: true, unlocked: false });
+      expect(isRunnerFailure(record)).toBe(false);
+      const plain = await runOne({ task: t, driver: new FakeDriver(t.reference), solution: 'reference', model: null, effort: null, skillsDir, workdir: join(tmp(), 'w'), runDir: join(tmp(), 'o'), runId: 'r', player, timeoutMs: 1000 });
+      expect(plain.run.skills_lock).toBeNull();
+      expect(stableStringify(record.grade)).toBe(stableStringify(plain.grade));
+      expect(stableStringify(record.grade)).not.toContain(skillsDir);
+    });
+
+    it('never calls the driver when enforced skills differ from the lock: the run is a runner failure', async () => {
+      const other = fakeSkills();
+      writeFileSync(join(other, 'ugas-author', 'SKILL.md'), '---\nname: ugas-author\n---\nChanged.\n');
+      let calls = 0;
+      const fake = new FakeDriver(t.reference);
+      const counting: AgentDriver = { name: 'counting', callsModel: false, permissions: null, version: async () => '1', run: async (req) => { calls += 1; return fake.run(req); } };
+      const locked = (await run(other, skillsDir, false, true, counting)).record;
+      expect(calls).toBe(0);
+      expect(validateResult(locked)).toBe(true);
+      expect(locked.run.skills_lock).toMatchObject({ matches: false, unlocked: false });
+      expect(locked.run.error).toContain('ugas-author: sha256');
+      expect(locked.run.error).toContain('not started');
+      expect(isRunnerFailure(locked)).toBe(true);
+      const unlocked = (await run(other, skillsDir, true, true, counting)).record;
+      expect(calls).toBe(1);
+      expect(unlocked.run.skills_lock).toMatchObject({ matches: false, unlocked: true });
+      expect(isRunnerFailure(unlocked)).toBe(false);
+    });
+
+    it('stops the batch at the first run refused for its skills, before any agent starts', async () => {
+      const other = fakeSkills();
+      writeFileSync(join(other, 'ugas-author', 'SKILL.md'), '---\nname: ugas-author\n---\nChanged.\n');
+      let calls = 0;
+      const fake = new FakeDriver(t.reference);
+      const errors: string[] = [];
+      const records = await runBatch([{ task: t, model: null, n: 1 }, { task: t, model: null, n: 2 }], {
+        runId: 'r', runsRoot: tmp(), outRoot: tmp(), protect: [], keepWorkdirs: false, solution: 'agent', effort: null, skillsDir: other, player, timeoutMs: 1000,
+        makeDriver: () => ({ name: 'counting', callsModel: false, permissions: null, version: async () => '1', run: async (req) => { calls += 1; return fake.run(req); } }),
+        skillsLock: { loaded: parseSkillsLock(lockText(skillsDir, source)), unlocked: false, enforced: true },
+      }, () => {}, (_, e) => errors.push(String(e)));
+      expect(calls).toBe(0);
+      expect(records).toHaveLength(1);
+      expect(isRunnerFailure(records[0]!)).toBe(true);
+      expect(errors.join('\n')).toMatch(/not started: the skills installed for .* no longer match the skills lock/);
+    });
+
+    it('does not enforce the lock for the fake driver, and records unlocked false and the measured match', async () => {
+      const other = fakeSkills();
+      writeFileSync(join(other, 'ugas-author', 'SKILL.md'), '---\nname: ugas-author\n---\nChanged.\n');
+      const off = (await run(other, skillsDir, false, false)).record;
+      expect(off.run.skills_lock).toMatchObject({ matches: false, unlocked: false });
+      expect(off.grade.pass).toBe(true);
+      expect(isRunnerFailure(off)).toBe(false);
+    });
   });
 });

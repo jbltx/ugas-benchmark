@@ -1,2 +1,3 @@
 python/requirements.lock text eol=lf
 python/requirements.in text eol=lf
+skills/skills.lock.json text eol=lf
