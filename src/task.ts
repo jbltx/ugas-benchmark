@@ -43,9 +43,13 @@ export function expectsFailing(expect: BreakExpect): expect is ExpectFailing {
   return 'failing' in expect;
 }
 
+/** One `pack.controllers` entry: several controllers built from the pack, in declared order. */
+export interface ScenarioController { id: string; controller: string; position?: [number, number, number]; team?: string; [key: string]: unknown }
+
+/** `pack` names one controller, or several in `controllers`. */
 export interface Scenario {
   id: string;
-  pack: { name: string; controller: string; [key: string]: unknown };
+  pack: { name: string; controller?: string; controllers?: ScenarioController[]; [key: string]: unknown };
   expect: unknown[];
   [key: string]: unknown;
 }

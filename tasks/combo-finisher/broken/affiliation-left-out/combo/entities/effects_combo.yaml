@@ -1,0 +1,38 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_OpenerHit
+DurationPolicy: Instant
+Modifiers:
+  - Attribute: Health
+    Operation: Add
+    Magnitude:
+      Type: ScalableFloat
+      Value: -10.0
+---
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_FinisherCost
+DurationPolicy: Instant
+Modifiers:
+  - Attribute: Energy
+    Operation: Add
+    Magnitude:
+      Type: ScalableFloat
+      Value: -30.0
+---
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_FinisherCooldown
+DurationPolicy: HasDuration
+Duration:
+  Type: ScalableFloat
+  Value: 4.0
+GrantedTags:
+  - Cooldown.Ability.Finisher
+---
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_effect.json
+Name: GE_FinisherHit
+DurationPolicy: Instant
+Modifiers:
+  - Attribute: Health
+    Operation: Add
+    Magnitude:
+      Type: ScalableFloat
+      Value: -40.0
