@@ -8,7 +8,7 @@ import { stableStringify, validateResult, type ResultRecord } from '../src/resul
 import { FakeDriver } from '../src/runner/fake.ts';
 import { runOne } from '../src/runner/run.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
-import { buildSite, MARKER, MAX_EMBED_FILE, MAX_RECORD_BYTES, SiteError, SiteFiles, slug, slugs, taskSlug, type SiteLimits } from '../src/site/build.ts';
+import { boundedName, buildSite, checkOut, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, publish, SiteError, SiteFiles, slug, slugs, taskSlug, type SiteLimits } from '../src/site/build.ts';
 import { outcomeOf, passRate, PASS_RATE_RULE } from '../src/site/model.ts';
 import { PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
@@ -229,7 +229,7 @@ describe('output directory', () => {
     expect(existsSync(join(out, 'stale.html'))).toBe(false);
     expect(existsSync(join(out, MARKER))).toBe(true);
     expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('fake-b');
-    expect(readdirSync(join(out, '..')).filter((n) => n.includes('.new-') || n.includes('.old-'))).toEqual([]);
+    expect(readdirSync(join(out, '..')).filter((n) => n.startsWith('.bench-site-'))).toEqual([]);
   });
 
   it('refuses --out inside --results, a task directory or the repository sources', () => {
@@ -468,5 +468,67 @@ describe('page caps', () => {
     expect(html).not.toContain('Scenario third');
     expect(html).toContain('[truncated: showing 1 of 3 failures; 2 more not shown]');
     expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8')).runs[0].scenarios).toBe(3);
+  });
+});
+
+describe('name bounds', () => {
+  const components = (dir: string) => files(dir).flatMap((f) => f.split('/'));
+  const siblings = (out: string) => readdirSync(join(out, '..')).filter((n) => n.startsWith('.bench-site-'));
+  const snapshot = (dir: string) => new Map(files(dir).map((f) => [f, readFileSync(join(dir, f), 'utf8')]));
+
+  it('gives a task id too long for a file name the hashed page name, and keeps ordinary names', () => {
+    const id = 'a'.repeat(MAX_NAME_BYTES - 4);
+    expect(nameFits(`${id}.html`)).toBe(false);
+    expect(taskSlug(id)).toMatch(/^_[a-z0-9-]+$/);
+    expect(taskSlug('a'.repeat(MAX_NAME_BYTES - 5))).toBe('a'.repeat(MAX_NAME_BYTES - 5));
+    const r = good();
+    r.task = 'a'.repeat(251);
+    const out = build(results([r, good()]));
+    expect(files(out)).toContain('tasks/fireball.html');
+    expect(files(out)).toContain(`tasks/${taskSlug(r.task)}.html`);
+    for (const c of components(out)) expect(Buffer.byteLength(c)).toBeLessThanOrEqual(MAX_NAME_BYTES);
+  });
+
+  it('counts bytes, not characters, near the bound', () => {
+    const near = 'é'.repeat((MAX_NAME_BYTES - 5) / 2 - 1);
+    expect(boundedName(near, '.html', () => 'h')).toBe(near);
+    expect(boundedName(`${near}éé`, '.html', () => 'h')).toBe('h');
+    expect(() => boundedName(null, '.html', () => 'x'.repeat(MAX_NAME_BYTES))).toThrow(/internal error/);
+  });
+
+  it('refuses, as an internal error, a path with a name over the bound', () => {
+    const f = new SiteFiles();
+    expect(() => f.set(`runs/${'é'.repeat(MAX_NAME_BYTES / 2 + 1)}`, '1', 'run a')).toThrow(/internal error: run a .*MAX_NAME_BYTES/);
+    expect(() => f.claim(`${'b'.repeat(MAX_NAME_BYTES + 1)}/x.json`, 'run b')).toThrow(/internal error/);
+    f.set(`runs/${'é'.repeat(MAX_NAME_BYTES / 2)}`, '1', 'run c');
+  });
+
+  it('builds and rebuilds into an --out with a 240-character name, staging next to it under short names', () => {
+    const out = join(tmp('ugas-site-out-'), 'a'.repeat(240));
+    build(results([good()]), { out });
+    expect(existsSync(join(out, MARKER))).toBe(true);
+    build(results([good('fake-b')]), { out });
+    expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('fake-b');
+    expect(siblings(out)).toEqual([]);
+  });
+
+  it('a write failure ends as one refusal naming the path and code, leaving the old site and nothing else', () => {
+    const out = build(results([good()]));
+    const before = snapshot(out);
+    const state = checkOut(out, tmp('ugas-site-elsewhere-'), TASKS);
+    expect(state.kind).toBe('ours');
+    let err: unknown;
+    try { publish(out, state, new Map([['a', 'file'], ['a/b', 'under a file']])); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(SiteError);
+    expect((err as Error).message).toMatch(/cannot write .*a\/b \((ENOTDIR|EEXIST)\)/);
+    expect(snapshot(out)).toEqual(before);
+    expect(siblings(out)).toEqual([]);
+  });
+
+  it('a whole path too long for the system ends as a clean refusal with nothing left behind', () => {
+    const root = tmp('ugas-site-out-');
+    const out = join(root, ...Array.from({ length: 60 }, () => 'd'.repeat(100)));
+    expect(() => build(results([good()]), { out })).toThrow(SiteError);
+    expect(readdirSync(root)).toEqual([]);
   });
 });

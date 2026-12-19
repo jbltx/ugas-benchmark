@@ -78,6 +78,26 @@ export function slug(s: string, digits: number = SLUG_DIGEST): string {
   return `${base}-${createHash('sha256').update(s).digest('hex').slice(0, digits)}`;
 }
 
+/**
+ * Most bytes in one file or directory name the builder creates, extension and any suffix included.
+ * Well under the 255-byte name limit of common file systems, so no input can make a name too long.
+ */
+export const MAX_NAME_BYTES = 200;
+
+/** Whether `name` (one path component, whole) is within MAX_NAME_BYTES, counted in UTF-8 bytes. */
+export const nameFits = (name: string) => Buffer.byteLength(name) <= MAX_NAME_BYTES;
+
+/**
+ * The one place an output name is chosen: `readable` when `readable + ext` fits MAX_NAME_BYTES,
+ * otherwise `hashed()`, a bounded digest form. Returns the name without `ext`.
+ */
+export function boundedName(readable: string | null, ext: string, hashed: () => string): string {
+  if (readable !== null && nameFits(readable + ext)) return readable;
+  const h = hashed();
+  if (!nameFits(h + ext)) throw new Error(`internal error: the hashed name ${JSON.stringify(h + ext)} is longer than MAX_NAME_BYTES`);
+  return h;
+}
+
 /** A comparison key under which two names are one file on a case-insensitive or normalising file system. */
 export const foldName = (p: string) => p.normalize('NFC').toLowerCase();
 
@@ -109,6 +129,8 @@ export class SiteFiles {
   private readonly owner = new Map<string, { path: string; source: string }>();
   /** Reserve `path` for `source` without content (a replay JSON written at publish time). */
   claim(path: string, source: string): void {
+    const long = path.split('/').find((c) => !nameFits(c));
+    if (long !== undefined) throw new Error(`internal error: ${source} would write ${JSON.stringify(path)}, whose name ${JSON.stringify(long)} is longer than MAX_NAME_BYTES (${MAX_NAME_BYTES})`);
     const k = foldName(path);
     const had = this.owner.get(k);
     if (had !== undefined) throw new Error(`internal error: ${source} and ${had.source} would both write ${had.path === path ? path : `${had.path} and ${path} (one file on a case-insensitive file system)`}`);
@@ -232,7 +254,8 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     r.grade.scenarios.forEach((s, i) => {
       const name = String(s.scenario);
       if (opts.viewer === null || !replayable(s)) { refs.push({ scenario: name, href: null }); return; }
-      const jsonPath = `replays/${runSlug}/${String(i).padStart(3, '0')}-${slug(name)}.json`;
+      const stem = `${String(i).padStart(3, '0')}-${slug(name)}`;
+      const jsonPath = `replays/${runSlug}/${boundedName(stem, '.json', () => `${String(i).padStart(3, '0')}-x-${slug(name, SLUG_DIGEST_FULL).slice(-SLUG_DIGEST_FULL)}`)}.json`;
       const size = Buffer.byteLength(stableStringify(s));
       if (size > lim.replayBytes && tooBig === null) tooBig = `${recordRel}: scenario ${i} replay JSON is ${size} bytes, more than ${lim.replayBytes} (limit MAX_REPLAY_BYTES)`;
       replays.push({ path: jsonPath, index: i });
@@ -292,7 +315,7 @@ export function gate(runs: RunEntry[]): string[] {
 
 /** The public brief and title of a task, read from the repository's task folder; never anything else in it. */
 function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title: string | null; brief: string | null; note: string | null } {
-  if (!PLAIN_TASK.test(id)) return { title: null, brief: null, note: 'The task id is not a task folder name.' };
+  if (!PLAIN_TASK.test(id) || !nameFits(id)) return { title: null, brief: null, note: 'The task id is not a task folder name.' };
   const dir = join(tasksDir, id);
   if (kindOf(dir)?.kind !== 'dir') return { title: null, brief: null, note: 'No such task in this checkout.' };
   let title: string | null = null;
@@ -311,10 +334,11 @@ const PLAIN_TASK = /^[a-z0-9][a-z0-9-]*$/;
 /**
  * The file name of a task's page, collision-free by construction: a plain task id is its own name
  * (task ids are unique, and already lower case); any other id gets `_` (never in a plain id) and the
- * whole digest. A run page needs it before every record is read, so it depends on the id alone.
+ * whole digest, as does a plain id too long for a file name. A run page needs it before every record
+ * is read, so it depends on the id alone.
  */
 export function taskSlug(id: string): string {
-  return PLAIN_TASK.test(id) ? id : `_${slug(id, SLUG_DIGEST_FULL)}`;
+  return boundedName(PLAIN_TASK.test(id) ? id : null, '.html', () => `_${slug(id, SLUG_DIGEST_FULL)}`);
 }
 
 /** The site's files by relative path, rendered in memory; replay JSON paths are claimed here and written later, record by record. */
@@ -352,7 +376,9 @@ export function checkOut(out: string, results: string, tasksDir: string): OutSta
   for (const d of TRACKED_DIRS) if (contains(join(repo, d), out)) throw new SiteError(`--out must not be inside the repository's ${d}/ directory`);
   let st;
   try { st = lstatSync(out); } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing' };
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { kind: 'missing' };
+    if (typeof code === 'string') throw new SiteError(`--out ${out} cannot be checked (${code}); nothing written`);
     throw e;
   }
   if (!st.isDirectory()) throw new SiteError('--out exists and is not a directory');
@@ -363,19 +389,36 @@ export function checkOut(out: string, results: string, tasksDir: string): OutSta
   throw new SiteError('--out exists, is not empty and was not written by this builder; choose another directory');
 }
 
-/** Write `files` into a fresh sibling of `out`, then move it into place. Removes only directories this call created or that carry the marker. */
+/** Prefixes of the staging and backup directories next to `out`; with the random tag they are short whatever `out` is called. */
+const STAGING_PREFIX = '.bench-site-new-';
+const BACKUP_PREFIX = '.bench-site-old-';
+
+/** A file system error as a refusal naming the path and the error code; anything else is rethrown. */
+function writeRefusal(e: unknown, path: string, what: string): never {
+  const code = (e as NodeJS.ErrnoException)?.code;
+  if (e instanceof SiteError || typeof code !== 'string') throw e;
+  throw new SiteError(`cannot write ${path} (${code}); ${what}`);
+}
+
+/**
+ * Write `files` into a fresh sibling of `out`, then move it into place. Removes only directories this call
+ * created or that carry the marker. A file system error ends as one SiteError naming the path and its code,
+ * with the old site untouched and the staging directory removed.
+ */
 export function publish(out: string, state: OutState, files: Map<string, string>, records: Loaded['record'][] = [], limits?: Partial<SiteLimits>): void {
   const lim: SiteLimits = { ...LIMITS, ...limits };
   const parent = dirname(out);
-  mkdirSync(parent, { recursive: true });
   const tag = randomBytes(6).toString('hex');
-  const fresh = join(parent, `.${basename(out)}.new-${tag}`);
-  mkdirSync(fresh);
+  const fresh = join(parent, `${STAGING_PREFIX}${tag}`);
+  const old = join(parent, `${BACKUP_PREFIX}${tag}`);
+  if (!nameFits(basename(fresh)) || !nameFits(basename(old))) throw new Error('internal error: a staging name is longer than MAX_NAME_BYTES');
+  let at = parent;
+  try { mkdirSync(parent, { recursive: true }); at = fresh; mkdirSync(fresh); } catch (e) { writeRefusal(e, at, 'nothing written'); }
   try {
     for (const rel of [...files.keys()].sort(compareStrings)) {
-      const path = join(fresh, ...rel.split('/'));
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, files.get(rel)!, { flag: 'wx' });
+      at = join(fresh, ...rel.split('/'));
+      mkdirSync(dirname(at), { recursive: true });
+      writeFileSync(at, files.get(rel)!, { flag: 'wx' });
     }
     // One record at a time: read again, required to be the bytes that were checked, and each scenario written out.
     for (const rec of records) {
@@ -384,22 +427,26 @@ export function publish(out: string, state: OutState, files: Map<string, string>
       if (size > lim.recordBytes || sha256(bytes) !== rec.sha256) throw new SiteError(`${rec.rel}: changed while the site was built; nothing written`);
       const scenarios = (JSON.parse(STRICT.decode(bytes)) as ResultRecord).grade.scenarios;
       for (const r of rec.replays) {
-        const path = join(fresh, ...r.path.split('/'));
-        mkdirSync(dirname(path), { recursive: true });
-        writeFileSync(path, stableStringify(scenarios[r.index]), { flag: 'wx' });
+        at = join(fresh, ...r.path.split('/'));
+        mkdirSync(dirname(at), { recursive: true });
+        writeFileSync(at, stableStringify(scenarios[r.index]), { flag: 'wx' });
       }
     }
+    at = out;
+    if (state.kind === 'empty') rmdirSync(out);
+    if (state.kind === 'ours') renameSync(out, old);
   } catch (e) {
     rmSync(fresh, { recursive: true });
-    throw e;
+    writeRefusal(e, at, 'the old site is unchanged and nothing was written');
   }
-  if (state.kind === 'missing') { renameSync(fresh, out); return; }
-  if (state.kind === 'empty') { rmdirSync(out); renameSync(fresh, out); return; }
-  const old = join(parent, `.${basename(out)}.old-${tag}`);
-  renameSync(out, old);
-  renameSync(fresh, out);
+  try { renameSync(fresh, out); } catch (e) {
+    if (state.kind === 'ours') renameSync(old, out);
+    if (state.kind === 'empty') mkdirSync(out);
+    rmSync(fresh, { recursive: true });
+    writeRefusal(e, out, 'the old site is unchanged and nothing was written');
+  }
   // `old` carried the marker when checked, and this call moved it aside itself.
-  if (kindOf(join(old, MARKER))?.kind === 'file') rmSync(old, { recursive: true });
+  if (state.kind === 'ours' && kindOf(join(old, MARKER))?.kind === 'file') rmSync(old, { recursive: true });
 }
 
 /**
