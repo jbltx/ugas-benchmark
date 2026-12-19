@@ -11,7 +11,7 @@ import { runOne } from '../src/runner/run.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
-import { MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
+import { identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
 import { indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -726,8 +726,8 @@ describe('memory per run', () => {
     expect(Buffer.byteLength(JSON.stringify(s))).toBeLessThan(SUMMARY_BOUND);
     const mine = reachable(s);
     for (const o of reachable(r)) if (typeof o === 'object') expect(mine.has(o)).toBe(false);
-    for (const v of [s.task, s.config, ...s.flags, ...s.provenance]) expect([...v].length).toBeLessThan(MAX_SUMMARY_TEXT + 200);
-    expect(Object.keys(s).sort()).toEqual(['brief_sha256', 'checks', 'config', 'cost_usd', 'flags', 'outcome', 'provenance', 'rel', 'scenarios', 'slug', 'task', 'token_breakdown', 'tokens', 'wall_time_s']);
+    for (const v of [s.task, s.config, ...s.flags, ...s.provenance.flatMap((p) => p ?? [])]) expect([...v].length).toBeLessThan(MAX_SUMMARY_TEXT + 200);
+    expect(Object.keys(s).sort()).toEqual(['brief_sha256', 'checks', 'config', 'config_id', 'cost_usd', 'flags', 'outcome', 'provenance', 'rel', 'scenarios', 'slug', 'task', 'token_breakdown', 'tokens', 'wall_time_s']);
     expect(summarise('b/x/1', 'x', { ...r, task: `${r.task}2` }).task).not.toBe(s.task);
   });
 
@@ -840,7 +840,7 @@ describe('record discovery follows the runner layout', () => {
 describe('index size', () => {
   const summaries = (n: number, pair: (i: number) => [string, string]): RunSummary[] => {
     const s = summarise('b/fireball/1', 'x', good());
-    return Array.from({ length: n }, (_, i) => { const [task, config] = pair(i); return { ...s, rel: `b/${task}/${i}`, slug: `run-${String(i).padStart(5, '0')}`, task, config }; })
+    return Array.from({ length: n }, (_, i) => { const [task, config] = pair(i); return { ...s, rel: `b/${task}/${i}`, slug: `run-${String(i).padStart(5, '0')}`, task, config, config_id: identity([config]) }; })
       .sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   };
   const index = (runs: RunSummary[], cells?: number) => {
@@ -987,5 +987,73 @@ describe('skipped entries well above the old crash point', () => {
     const none = new SkipReport(0);
     none.add({ rel: 'a', why: 'x' });
     expect([none.total, none.shown.length]).toEqual([1, 0]);
+  });
+});
+
+describe('identities never collide and never split', () => {
+  const sum = (r: ResultRecord, rel: string) => summarise(rel, rel.replaceAll('/', '-'), r);
+  const withPair = (task: string, model: string | null) => { const r = good(); r.task = task; r.run.model = model; return r; };
+
+  it('keeps task and model pairs apart whatever delimiter they hold', () => {
+    const delims = ['\u0000', '\t', '\n', '|', '"', ',', '[', ']', ' · ', ' '];
+    for (const d of delims) {
+      const runs = [sum(withPair(`a${d}b`, 'c'), 'b/t/1'), sum(withPair('a', `b${d}c`), 'b/t/2')];
+      const data = siteData(runs, true);
+      expect(data.matrix).toHaveLength(2);
+      expect(data.matrix.map((m) => [m.task, m.runs])).toEqual([['a', ['b-t-2']], [`a${d}b`, ['b-t-1']]]);
+      expect(data.leaderboard).toHaveLength(2);
+    }
+  });
+
+  it('keeps configurations apart when only the label would join them', () => {
+    const a = good('x (effort high)'); a.run.effort = null;
+    const b = good('x'); b.run.effort = 'high';
+    const data = siteData([sum(a, 'b/t/1'), sum(b, 'b/t/2')], true);
+    expect(data.leaderboard).toHaveLength(2);
+    expect(new Set(data.configs).size).toBe(2);
+    expect(new Set(data.leaderboard.map((r) => r.config_id)).size).toBe(2);
+  });
+
+  it('tells null, the empty string and the text null apart for effort and driver version', () => {
+    const runs: RunSummary[] = [];
+    let n = 0;
+    for (const effort of [null, '', 'null']) { const r = good(); r.run.effort = effort; runs.push(sum(r, `b/t/${++n}`)); }
+    for (const version of [null, '', 'null']) { const r = good(); r.run.driver = { name: 'd', version }; runs.push(sum(r, `b/t/${++n}`)); }
+    const r = good(); r.run.driver = null; runs.push(sum(r, `b/t/${++n}`));
+    const data = siteData(runs, true);
+    expect(data.leaderboard).toHaveLength(7);
+    expect(new Set(data.configs).size).toBe(7);
+    expect(identity([null])).not.toBe(identity(['null']));
+    expect(identity(null)).not.toBe(identity(['']));
+  });
+
+  it('keeps long model names apart when they share their first characters, and one long name whole', () => {
+    const stem = 'm'.repeat(MAX_SUMMARY_TEXT);
+    const runs = [sum(good(`${stem}1`), 'b/t/1'), sum(good(`${stem}2`), 'b/t/2'), sum(good(`${stem}1`), 'b/t/3')];
+    const data = siteData(runs, true);
+    expect(data.leaderboard.map((r) => r.runs).sort()).toEqual([1, 2]);
+  });
+
+  it('keeps a recorded "none" apart from a missing provenance value', () => {
+    const a = good(); a.run.sandbox!.os_version = 'none';
+    const b = good(); b.run.sandbox = null;
+    const os = siteData([sum(a, 'b/t/1'), sum(b, 'b/t/2')], true).provenance.find((f) => f.name === 'OS version')!;
+    expect(os.values).toEqual([{ value: 'none', runs: 1 }, { value: null, runs: 1 }]);
+  });
+
+  it('gives byte-identical data and index for the same runs in any order', () => {
+    const recs = ['a\u0000b', 'a', 'a\tb', 'z', ''].flatMap((task, i) => [withPair(task || 'e', `m${i % 2}`), withPair('a', `b\u0000c${i}`)]);
+    const runs = recs.map((r, i) => sum(r, `b/t/${i + 1}`));
+    const render = (rs: RunSummary[]) => {
+      const data = siteData(rs, true);
+      const tasks = new Map(data.tasks.map((t) => [t, taskSlug(t)]));
+      return stableStringify(data) + indexPage({ preview: true, depth: 0 }, data, new Map(rs.map((r) => [r.slug, r])), tasks);
+    };
+    const want = render(runs);
+    for (let seed = 1; seed <= 5; seed++) {
+      const shuffled = [...runs].sort((x, y) => ((x.rel.length * 31 + seed * x.rel.charCodeAt(x.rel.length - 1)) % 7) - ((y.rel.length * 31 + seed * y.rel.charCodeAt(y.rel.length - 1)) % 7));
+      expect(render(shuffled)).toBe(want);
+    }
+    expect(render([...runs].reverse())).toBe(want);
   });
 });
