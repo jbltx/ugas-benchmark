@@ -1,8 +1,9 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { agentEnv, claudeArgs, ClaudeCodeDriver, ENV_PASS, ENV_SET, initContext } from '../../src/runner/claude-code.ts';
 import { parseCostCap } from '../../src/runner/guard.ts';
+import { loadBuiltins } from '../../src/runner/builtins.ts';
 import { stubExecutable, tmp } from './helpers.ts';
 
 const init = { type: 'system', subtype: 'init', model: 'claude-test-1', cwd: '.', session_id: 's' };
@@ -66,10 +67,61 @@ describe('agent context', () => {
   });
 
   it('flags anything the init message lists beyond the installed skills, and tolerates absent fields', () => {
-    expect(initContext(null, ['a'])).toEqual({ loaded: null, unexpected: [] });
-    expect(initContext({ type: 'system' }, ['a'])).toEqual({ loaded: {}, unexpected: [] });
+    const none = { skills: [], plugins: [] };
+    expect(initContext(null, ['a'])).toEqual({ loaded: null, unexpected: [], driverBuiltins: none });
+    expect(initContext({ type: 'system' }, ['a'])).toEqual({ loaded: {}, unexpected: [], driverBuiltins: none });
     const r = initContext({ skills: ['a', { name: 'user-skill' }], plugins: [{ name: 'p', path: '/x' }], mcp_servers: [{ name: 'm', status: 'connected' }], output_style: 'Explanatory' }, ['a']);
     expect(r.unexpected).toEqual(['skill not installed by the runner: user-skill', 'plugin: p', 'MCP server: m', 'output style: Explanatory']);
+  });
+});
+
+describe('driver built-ins', () => {
+  // Names only, copied from the init message of a real claude-code 2.1.352 run.
+  const skills = ['batch', 'claude-api', 'code-review', 'dataviz', 'debug', 'deep-research', 'doctor', 'fewer-permission-prompts', 'loop', 'plugin-authoring', 'run', 'run-skill-generator', 'simplify', 'update-config', 'verify', 'workflow-authoring'];
+  const plugins = ['cc-plugin-agents-md', 'cc-plugin-flag', 'cc-plugin-flag-gate', 'cc-plugin-plugin-authoring', 'cc-plugin-privacy', 'cc-plugin-sec-default', 'cc-plugin-verbs'];
+  const file = (version: string) => {
+    const f = join(tmp(), 'builtins.json');
+    writeFileSync(f, JSON.stringify({ format: 'ugas-driver-builtins/1', driver: 'claude-code', versions: { [version]: { skills, plugins } } }));
+    return loadBuiltins(f);
+  };
+  const runWith = async (version: string, extraPlugins: string[] = []) => {
+    const d = dirs();
+    mkdirSync(join(d.workdir, '.claude', 'skills', 'ugas-author'), { recursive: true });
+    const driver = new ClaudeCodeDriver({ bin: stub([{ ...init, skills: ['ugas-author', ...skills], plugins: [...plugins, ...extraPlugins].map((name) => ({ name, path: 'builtin' })), mcp_servers: [] }, result]), builtins: file(version) });
+    expect(await driver.version()).toBe('9.9.9');
+    return (await driver.run(req(d))).context!;
+  };
+
+  it('records exactly the declared built-ins of the driver version as part of the driver, not unexpected', async () => {
+    const c = await runWith('9.9.9');
+    expect(c.unexpected).toEqual([]);
+    expect(c.driver_builtins).toMatchObject({ skills: [...skills].sort(), plugins: [...plugins].sort() });
+    expect(c.driver_builtins!.file_sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('keeps one extra unknown plugin unexpected', async () => {
+    const c = await runWith('9.9.9', ['cc-plugin-extra']);
+    expect(c.unexpected).toEqual(['plugin: cc-plugin-extra']);
+  });
+
+  it('exempts nothing for a version without an exact entry, and says which file to extend', async () => {
+    const c = await runWith('9.9');
+    expect(c.driver_builtins).toBeNull();
+    expect(c.unexpected).toHaveLength(skills.length + plugins.length + 1);
+    expect(c.unexpected.at(-1)).toContain('9.9.9 has no entry in drivers/claude-code.builtins.json');
+  });
+
+  it('flags an installed skill that is also a built-in, and refuses a malformed file', () => {
+    expect(initContext({ skills: ['run'] }, ['run'], { skills: ['run'], plugins: [] }).unexpected).toEqual(['skill both installed by the runner and built into the driver: run']);
+    const f = join(tmp(), 'bad.json');
+    writeFileSync(f, JSON.stringify({ format: 'ugas-driver-builtins/1', driver: 'claude-code', versions: { '1': { skills: ['b', 'a'], plugins: [] } } }));
+    expect(() => loadBuiltins(f)).toThrow('not sorted');
+    writeFileSync(f, JSON.stringify({ format: 'ugas-driver-builtins/1', driver: 'claude-code', versions: { '1': { skills: ['cc-plugin-*'], plugins: [] } } }));
+    expect(() => loadBuiltins(f)).toThrow('not a plain name');
+  });
+
+  it('loads the tracked file', () => {
+    expect(loadBuiltins().versions.get('2.1.352')).toEqual({ skills, plugins });
   });
 });
 
