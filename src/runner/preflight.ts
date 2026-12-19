@@ -3,11 +3,11 @@
 // directory on PATH) for the agent binary, the agent's (the verified Python environment's bin first)
 // for its python3, so a dependency reachable only through a variable the agent does not get (such as
 // PYTHONPATH) fails here.
-import { spawnSync } from 'node:child_process';
 import { accessSync, constants, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { agentEnv, resolveAgentBin } from './claude-code.ts';
+import { agentEnv, resolveAgentBin, runTracked } from './claude-code.ts';
+import { checkpoint } from './interrupt.ts';
 import { VERSION } from '@ugas/spec';
 import { PINNED_VERSION } from './protocol.ts';
 import { checkPythonEnv, envBin, envPython, pythonEnvDir, realOr, type EnvCheck } from './python-env.ts';
@@ -22,12 +22,18 @@ export interface PreflightItem { name: string; ok: boolean; detail: string }
 
 export const VERSIONS_URL = 'https://ugas.jbltx.com/versions.json';
 
-/** Starts `cmd` by absolute path only. `envDir`: the agent's environment (its bin first on PATH), only once that environment is verified; null for the runner's own. */
-function runIn(cmd: string, args: string[], envDir: string | null, forbidden: string[], cwd?: string): { ok: boolean; out: string } {
-  const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 30_000, env: agentEnv(process.env, envDir, forbidden).env, cwd });
-  if (r.error) return { ok: false, out: r.error.message };
-  return { ok: r.status === 0, out: `${r.stdout}${r.stderr}`.trim() };
+/**
+ * Starts `cmd` by absolute path only, tracked (see `runTracked`): a signal stops its process group.
+ * `envDir`: the agent's environment (its bin first on PATH), only once that environment is verified; null for the runner's own.
+ */
+async function runIn(cmd: string, args: string[], envDir: string | null, forbidden: string[], cwd?: string): Promise<{ ok: boolean; out: string }> {
+  const r = await runTracked(cmd, args, agentEnv(process.env, envDir, forbidden).env, 30_000, cwd);
+  if (r.error !== null) return { ok: false, out: r.error };
+  return { ok: r.code === 0, out: `${r.stdout}${r.stderr}`.trim() };
 }
+
+/** The item every step left after an interruption gets: preflight stops at the first checkpoint that sees a signal. */
+const stopped = (name: string, reason: string): PreflightItem => ({ name, ok: false, detail: `not run: the runner was interrupted (${reason})` });
 
 /**
  * `pythonEnv` is the agent's virtual environment (default: see `defaultEnvDir`). Order: the environment is
@@ -54,7 +60,7 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
   const forbidden = [envDir, ...(options.runsDir ? [options.runsDir] : [])];
   let claude: { ok: boolean; out: string };
   let agentBin: string | null = null;
-  try { agentBin = resolveAgentBin(options.claudeBin ?? 'claude', process.env.PATH, forbidden); claude = runIn(agentBin, ['--version'], null, forbidden); } catch (e) { claude = { ok: false, out: (e as Error).message }; }
+  try { agentBin = resolveAgentBin(options.claudeBin ?? 'claude', process.env.PATH, forbidden); claude = await runIn(agentBin, ['--version'], null, forbidden); } catch (e) { claude = { ok: false, out: (e as Error).message }; }
   items.push({ name: 'claude binary', ok: claude.ok, detail: claude.ok ? claude.out.split('\n')[0]! : `not usable: ${claude.out.split('\n').pop()}` });
 
   if (!env.ok) {
@@ -76,15 +82,15 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
       for (const mod of ['yaml', 'jsonschema']) items.push({ name: `python module ${mod}`, ok: false, detail: why });
     } else {
       const run = (args: string[], cwd?: string) => runIn(py!, args, envDir, forbidden, cwd);
-      const ver = run(['--version']);
+      const ver = await run(['--version']);
       // An empty directory as the current one, so no module beside the caller can satisfy an import.
       const empty = mkdtempSync(join(tmpdir(), 'ugas-bench-preflight-'));
       try {
-        const exe = run(['-c', 'import sys; print(sys.executable)'], empty);
+        const exe = await run(['-c', 'import sys; print(sys.executable)'], empty);
         const where = exe.ok ? exe.out.split('\n').pop() ?? '' : 'interpreter path unknown';
         items.push({ name: 'python 3', ok: ver.ok && /Python 3\./.test(ver.out), detail: `${ver.out.split('\n').pop() ?? ''} (${where})` });
         for (const mod of ['yaml', 'jsonschema']) {
-          const r = run(['-c', `import ${mod}`], empty);
+          const r = await run(['-c', `import ${mod}`], empty);
           items.push({ name: `python module ${mod}`, ok: r.ok, detail: r.ok ? 'importable' : (r.out.split('\n').pop() ?? 'not importable') });
         }
       } finally {
@@ -93,6 +99,8 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
     }
   }
   items.push(envItem);
+  let stop = await checkpoint();
+  if (stop !== null) { items.push(stopped('sandbox', stop.reason)); return items; }
 
   // The sandbox a real run gets, proven by probes inside the same profile and parameters, with no model call.
   const platform = options.platform ?? process.platform;
@@ -106,10 +114,12 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
     else {
       items.push({ name: 'sandbox', ok: true, detail: `${BACKEND}, profile sha256 ${prepared.setup.profileSha256}, ${osVersion(platform)}, network open` });
       if (protect.length === 0) items.push({ name: 'sandbox protected roots', ok: true, detail: 'none given (pass --protect <spec checkout> to probe it as a real run would)' });
-      items.push(...await runSandboxProbes(prepared.setup, { protect }));
+      items.push(...await runSandboxProbes(prepared.setup));
     }
   }
 
+  stop = await checkpoint();
+  if (stop !== null) { items.push(stopped('spec site', stop.reason)); return items; }
   const pinned = PINNED_VERSION;
   try {
     const res = await (options.fetchImpl ?? fetch)(VERSIONS_URL, { signal: AbortSignal.timeout(15_000) });

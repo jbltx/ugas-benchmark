@@ -33,7 +33,7 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { strictlyContains } from '../paths.ts';
 import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
-import { interruption, trackGroup, untrackGroup } from './interrupt.ts';
+import { ensureInterruptHandlers, interruption, trackGroup, untrackGroup } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
 import { isInside } from './workdir.ts';
 import type { SandboxRecord, TokenUsage } from '../result.ts';
@@ -471,11 +471,14 @@ function modelFromUsage(modelUsage: unknown): string | null {
  * The only way this driver starts a process: in its own process group, registered for interrupt
  * cleanup (see `interrupt.ts`) in the same synchronous step that starts it, so no exception handler
  * or signal can run between the two. Throws, starting nothing, on a platform without process groups
- * (see `platform.ts`). A child without a pid was never started; its `error` event follows.
+ * (see `platform.ts`). A child without a pid was never started; its `error` event follows. The interrupt
+ * handlers are installed first when no caller did (see `ensureInterruptHandlers`): a tracked child never
+ * runs while a signal could end the runner without stopping its group.
  */
 export function startTracked(bin: string, args: string[], options: Omit<SpawnOptions, 'detached'>, platform: NodeJS.Platform = process.platform): ChildProcess {
   const refused = platformRefusal(`starting ${bin}`, platform);
   if (refused !== null) throw new Error(refused);
+  ensureInterruptHandlers();
   const child = spawn(bin, args, { ...options, detached: true });
   if (child.pid !== undefined) trackGroup(child.pid);
   return child;
