@@ -1,0 +1,12 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_ability.json
+Name: GA_Heal
+Tags:
+  AbilityTags:
+    - Ability.Type.Heal
+Cooldown: GE_HealCooldown
+Tasks:
+  - Type: ApplyEffectToTarget
+    Params:
+      EffectClass: GE_Heal
+      Affiliation: Allied
+      MaxRange: 8.0
