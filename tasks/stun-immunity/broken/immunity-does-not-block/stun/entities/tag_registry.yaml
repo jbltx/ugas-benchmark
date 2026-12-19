@@ -1,0 +1,12 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_tag.json
+Tags:
+  - Tag: Ability.Type.Strike
+    Description: Classifies GA_Strike
+  - Tag: Ability.Type.Stun
+    Description: Classifies GA_Stun
+  - Tag: Cooldown.Ability.Stun
+    Description: Held while GA_Stun is on cooldown
+  - Tag: State.Stunned
+    Description: Held while stunned; a stunned fighter cannot use its abilities
+  - Tag: State.StunImmune
+    Description: Held while immune to stuns

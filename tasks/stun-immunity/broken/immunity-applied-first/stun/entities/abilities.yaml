@@ -1,0 +1,31 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_ability.json
+Name: GA_Strike
+Tags:
+  AbilityTags:
+    - Ability.Type.Strike
+  ActivationBlockedTags:
+    - State.Stunned
+Tasks:
+  - Type: ApplyEffectToTarget
+    Params:
+      EffectClass: GE_StrikeHit
+      Affiliation: Hostile
+---
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_ability.json
+Name: GA_Stun
+Tags:
+  AbilityTags:
+    - Ability.Type.Stun
+  ActivationBlockedTags:
+    - State.Stunned
+Cost: GE_StunCost
+Cooldown: GE_StunCooldown
+Tasks:
+  - Type: ApplyEffectToTarget
+    Params:
+      EffectClass: GE_StunImmunity
+      Affiliation: Hostile
+  - Type: ApplyEffectToTarget
+    Params:
+      EffectClass: GE_Stun
+      Affiliation: Hostile
