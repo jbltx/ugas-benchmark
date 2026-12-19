@@ -164,10 +164,10 @@ describe.skipIf(process.platform === 'win32')('runner interrupted, more paths', 
   }, 60_000);
 
   /** A one-run CLI batch with the fake driver, where the runner signals itself at step `at`. */
-  async function signalledBatch(at: 'agent' | 'grade' | 'summary') {
+  async function signalledBatch(at: 'agent' | 'grade' | 'summary', repeat = 1) {
     const runsRoot = tmp('ugas-bench-runs-');
     const outRoot = tmp('ugas-bench-out-');
-    const { exit } = startNode(['--import', SIGNAL_AT, CLI, 'run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--repeat', '1',
+    const { exit } = startNode(['--import', SIGNAL_AT, CLI, 'run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--repeat', String(repeat),
       '--run-id', 'one', '--runs-dir', runsRoot, '--out', outRoot], undefined, { ...process.env, UGAS_TEST_SIGNAL_AT: at });
     const { code, stderr } = await exit;
     const record = JSON.parse(readFileSync(join(outRoot, 'one', 'fireball', '1', 'record.json'), 'utf8'));
@@ -189,6 +189,19 @@ describe.skipIf(process.platform === 'win32')('runner interrupted, more paths', 
     expect(record.grade.pass).toBe(true);
     expect(record.run.error).toMatch(/the batch was interrupted \(SIGTERM\) after this run was snapshotted/);
     expect(summary.interrupted).toEqual({ signal: 'SIGTERM', reason: 'SIGTERM' });
+  }, 60_000);
+
+  it('a signal in the first of 100000 planned runs ends the batch at once: one record, one not-started line, a summary with the counts', async () => {
+    const planned = 100_000;
+    const { code, stderr, record, summary } = await signalledBatch('grade', planned);
+    expect(code, stderr).toBe(143);
+    expect(record.run.exit).toBe('ok');
+    // Constant work after the interruption: no line, record or error for any run that never started but the first.
+    expect(stderr.match(/not started/g) ?? []).toHaveLength(1);
+    expect(stderr).toMatch(new RegExp(`fireball fake #2: not started: the runner was interrupted \\(SIGTERM\\); 1 of ${planned} planned runs started`));
+    expect(summary.interrupted).toEqual({ signal: 'SIGTERM', reason: 'SIGTERM' });
+    expect(summary.batch).toEqual({ planned, started: 1, stopped: 'the runner was interrupted (SIGTERM)' });
+    expect(summary.rows[0].runs).toBe(1);
   }, 60_000);
 
   it('a signal just after the summary is published still exits 143', async () => {

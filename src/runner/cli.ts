@@ -15,7 +15,7 @@ import { BatchExistsError, reserveBatchDir, writeAll, writeAtomic } from './file
 import { ALLOW_FLAG, spendGuard } from './guard.ts';
 import { preflight } from './preflight.ts';
 import { checkPythonEnv, pythonEnvDir, type EnvDigest, type PythonEnvInfo } from './python-env.ts';
-import { isRunnerFailure, runBatch } from './run.ts';
+import { isRunnerFailure, runBatch, type MatrixEnd } from './run.ts';
 import { listSkills } from './skills.ts';
 import { checkSkillsDir, loadSkillsLock, SKILLS_LOCK_FILE, type LoadedSkillsLock } from './skills-lock.ts';
 import { summarize } from './summary.ts';
@@ -201,6 +201,8 @@ async function main(): Promise<number> {
       return { task, model, n };
     });
     let failed = 0;
+    // Overwritten when the batch stops early; otherwise every planned run started.
+    let end: MatrixEnd = { planned: items.length, started: items.length, stopped: null };
     // One run that throws (for example its result directory cannot be created) is reported and skipped: the rest and the summary still run.
     const records = await runBatch(items, {
       runId, runsRoot, outRoot, protect: (multi['--protect'] ?? []).map((p) => resolve(p)), keepWorkdirs: flags.has('--keep-workdirs'),
@@ -219,11 +221,16 @@ async function main(): Promise<number> {
     }, ({ task, model, n }, e) => {
       failed += 1;
       say(2, `runner error: ${task.task.id} ${model} #${n}: ${(e as Error)?.message ?? String(e)}`);
+    }, ({ task, model, n }, stop) => {
+      // Once, for the first run that did not start: the rest of the matrix is not visited.
+      end = stop;
+      failed += 1;
+      say(2, `runner error: ${task.task.id} ${model} #${n}: not started: ${stop.stopped}; ${stop.started} of ${stop.planned} planned runs started`);
     });
     // A summary published for an interrupted batch says so; a signal after this checkpoint is not in it (see the README).
     const stop = await checkpoint();
     const interrupted = stop === null ? null : { signal: stop.signal, reason: stop.reason };
-    writeAtomic(join(outRoot, runId, 'summary.json'), stableStringify({ ...summarize(runId, records), interrupted }));
+    writeAtomic(join(outRoot, runId, 'summary.json'), stableStringify({ ...summarize(runId, records), batch: end, interrupted }));
     say(1, `results in ${join(outRoot, runId)}`);
     return failed === 0 ? 0 : 1;
   } catch (e) {

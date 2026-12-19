@@ -248,11 +248,12 @@ describe('archive failure', () => {
         runId: 'r', runsRoot: tmp(), outRoot: tmp(), protect: [], keepWorkdirs: false, solution: 'agent', effort: null, skillsDir: other, player, timeoutMs: 1000,
         makeDriver: () => ({ name: 'counting', callsModel: false, permissions: null, version: async () => '1', run: async (req) => { calls += 1; return fake.run(req); } }),
         skillsLock: { loaded: parseSkillsLock(lockText(skillsDir, source)), unlocked: false, enforced: true },
-      }, () => {}, (_, e) => errors.push(String(e)));
+      }, () => {}, (_, e) => errors.push(String(e)), (item, end) => errors.push(`#${item.n} not started: ${end.stopped} (${end.started}/${end.planned})`));
       expect(calls).toBe(0);
       expect(records).toHaveLength(1);
       expect(isRunnerFailure(records[0]!)).toBe(true);
-      expect(errors.join('\n')).toMatch(/not started: the skills installed for .* no longer match the skills lock/);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatch(/^#2 not started: the skills installed for .* no longer match the skills lock \(1\/2\)$/);
     });
 
     it('does not enforce the lock for the fake driver, and records unlocked false and the measured match', async () => {

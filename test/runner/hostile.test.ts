@@ -9,7 +9,7 @@ import { gradeSolution } from '../../src/grade.ts';
 import { MAX_DEPTH, MAX_FILE_BYTES } from '../../src/grader/tree.ts';
 import { loadUgasJsPlayer } from '../../src/players/ugas-js.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../../src/result.ts';
-import { isRunnerFailure, runMatrix, runOne } from '../../src/runner/run.ts';
+import { isRunnerFailure, runMatrix, runOne, StopMatrix } from '../../src/runner/run.ts';
 import type { AgentDriver, AgentRunInfo } from '../../src/runner/types.ts';
 import { listTasks } from '../../src/task.ts';
 import { tmp } from './helpers.ts';
@@ -250,6 +250,20 @@ describe('runMatrix', () => {
     const records = await runMatrix([1, 2, 3], async (n) => { if (n === 2) throw new Error('x'); return fake; }, (n) => errors.push(n));
     expect(records).toHaveLength(2);
     expect(errors).toEqual([2]);
+  });
+
+  it('ends at the first run that throws StopMatrix, visiting no later item of a large matrix', async () => {
+    const fake = { grade: { pass: true } } as unknown as ResultRecord;
+    const items = Array.from({ length: 100_000 }, (_, i) => i + 1);
+    let calls = 0;
+    const errors: number[] = [];
+    const stops: Array<[number, unknown]> = [];
+    const records = await runMatrix(items, async (n) => { calls++; if (n === 2) throw new Error('x'); if (n >= 3) throw new StopMatrix('halt'); return fake; },
+      (n) => errors.push(n), (n, end) => stops.push([n, end]));
+    expect(calls).toBe(3);
+    expect(records).toHaveLength(1);
+    expect(errors).toEqual([2]);
+    expect(stops).toEqual([[3, { planned: 100_000, started: 2, stopped: 'halt' }]]);
   });
 });
 

@@ -393,16 +393,35 @@ export function isRunnerFailure(record: ResultRecord): boolean {
   return record.run.exit === 'error' || record.grade.stages.files.failures.some((f) => f.startsWith(RUNNER_ERROR));
 }
 
+/** Thrown by a matrix run that must not start: the matrix ends there, with no call for any later item. */
+export class StopMatrix extends Error {}
+
+/** How a matrix ended: the items planned, the runs started, and why it stopped early (null when it did not). */
+export interface MatrixEnd {
+  planned: number;
+  started: number;
+  stopped: string | null;
+}
+
 /**
  * Run every item, in order. A run that throws is reported through `onError` and the next one
- * still runs, so one bad run never drops the rest of the matrix or its summary.
+ * still runs, so one bad run never drops the rest of the matrix or its summary. A run that throws
+ * `StopMatrix` did not start: `onStop` gets that item and the counts, once, and the loop ends, so
+ * what is left costs nothing whatever its size.
  */
-export async function runMatrix<T>(items: T[], run: (item: T) => Promise<ResultRecord>, onError: (item: T, error: unknown) => void): Promise<ResultRecord[]> {
+export async function runMatrix<T>(items: T[], run: (item: T) => Promise<ResultRecord>, onError: (item: T, error: unknown) => void, onStop?: (item: T, end: MatrixEnd) => void): Promise<ResultRecord[]> {
   const records: ResultRecord[] = [];
+  let started = 0;
   for (const item of items) {
     try {
       records.push(await run(item));
+      started++;
     } catch (e) {
+      if (e instanceof StopMatrix) {
+        onStop?.(item, { planned: items.length, started, stopped: e.message });
+        break;
+      }
+      started++;
       onError(item, e);
     }
   }
@@ -447,21 +466,22 @@ export interface BatchConfig {
  * (earlier work directories), the results directory, the `--protect` paths, this checkout (added by
  * `runOne`), and by name any earlier work directory that was kept or could not be deleted.
  */
-export async function runBatch(items: BatchItem[], cfg: BatchConfig, onRecord: (item: BatchItem, record: ResultRecord) => void, onError: (item: BatchItem, error: unknown) => void): Promise<ResultRecord[]> {
+export async function runBatch(items: BatchItem[], cfg: BatchConfig, onRecord: (item: BatchItem, record: ResultRecord) => void, onError: (item: BatchItem, error: unknown) => void, onStop?: (item: BatchItem, end: MatrixEnd) => void): Promise<ResultRecord[]> {
   const leftovers: string[] = [];
   const baseRoots = [cfg.runsRoot, cfg.outRoot, ...cfg.protect];
   let stopped: string | null = null;
   return runMatrix(items, async (item) => {
     // A macrotask turn first: a signal that arrived during the last run's synchronous steps is seen here.
     const interrupted = await checkpoint();
-    if (interrupted !== null) throw new Error(`not started: the runner was interrupted (${interrupted.reason})`);
-    if (stopped !== null) throw new Error(`not started: ${stopped}`);
+    // The batch ends at the first run that must not start: no later run is visited, recorded or reported.
+    if (interrupted !== null) throw new StopMatrix(`the runner was interrupted (${interrupted.reason})`);
+    if (stopped !== null) throw new StopMatrix(stopped);
     let python: PythonInfo | null = null;
     if (cfg.checkPython) {
       const before = cfg.checkPython();
       if (!before.ok || before.info === null) {
         stopped = `the agent's Python environment no longer matches the lock: ${before.problems.join('; ')}. ${REBUILD}`;
-        throw new Error(`not started: ${stopped}`);
+        throw new StopMatrix(stopped);
       }
       python = before.info;
     }
@@ -480,7 +500,7 @@ export async function runBatch(items: BatchItem[], cfg: BatchConfig, onRecord: (
     if (record.run.workdir === 'deleted') leftovers.pop();
     onRecord(item, record);
     return record;
-  }, onError).then(async (records) => {
+  }, onError, onStop).then(async (records) => {
     // After the last run's synchronous steps too: the caller decides the exit status after this.
     await checkpoint();
     return records;
