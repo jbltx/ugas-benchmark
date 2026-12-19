@@ -64,5 +64,5 @@ jobs:
           chmod +x "$RUNNER_TEMP/stub/claude"
           echo hidden > "$RUNNER_TEMP/spec/reference.yaml"
           pnpm bench preflight --claude-bin "$RUNNER_TEMP/stub/claude" --protect "$RUNNER_TEMP/spec" | tee preflight.log
-          test "$(grep -c '^PASS sandbox' preflight.log)" -eq 12
+          test "$(grep -c '^PASS sandbox' preflight.log)" -eq 13
           ! grep '^FAIL sandbox' preflight.log
