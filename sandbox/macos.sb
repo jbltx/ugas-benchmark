@@ -2,7 +2,8 @@
 ; Started by the runner (src/runner/sandbox.ts, sandboxCommand) as
 ;   /usr/bin/sandbox-exec -f sandbox/macos.sb -D WORKDIR=... -D PRIVATE_DIR=... -D CLAUDE_DIR=... \
 ;     -D PYTHON_ENV=... -D PYTHON_BASE=... -D PYTHON_EXTRA_1=... ... -D PYTHON_EXTRA_6=... \
-;     -D HIDE_CHECKOUT=... -D HIDE_RUNS=... -D HIDE_OUT=... -D HIDE_HOME=... -D HIDE_PROTECT_1=... ... -D HIDE_PROTECT_8=... <claude> <args>
+;     -D HIDE_CHECKOUT=... -D HIDE_RUNS=... -D HIDE_OUT=... -D HIDE_HOME=... -D HIDE_PROTECT_1=... ... -D HIDE_PROTECT_8=... \
+;     -D NETWORK=proxied|open -D PROXY_PORT=... <claude> <args>
 ; Order matters: among rules naming the same operation, the last one that matches wins (a rule naming one
 ; operation, such as file-read-metadata, outranks a wildcard such as file-read* whatever the order). So the
 ; file has three parts: the system allows, then the hidden roots denied by name, then the run's own roots allowed again.
@@ -11,8 +12,8 @@
 ; The runner hashes this file (LF line endings) into each record and probes it before any real run.
 ;
 ; Not here on purpose: mach-lookup (no Mach service: no keychain, no Apple Events, no Launch Services),
-; ipc-posix-shm, iokit-open, network-bind, network-inbound, Unix sockets other than DNS.
-; Known gaps, see the README: IP networking is open, file-read-metadata lets stat() reach any path,
+; ipc-posix-shm, iokit-open, network-bind, network-inbound, Unix sockets other than DNS in the open mode.
+; Known gaps, see the README: IP networking is open in the open mode, file-read-metadata lets stat() reach any path,
 ; and launchd answers through the bootstrap port, which no rule here closes.
 
 (version 1)
@@ -87,9 +88,12 @@
 ; `> /dev/null` in shell commands.
 (allow file-write* (literal "/dev/null"))
 
-; Network, open in this step: outbound IP to any host and port (the model API, the spec site).
-; Unix domain sockets stay closed (no Docker, ssh-agent or gpg-agent socket); see the next rule.
-(allow network-outbound (remote ip "*:*"))
-
-; DNS: the resolver's socket. Without it no name resolves.
-(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+; Network, by the NETWORK parameter. "open": outbound IP to any host and port, and DNS through the resolver's
+; socket. Any other value, "proxied" included, takes the second branch: outbound TCP only to the loopback
+; address and port of this run's allow-list proxy (PROXY_PORT; "localhost" here means 127.0.0.1 and ::1, the
+; only hosts the profile language takes besides "*"), no UDP, no other loopback port, no DNS socket: the proxy
+; resolves names itself. A missing PROXY_PORT makes sandbox-exec refuse to start. Unix domain sockets stay
+; closed in both modes (no Docker, ssh-agent or gpg-agent socket).
+(if (equal? (param "NETWORK") "open")
+    (allow network-outbound (remote ip "*:*") (literal "/private/var/run/mDNSResponder"))
+    (allow network-outbound (remote tcp (string-append "localhost:" (param "PROXY_PORT")))))
