@@ -11,8 +11,9 @@ import { contains } from '../paths.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../result.ts';
 import { ARCHIVE_DIR, isRunNumber, layoutNameProblem, RECORD_FILE, SUMMARY_FILE } from '../runner/layout.ts';
 import { REPO_ROOT } from '../runner/workdir.ts';
+import { MAX_TIMELINE_BYTES, TIMELINE_FILE, timelineProblem, type Timeline } from '../timeline.ts';
 import { behaviourChecks, configKey, flagsOf, gateReasons, groupBy, outcomeOf, siteData, summarise, type RunEntry, type RunSummary } from './model.ts';
-import { indexPage, MAX_MATRIX_CELLS, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, STYLE, taskPage, type AgentFile, type PageCaps, type ReplayRef } from './render.ts';
+import { briefExcerpt, emptyPage, exampleOf, indexPage, MAX_MATRIX_CELLS, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, SCRIPT, STYLE, taskPage, type AgentFile, type IndexExample, type PageCaps, type ReplayRef, type TimelineView } from './render.ts';
 import { parseViewerPath, replayable, replayLink } from './viewer.ts';
 
 export const MARKER = '.ugas-benchmark-site';
@@ -56,18 +57,23 @@ export const MAX_RUN_ARCHIVE_ENTRIES = 25_000;
 export const MAX_ARCHIVE_NOTES = 20;
 /** Longest archive note, in code points; a longer one (a deep path) is cut with a mark. */
 export const MAX_ARCHIVE_NOTE_CHARS = 400;
+/** Longest reason shown for a timeline that is not valid, in code points. */
+export const MAX_TIMELINE_NOTE_CHARS = 200;
 
 /** Every limit of the builder; tests pass small ones. */
 export interface SiteLimits {
   recordBytes: number; replayBytes: number; collectionEntries: number; skippedShown: number; records: number;
   runArchiveEntries: number; archiveNotes: number; embedFileBytes: number; embedRunBytes: number; embedFiles: number;
   pageScenarios: number; pageChecks: number; pageFailures: number; matrixCells: number;
+  /** Largest timeline.json read (MAX_TIMELINE_BYTES, the most the runner writes); a larger one is not shown. Presentation only. */
+  timelineBytes: number;
 }
 export const LIMITS: SiteLimits = {
   recordBytes: MAX_RECORD_BYTES, replayBytes: MAX_REPLAY_BYTES, collectionEntries: MAX_COLLECTION_ENTRIES, skippedShown: MAX_SKIPPED_SHOWN,
   records: MAX_RECORDS, runArchiveEntries: MAX_RUN_ARCHIVE_ENTRIES, archiveNotes: MAX_ARCHIVE_NOTES,
   embedFileBytes: MAX_EMBED_FILE, embedRunBytes: MAX_EMBED_RUN, embedFiles: MAX_EMBED_FILES,
   pageScenarios: MAX_PAGE_SCENARIOS, pageChecks: MAX_PAGE_CHECKS, pageFailures: MAX_STAGE_FAILURES, matrixCells: MAX_MATRIX_CELLS,
+  timelineBytes: MAX_TIMELINE_BYTES,
 };
 /** Most bytes of a task's task.json or brief.md read; both are short files of this repository. */
 const MAX_TASK_FILE_BYTES = 1 << 20;
@@ -121,7 +127,11 @@ function inspect(path: string): Inspected {
   }
 }
 
-export interface BuildOptions { results: string; out: string; preview: boolean; viewer: string | null; tasksDir?: string; limits?: Partial<SiteLimits>; seams?: PublishSeams }
+export interface BuildOptions {
+  results: string; out: string; preview: boolean; viewer: string | null; tasksDir?: string; limits?: Partial<SiteLimits>; seams?: PublishSeams;
+  /** Build a site that says no result is published yet when the results root holds nothing at all; without it that is refused. */
+  allowEmpty?: boolean;
+}
 
 /** Hex digits of the digest a slug carries; a group of inputs whose short slugs collide all get the whole digest. */
 const SLUG_DIGEST = 8;
@@ -233,6 +243,11 @@ const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 export interface RecordRef { path: string; rel: string; slug: string; sha256: string; replays: number }
 /** One run as kept in memory after its page is written: its bounded summary and where its replay JSON comes from. */
 export interface Loaded { run: RunSummary; record: RecordRef }
+/**
+ * The one run the index shows as an example, chosen while the runs are read: of the runs that can be one
+ * (`exampleOf`), the first by its folder, whatever order they are read in. Only this one is kept.
+ */
+export interface ExamplePick { best: IndexExample | null }
 
 /** The path of scenario `i`'s replay JSON in run `runSlug`: unique by construction, under the run's own directory. */
 function replayPath(runSlug: string, i: number, name: string): string {
@@ -251,6 +266,10 @@ function replayPath(runSlug: string, i: number, name: string): string {
 // | dot names (`.snapshot-*`, scratch)            | runner, agent data  | never read                                    |
 // | `<run>/ugas/` archive                         | agent               | never: listed and embedded up to presentation |
 // |                                               |                     | limits, the rest named in a note on its page  |
+// | `<run>/timeline.json`                         | runner, from the    | never: a missing, unreadable, oversized or    |
+// |                                               | agent's transcript  | invalid one is "no timeline for this run" on  |
+// |                                               |                     | its page with the reason. It holds no result: |
+// |                                               |                     | no outcome, count or number is read from it.  |
 // | `tasks/<id>/task.json`, `brief.md`            | repository          | never: a missing, unreadable or bad file is a |
 // |                                               |                     | page note with the code. They describe a task |
 // |                                               |                     | and hold no result, so no leaderboard entry   |
@@ -435,7 +454,7 @@ export function listArchive(root: string, rel: string, lim: SiteLimits): { entri
  * `files` as its record is read, so that only a RunSummary of each stays in memory. Without `preview`,
  * a record the publishing gate refuses is named and not rendered. Throws a SiteError naming each bad run.
  */
-export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: SkipReport }): Loaded[] {
+export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: SkipReport; allowEmpty?: boolean; example?: ExamplePick }): Loaded[] {
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   const bad: string[] = [];
   const refused: string[] = [];
@@ -479,26 +498,63 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     if (tooBig !== null) { bad.push(tooBig); continue; }
     const archive = listArchive(root, rel, lim);
     const files = agentFiles(root, rel, archive.entries, archive.notes, archive.left, lim);
+    const timeline: TimelineView = { ...readTimeline(root, rel, lim), finals: files.finals };
     const run = summarise(rel, runSlug, r);
     const full: RunEntry = { rel, slug: runSlug, record: r, checks: behaviourChecks(r), outcome: outcomeOf(r), config: configKey(r), flags: flagsOf(r) };
     const caps: PageCaps = { scenarios: lim.pageScenarios, checks: lim.pageChecks, failures: lim.pageFailures };
-    opts.files.set(`runs/${runSlug}.html`, runPage({ preview: opts.preview, depth: 1 }, full, taskSlug(run.task), files.files, files.filesNote, refs, caps), `run ${rel}`);
+    opts.files.set(`runs/${runSlug}.html`, runPage({ preview: opts.preview, depth: 1 }, full, taskSlug(run.task), files.files, files.filesNote, refs, caps, timeline), `run ${rel}`);
+    if (opts.example !== undefined && (opts.example.best === null || compareStrings(rel, opts.example.best.rel) < 0)) opts.example.best = exampleOf(full, files.files) ?? opts.example.best;
     out.push({ run, record: { path, rel: recordRel, slug: runSlug, sha256: sha256(read.bytes), replays } });
   }
   if (bad.length > 0) throw new SiteError(`not valid result records, nothing written:\n${bad.map((b) => `  ${b}`).join('\n')}`);
   if (refused.length > 0) {
     throw new SiteError(`refused to build a publishable site, nothing written; these records cannot be published (use --preview for a marked preview):\n${refused.map((x) => `  ${x}`).join('\n')}`);
   }
-  if (out.length === 0) throw new SiteError(`--results holds no run at <batch>/<task>/<n>/${RECORD_FILE}${skipped.total > 0 ? ` (${skipped.total} entries skipped)` : ''}; nothing written`);
+  // With `allowEmpty` a root without any record gives a site that says so. A record that is there and is
+  // invalid or gated was refused above all the same, and skipped entries are reported as in any build.
+  if (out.length === 0 && opts.allowEmpty !== true) {
+    throw new SiteError(`--results holds no run at <batch>/<task>/<n>/${RECORD_FILE}${skipped.total > 0 ? ` (${skipped.total} entries skipped)` : ''}; nothing written (--allow-empty builds a site that says no result is published yet)`);
+  }
   return out;
 }
 
+/**
+ * A run's `timeline.json`, read for its page only: at most `lim.timelineBytes`, never through a symlink,
+ * and shown only when it is a valid timeline (`timelineProblem`: the schema, with its own bounds, and the
+ * links between events and previews). It never throws and never refuses the build: anything else is a
+ * note. No outcome, count or number of the site is taken from it.
+ */
+export function readTimeline(root: string, rel: string, lim: SiteLimits): { timeline: Timeline | null; note: string | null } {
+  const none = (note: string | null) => ({ timeline: null, note });
+  const path = join(root, rel, TIMELINE_FILE);
+  const k = inspect(path);
+  if (k.kind === 'absent') return none(null);
+  if (k.kind === 'error') return none(`${TIMELINE_FILE} cannot be read (${k.code}).`);
+  if (k.kind !== 'file') return none(`${TIMELINE_FILE} is a ${k.kind === 'symlink' ? 'symlink' : k.kind === 'dir' ? 'directory' : 'special file'}, not shown.`);
+  let read;
+  try { read = readBounded(path, lim.timelineBytes); } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    return none(`${TIMELINE_FILE} cannot be read (${e instanceof SiteError ? e.message : typeof code === 'string' ? code : 'unknown error'}).`);
+  }
+  if (read.size > lim.timelineBytes) return none(`${TIMELINE_FILE} is ${read.size} bytes, more than ${lim.timelineBytes} (limit MAX_TIMELINE_BYTES), not shown.`);
+  let value: unknown;
+  // Any failure to parse (bad UTF-8, bad JSON, nesting too deep for the parser) is the same note.
+  try { value = JSON.parse(STRICT.decode(read.bytes)); } catch { return none(`${TIMELINE_FILE} is not UTF-8 JSON text, not shown.`); }
+  let problem: string | null;
+  try { problem = timelineProblem(value); } catch { problem = 'it could not be checked'; }
+  if (problem !== null) return none(`${TIMELINE_FILE} is not a valid timeline, not shown: ${Array.from(problem).slice(0, MAX_TIMELINE_NOTE_CHARS).join('')}`);
+  return { timeline: value as Timeline, note: null };
+}
+
 /** The archived output of one run, from the listing already taken (no symlink in it is followed), bounded for the page. */
-function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: string[], budgetLeft: number, lim: SiteLimits): { files: AgentFile[]; filesNote: string | null } {
+function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: string[], budgetLeft: number, lim: SiteLimits): { files: AgentFile[]; filesNote: string | null; finals: Map<string, string> } {
   let left = budgetLeft;
   const base = join(root, rel, ARCHIVE_DIR);
   const mine = entries.filter((e) => e.kind !== 'dir');
   const files: AgentFile[] = [];
+  // The digest of each file read whole here, by its path in the work directory: a timeline step that left
+  // the same bytes is marked as the final file. No file is read for this alone.
+  const finals = new Map<string, string>();
   let used = 0;
   for (const e of mine.slice(0, lim.embedFiles)) {
     const name = e.rel;
@@ -513,6 +569,7 @@ function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: 
       let text: string;
       if (size <= room) {
         try { text = STRICT.decode(bytes); } catch { files.push({ rel: name, text: null, note: 'not UTF-8 text, not shown' }); continue; }
+        finals.set(`${ARCHIVE_DIR}/${e.rel}`, sha256(bytes));
       } else text = new TextDecoder('utf-8').decode(bytes); // cut mid-file: a split last character shows as a replacement mark
       used += bytes.length;
       files.push({ rel: name, text, note: size > room ? `truncated: showing ${bytes.length} of ${size} bytes` : null });
@@ -521,11 +578,11 @@ function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: 
     }
   }
   const notes = [...(mine.length > lim.embedFiles ? [`truncated: showing ${lim.embedFiles} of ${mine.length} entries`] : []), ...listNotes];
-  return { files, filesNote: notes.length > 0 ? notes.join('; ') : null };
+  return { files, filesNote: notes.length > 0 ? notes.join('; ') : null, finals };
 }
 
 /** The public brief and title of a task, read from the repository's task folder; never anything else in it. */
-function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title: string | null; brief: string | null; note: string | null } {
+function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title: string | null; brief: string | null; note: string | null; sha?: string } {
   // The folder name is the repository's, so the layout's source-name rule applies, not MAX_NAME_BYTES.
   if (!PLAIN_TASK.test(id) || layoutNameProblem(id) !== null) return { title: null, brief: null, note: 'The task id is not a task folder name.' };
   const dir = join(tasksDir, id);
@@ -551,7 +608,7 @@ function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title:
   try { brief = STRICT.decode(bytes); } catch { return { title, brief: null, note: withTitleNote('brief.md is not UTF-8 text.') }; }
   const sha = createHash('sha256').update(bytes).digest('hex');
   const note = briefSha.size === 0 || (briefSha.size === 1 && briefSha.has(sha)) ? null : 'This brief differs from the one at least one run was given (brief_sha256).';
-  return { title, brief, note: withTitleNote(note) };
+  return { title, brief, note: withTitleNote(note), sha };
 }
 
 /** Whether `e` is a file system error that proves the path absent (`fsFailure`). */
@@ -571,7 +628,7 @@ export function taskSlug(id: string): string {
 }
 
 /** The index, data and task pages, written to `files`; run pages are already there. */
-export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles; matrixCells?: number }): void {
+export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles; matrixCells?: number; example?: IndexExample | null }): void {
   const files = opts.files;
   const runs = loaded.map((l) => l.run);
   const data = siteData(runs, opts.preview);
@@ -579,13 +636,23 @@ export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir:
   const bySlug = new Map(runs.map((r) => [r.slug, r]));
   files.set(MARKER, MARKER_TEXT, 'the marker');
   files.set('style.css', STYLE, 'the style sheet');
+  files.set('site.js', SCRIPT, 'the script');
   files.set('data.json', stableStringify(data), 'the site data');
-  files.set('index.html', indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs, opts.matrixCells ?? MAX_MATRIX_CELLS), 'the index page');
   const byTask = groupBy(runs, (r) => r.task);
+  // The example's brief is shown only when it is the one that run was given: its digest in the record is this file's.
+  const ex = opts.example ?? null;
+  let example: { run: IndexExample; brief: ReturnType<typeof briefExcerpt> | null } | null = null;
+  if (ex !== null && byTask.has(ex.task)) {
+    const given = bySlug.get(ex.slug)?.brief_sha256 ?? null;
+    const info = taskInfo(opts.tasksDir, ex.task, new Set());
+    example = { run: ex, brief: info.brief !== null && given !== null && info.sha === given ? briefExcerpt(info.brief) : null };
+  }
+  files.set('index.html', runs.length === 0 ? emptyPage({ preview: opts.preview, depth: 0 }) : indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs, opts.matrixCells ?? MAX_MATRIX_CELLS, example), 'the index page');
+  const labels = new Map(data.leaderboard.map((c) => [c.config_id, c.config]));
   for (const task of data.tasks) {
     const shas = new Set(byTask.get(task)!.flatMap((r) => (r.brief_sha256 ? [r.brief_sha256] : [])));
     const info = taskInfo(opts.tasksDir, task, shas);
-    files.set(`tasks/${taskSlugs.get(task)}.html`, taskPage({ preview: opts.preview, depth: 1 }, task, info.title, info.brief, info.note), `task ${task}`);
+    files.set(`tasks/${taskSlugs.get(task)}.html`, taskPage({ preview: opts.preview, depth: 1 }, task, info.title, info.brief, info.note, [...byTask.get(task)!].sort((a, b) => compareStrings(labels.get(a.config_id) ?? a.config, labels.get(b.config_id) ?? b.config) || compareStrings(a.rel, b.rel)), labels), `task ${task}`);
   }
 }
 
@@ -789,8 +856,9 @@ function build(opts: BuildOptions): string[] {
   let runs = 0;
   const skipped = new SkipReport(lim.skippedShown);
   const staged = stage(out, (files) => {
-    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped });
-    renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells });
+    const example: ExamplePick = { best: null };
+    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped, allowEmpty: opts.allowEmpty, example });
+    renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells, example: example.best });
     writeReplays(files, loaded.map((l) => l.record), lim);
     runs = loaded.length;
   });

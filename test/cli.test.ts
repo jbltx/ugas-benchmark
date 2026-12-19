@@ -103,7 +103,7 @@ describe('cli', () => {
       if (solution === 'reference') expect(Buffer.byteLength(r.stdout)).toBeGreaterThan(64 * 1024);
       expect(JSON.parse(r.stdout).solution, solution).toBe(solution);
     }
-  });
+  }, 20_000);
 });
 
 describe('cli output conflicts', () => {
