@@ -574,7 +574,7 @@ export function sandboxRecord(s: SandboxSetup | null, probes: SandboxProbe[]): S
     backend: s === null ? null : BACKEND,
     profile_sha256: s === null ? null : s.profileSha256,
     os_version: osVersion(),
-    network: 'open',
+    network: { mode: 'open', allow_list_sha256: null, contacted: null },
     probes: Object.fromEntries(probes.map((p) => [p.name, p.ok])),
     unsandboxed: s === null,
   };

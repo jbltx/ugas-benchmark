@@ -195,7 +195,7 @@ describe('the sandbox record', () => {
   it('holds no path, validates, and counts unsandboxed runs in the summary', () => {
     const s = stubSetup();
     const rec = sandboxRecord(s, [{ name: 'sandbox denies reading the checkout', ok: true, detail: 'denied' }]);
-    expect(rec).toMatchObject({ backend: 'macos-sandbox-exec', profile_sha256: profileSha256(), network: 'open', probes: { 'sandbox denies reading the checkout': true }, unsandboxed: false });
+    expect(rec).toMatchObject({ backend: 'macos-sandbox-exec', profile_sha256: profileSha256(), network: { mode: 'open', allow_list_sha256: null, contacted: null }, probes: { 'sandbox denies reading the checkout': true }, unsandboxed: false });
     const text = JSON.stringify(rec);
     for (const p of [s.envDir, s.claudeBin, s.pythonBase, REPO_ROOT]) expect(text).not.toContain(p);
     const none = sandboxRecord(null, []);

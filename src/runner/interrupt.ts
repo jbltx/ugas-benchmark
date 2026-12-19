@@ -54,6 +54,28 @@ export function trackedGroups(): number[] {
   return [...groups];
 }
 
+/**
+ * Resources the runner opened that a signal must release (a proxy's listening sockets, its tunnels and
+ * timers): each is registered the moment it exists, with a synchronous closer that never throws, and
+ * unregistered by the function returned here once its owner released it on its own path.
+ */
+const closers = new Set<() => void>();
+
+export function trackCloser(close: () => void): () => void {
+  closers.add(close);
+  return () => { closers.delete(close); };
+}
+
+/** How many closers are registered now (tests). */
+export function trackedClosers(): number {
+  return closers.size;
+}
+
+/** Runs and forgets every registered closer, in registration order. Called on interrupt and on the CLI's single exit path. */
+export function releaseAll(): void {
+  for (const c of [...closers]) { closers.delete(c); c(); }
+}
+
 /** Signal every tracked group. Only "no such process" is ignored: the group is already gone. */
 function signalGroups(signal: NodeJS.Signals): void {
   for (const pid of groups) {
@@ -144,9 +166,11 @@ function begin(next: Interruption): void {
   const options = installed ?? DEFAULT_INTERRUPT_OPTIONS;
   if (current !== null) {
     signalGroups('SIGKILL');
+    releaseAll();
     process.exit(exitStatus(current));
   }
   current = next;
+  releaseAll();
   // Now, not at the end of a path that may never be reached: if the last pending callback is the one
   // that threw, Node exits on its own as soon as the groups are stopped, with this status.
   process.exitCode = exitStatus(next);

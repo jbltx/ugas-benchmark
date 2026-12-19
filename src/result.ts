@@ -83,14 +83,24 @@ export type PythonRecord = PythonInfo & { matches_after_run: boolean | null };
 /**
  * `run.sandbox`: the operating system sandbox the agent ran in. `backend` is `macos-sandbox-exec` or null
  * for a run started with `--unsandboxed`; `profile_sha256` the profile file with LF line endings;
- * `network` is `open` until the allow-list proxy lands; `probes` the preflight probes of the same
+ * `network` the network mode (see `NetworkRecord`); `probes` the preflight probes of the same
  * invocation by name, true when passed. No path.
  */
+/** One host the run's proxy was asked for: the name (or `<ip literal>`, `<invalid>`, `<other>`), the port, the verdict, and totals. */
+export interface NetworkContact { host: string; port: number | null; verdict: 'allowed' | 'refused'; count: number; bytes_up: number; bytes_down: number }
+
+/**
+ * `run.sandbox.network`: `mode` is `proxied` (the profile lets the agent reach only the run's own allow-list
+ * proxy) or `open` (any host, and always for `--unsandboxed`); `allow_list_sha256` the allow list file with LF
+ * line endings, null when open; `contacted` what the run's proxy was asked for, sorted, null when open.
+ */
+export interface NetworkRecord { mode: 'proxied' | 'open'; allow_list_sha256: string | null; contacted: NetworkContact[] | null }
+
 export interface SandboxRecord {
   backend: 'macos-sandbox-exec' | null;
   profile_sha256: string | null;
   os_version: string;
-  network: 'open';
+  network: NetworkRecord;
   probes: Record<string, boolean>;
   unsandboxed: boolean;
 }
