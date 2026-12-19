@@ -1,5 +1,5 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -163,12 +163,17 @@ describe('input', () => {
 describe('determinism', () => {
   it('gives byte-identical output for the same records from two places, with no local path or name', () => {
     const recs = [good(), failed(good()), unsupported(good('fake-b'))];
-    const a = build(results(recs), { viewer: 'viewer/' });
+    const resA = results(recs);
+    const a = build(resA, { viewer: 'viewer/' });
     const b = build(results(recs), { viewer: 'viewer/' });
     expect(files(a)).toEqual(files(b));
     for (const f of files(a)) expect(readFileSync(join(b, f)).equals(readFileSync(join(a, f))), f).toBe(true);
     const text = allText(a);
-    for (const s of [homedir(), userInfo().username, tmp('x'), REPO_ROOT]) expect(text).not.toContain(s);
+    // Assert on absolute paths only: a bare user name such as "runner" is an ordinary word in the pages.
+    const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+    const paths = [homedir(), tmpdir(), process.cwd(), REPO_ROOT, resA, a].flatMap((p) => [p, real(p)]);
+    const name = userInfo().username;
+    for (const s of new Set([...paths, `/Users/${name}/`, `/home/${name}/`])) expect(text).not.toContain(s);
   });
 });
 
