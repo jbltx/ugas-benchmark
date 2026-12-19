@@ -148,6 +148,23 @@ describe('bench cli', () => {
     expect(JSON.parse(readFileSync(join(out, 'missing', 'summary.json'), 'utf8')).rows[0].unsandboxed).toBe(1);
   });
 
+  it('records a stop at the cost cap as exit budget, graded on what the agent left, and exits 0', () => {
+    // A stub agent: writes a file, then reports the documented subtype of a stop at --max-budget-usd and exits 1.
+    const lines = [{ type: 'system', subtype: 'init', model: 'stub' }, { type: 'result', subtype: 'error_max_budget_usd', is_error: true, total_cost_usd: 1.02, num_turns: 3 }].map((l) => JSON.stringify(l)).join('\n');
+    const bin = stubExecutable(`const fs = require('node:fs'); if (process.argv[2] === '--version') { console.log('9.9.9'); process.exit(0); } fs.writeFileSync('argv.json', JSON.stringify(process.argv.slice(2))); fs.mkdirSync('ugas/p/entities', { recursive: true }); fs.writeFileSync('ugas/p/entities/a.yaml', 'Name: A\\n'); process.stdout.write(${JSON.stringify(lines)} + '\\n'); process.exit(1);`);
+    const out = tmp();
+    const r = bench(['run', '--driver', 'claude-code', '--max-cost-usd', '1', '--model', 'm', '--task', 'fireball', '--skills-dir', fakeSkills(), '--protect', tmp(), '--claude-bin', bin,
+      '--run-id', 'capped', '--runs-dir', tmp(), '--out', out, '--allow-model-runs', '--unlocked-skills', '--unsandboxed', '--keep-workdirs'], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('fireball m #1: FAIL (exit budget)');
+    const record = JSON.parse(readFileSync(join(out, 'capped', 'fireball', '1', 'record.json'), 'utf8'));
+    expect(validateResult(record)).toBe(true);
+    expect(record.run).toMatchObject({ exit: 'budget', max_cost_usd: 1, cost_usd: 1.02 });
+    expect(record.run.error).toContain('stopped at the cost cap of 1 USD');
+    // Graded on what it left: the files stage read the agent's output instead of stopping at a runner error.
+    expect(record.grade.stages.files.failures.join('\n')).not.toContain('runner error');
+  }, 30_000);
+
   it('refuses a run id the results layout reserves or cannot hold, naming it, and writes nothing', () => {
     for (const id of ['.hidden', 'ugas', 'record.json', 'summary.json', 'a/b', 'x'.repeat(256)]) {
       const out = tmp();
