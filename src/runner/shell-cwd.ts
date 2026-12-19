@@ -19,7 +19,7 @@ const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'u
 /**
  * The command's segments when it is plain: no `||`, `&` other than in `&&` or a redirection, `(`, `)`, `{`, `}`, backtick, `$(`, `<<`,
  * comment, newline or control keyword outside quotes. A segment may be a pipeline (`|`, `|&`); it is marked `piped`.
- * `>|` is a redirection, not a pipe. `null` when it is not plain.
+ * `>|` is read as a pipe too (the conservative reading). `null` when it is not plain.
  */
 function plainSegments(command: string): { text: string; piped: boolean }[] | null {
   const out: { text: string; piped: boolean }[] = [];
@@ -43,7 +43,6 @@ function plainSegments(command: string): { text: string; piped: boolean }[] | nu
     if (c === '&' && next === '&') { end(); i++; continue; }
     if (c === '&' && (next === '>' || buf.endsWith('>') || buf.endsWith('<'))) { buf += c; continue; } // a redirection: `2>&1`, `&>f`
     if (c === ';') { end(); continue; }
-    if (c === '|' && buf.endsWith('>')) { buf += c; continue; } // `>|`, a clobbering redirection
     if (c === '|' && next !== '|') { // a pipe, `|` or `|&`: the segment is a pipeline
       members.push(buf.slice(memberStart));
       buf += '| ';
@@ -98,18 +97,26 @@ export function fromCwd(p: string, cwd: string | null, workdir: string | null): 
 
 /**
  * The paths `guess` finds in `command`, each relative one read from the directory the shell is in at that
- * point, and the directory the shell is left in.
+ * point, and the directory the shell is left in. Where that directory is uncertain (unknown, or a command
+ * with other shell syntax that mentions `cd`), a relative path is given in both readings: against the work
+ * directory (the old reading) and against the last known directory, so it is outside the run if either is.
  */
 export function walkCommand(command: string, cwd: string | null, workdir: string | null, guess: (segment: string) => string[]): { paths: string[]; cwd: string | null } {
+  const both = (x: string, last: string | null): string[] => {
+    const a = fromCwd(x, null, workdir);
+    const b = fromCwd(x, last, workdir);
+    return a === b ? [a] : [a, b];
+  };
   const segments = plainSegments(command);
   if (segments === null) {
-    const paths = guess(command).map((x) => fromCwd(x, cwd, workdir));
-    return { paths, cwd: mentionsCd(command) ? null : cwd };
+    if (!mentionsCd(command)) return { paths: guess(command).map((x) => fromCwd(x, cwd, workdir)), cwd };
+    return { paths: guess(command).flatMap((x) => both(x, cwd)), cwd: null };
   }
   let cur = cwd;
+  let last = cwd; // the last known directory, kept while `cur` is unknown
   const paths: string[] = [];
   for (const { text: s, piped } of segments) {
-    for (const x of guess(s)) paths.push(fromCwd(x, cur, workdir));
+    for (const x of guess(s)) paths.push(...(cur === null ? both(x, last) : [fromCwd(x, cur, workdir)]));
     if (piped) {
       // `cd a && x | y` parses as `cd a && (x | y)`: the `cd` runs in the shell itself, the pipe cannot undo it.
       // A `cd` inside a pipeline runs in a subshell in bash, but zsh runs the last member in the shell itself
@@ -119,6 +126,7 @@ export function walkCommand(command: string, cwd: string | null, workdir: string
     }
     const target = cdTarget(s, cur);
     if (target !== undefined) cur = target;
+    if (cur !== null) last = cur;
   }
   return { paths, cwd: cur };
 }
