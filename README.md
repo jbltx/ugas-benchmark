@@ -88,6 +88,8 @@ pnpm bench preflight [--skills-dir <dir>] [--runs-dir <dir>] [--protect <dir>...
 pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...]
 pnpm bench run --driver claude-code --model <id> [--effort <level>] [--repeat <n>] \
   [--task <id>...] --skills-dir <dir> [--unlocked-skills] [--unsandboxed | --network proxied|open] --protect <spec-checkout> --max-cost-usd <amount> --allow-model-runs
+pnpm bench:timeline (--results <dir> | <run-dir>...) [--force]   # timeline.json of runs that kept a transcript
+pnpm bench:site --results <dir> --out <dir> [--preview] [--viewer <path>] [--allow-empty]
 ```
 
 Add `--dry-run` to `bench run` to print the planned matrix and the number of agent runs without starting any; for a model run it also prints the cost cap and the plan's budget, the cap times the number of agent runs, as "budget N USD in total"; a run can pass its cap by its last request, so this is not a ceiling on the charge.
@@ -95,7 +97,7 @@ Other options: `--runs-dir`, `--out`, `--run-id`, `--timeout-min`, `--protect <d
 
 Model runs (`bench run --driver claude-code`) and `pnpm bench:python-env` run only on macOS and Linux and refuse elsewhere with exit 2 before starting or writing anything. On Linux there is no sandbox back end yet, so a model run there also needs `--unsandboxed` (see [Sandbox](#sandbox)); `pnpm grade`, the fake driver and `pnpm bench:skills` hold nothing platform bound.
 
-`bench run` writes `<out>/<run-id>/<task-id>/<n>/` with `record.json`, a copy of the agent's `ugas/` output and the transcript if any.
+`bench run` writes `<out>/<run-id>/<task-id>/<n>/` with `record.json`, a copy of the agent's `ugas/` output, the transcript if any and, made from it, `timeline.json` (see [Run timeline](#run-timeline)).
 It also writes `<out>/<run-id>/summary.json` with runs, passes, contamination counts (contaminated, clean, unknown), mean tokens, cost and wall time, and the `python_changed`, `skills_off_lock`, `unsandboxed` and `network_refused` counts and the `refused_hosts` list per task and requested model.
 `<out>` defaults to `results/`, which git ignores.
 The batch directory `<out>/<run-id>/` is reserved by an exclusive create before any agent starts, so two runners never share one.
@@ -339,7 +341,9 @@ The page steps through `trace`, the spec's run trace format.
 ## Results site
 
 `pnpm bench:site` builds a static site from result records: a leaderboard, a task by model matrix, provenance, one page per run, one page per task and `data.json` with the numbers the pages show.
-It is plain HTML and one CSS file, with relative links only, so it opens from any sub-path or from `file://` and makes no external request.
+It is plain HTML, one CSS file and one script, with relative links only, so it opens from any sub-path or from `file://` and makes no external request. It uses system fonts and loads none.
+Every page reads whole with JavaScript off: all tables, charts and file texts are in the HTML, the charts as SVG drawn at build time. The script (`src/site/assets/site.js`) only adds a playhead with a readout on each scenario chart and a pane beside a run's steps that shows the file each write left.
+Every page carries a content security policy that allows only the site's own style sheet, script and images, and no page holds an inline style or script, so nothing a run wrote can become a style or code even if an escape were missed. The only absolute links are the repository and the UGAS site, on the index.
 Only records committed under `published/` are deployed; see Publishing the results page below.
 
 ```sh
@@ -363,9 +367,12 @@ The publishing gate is enforced in code: without `--preview` the build refuses, 
 With `--preview` it builds anyway, and every page title, page banner and table caption says "Preview. Not a benchmark result."
 
 The pass rate is passed over passed plus failed. `unsupported` runs and runner failures have their own columns and are left out; the rate is always shown with its denominator. The rule lives in `passRate` in `src/site/model.ts`.
+A runner failure keeps both facts apart: what the grader found in the files, and that the run does not count. The run page answers them as two questions, with each reason the run does not count in fixed words (`runnerFailureReasons` in `src/runner/run.ts`); the leaderboard, the matrix and `data.json` (`graded`, `runner_failure_graded`) show the grader's finding beside the runner failure. It never enters the pass rate.
 
-Task pages show the public `brief.md` and title only, never scenarios, expected values or reference solutions.
-Run pages show each check's observed and expected values from the record, and the files the agent wrote.
+With `--allow-empty`, a results root that holds no record at all builds a site that says no result is published yet; without it that is refused. A record that is there and is invalid or gated is refused all the same.
+
+Task pages show the public `brief.md`, the title and the task's runs, never scenarios, expected values or reference solutions.
+Run pages show the stages, the agent's steps (see [Run timeline](#run-timeline)), one chart per scenario (see [Behaviour charts](#behaviour-charts)), each check's observed and expected values from the record, and the files the agent wrote, YAML with light colouring.
 
 `--out` must be a new or empty directory, or one this builder wrote before (it holds `.ugas-benchmark-site`); the new site is built in a sibling directory `.bench-site-new-<tag>`, each page written as it is rendered, and moved into place by rename.
 Only a bounded summary of each run stays in memory (record text in it is cut at 300 characters with its digest).
@@ -375,10 +382,23 @@ The same records always give the same bytes.
 
 `--viewer <path>` names a relative path where the ugas-js replay viewer will be served beside the site. With it, each scenario's whole grade result is written under `replays/` and each run page links `<path>/index.html?replay=1&result=<url>`; without it the page says "Replay: not available yet". No viewer is built or copied.
 
+### Run timeline
+
+A run's transcript is never published. When a run ends, the runner derives `timeline.json` beside `record.json` from it: format `ugas-benchmark/timeline@1`, schema `schemas/timeline.schema.json`, code in `src/timeline.ts`. `pnpm bench:timeline` does the same for run directories that already hold a `transcript.jsonl`; it keeps an existing `timeline.json` unless `--force`.
+It holds, in order: each model response (its number, time offset, the context tokens it was given, whether it thought, and how many characters of text it wrote), each tool call (tool name, kind, the path it names when that path is inside the work directory, a short detail such as the command, whether it worked, failed or was denied, and how long it took), and the end. For each `Write` and `Edit` it keeps the file as it stood after that step, replaying edits on what the transcript shows.
+It does not hold tool output, the model's text or thinking, the prompt, absolute times, or anything of the session's first message. Paths are relative to the work directory; a path outside it is only counted as outside. In free text the work directory becomes `<workdir>` and any other absolute path `<path>`. A string that looks like a credential, or that holds the value of an environment variable named like a key, token, secret or password, is dropped whole and counted. A timeline that would still hold the work directory, the checkout or the home directory is not written.
+Its bounds are constants in `src/timeline.ts`: a transcript of at most 64 MiB is read, at most 1,000 events and 64 file previews are kept, 8 KiB a preview and 256 KiB of previews in all, 240 characters a detail or path, and 2 MiB for the file. What a bound cuts is counted in the file's `cut` field and said on the run page.
+The timeline belongs to the `run` side: it never enters `grade`, the contamination verdict, the publishing gate, the exit status or any number of the site. A run without one, or whose `timeline.json` is missing, a symlink, larger than 2 MiB or not valid against the schema, shows "No timeline for this run" with the reason; the build goes on and `index.html` and `data.json` are byte for byte the same.
+
+### Behaviour charts
+
+Each scenario of a run is drawn from the record's own `states`, `events` and replayed scenario, with no runtime in the page: attribute values as step lines over the scenario's time, with the value each check expects (a circle for a check that passed, a cross for one that failed), each effect, ability and tag as a bar while it is held, effect executions as ticks, the scenario's own steps above, and the checks at their times below. The same values are in a table under the chart, and the checks table follows. A scenario that places two or more controllers also gets a small top-down map of where they stand.
+The charts are presentation only and bounded by constants in `src/site/behaviour.ts`: 6 controllers, 6 attributes and 10 effects, abilities or tags a controller, 400 changes a line, 300 bars or ticks a lane, 60 steps and 60 checks placed, 80 rows of values, the first 20,000 state frames, and the first 40 scenarios of a page (`MAX_PAGE_CHARTS`). Whatever a bound leaves out is said under the chart; the checks table still lists every check up to its own cap.
+
 ### Publishing the results page
 
-Commit the chosen records under `published/`, in the results root layout: each run's `record.json` and `ugas/` folder, no transcripts (see `published/README.md`).
-On every push to `main`, the `pages` workflow builds with `pnpm bench:site --results published`, never `--preview`, so the publishing gate applies: a refused record fails the job and nothing is deployed. While `published/` holds no record, it deploys the placeholder page in `site-placeholder/` instead; the choice is made before the build, so a failed or refused build never falls back to it. When the deployed site matches `gh-pages` it makes no commit.
+Commit the chosen records under `published/`, in the results root layout: each run's `record.json`, `ugas/` folder and `timeline.json`, no transcripts (see `published/README.md`).
+On every push to `main`, the `pages` workflow builds with `pnpm bench:site --results published --allow-empty`, never `--preview`, so the publishing gate applies: a refused record fails the job and nothing is deployed. While `published/` holds no record, that same build writes the site that says no result is published yet; a failed or refused build never falls back to it. When the deployed site matches `gh-pages` it makes no commit.
 The built site replaces the content of the `gh-pages` branch, with a `.nojekyll` file. Nothing is deployed from pull requests.
 Enabling GitHub Pages is a one-time repository setting, with the `gh-pages` branch as source.
 
