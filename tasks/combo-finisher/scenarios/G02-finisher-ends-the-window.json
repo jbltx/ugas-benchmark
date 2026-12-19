@@ -69,6 +69,9 @@
       "after": "open",
       "current": {
         "Health": 90
+      },
+      "base": {
+        "Health": 90
       }
     },
     {
@@ -81,7 +84,9 @@
       "controller": "fighter",
       "after": "finish",
       "current": {
-        "Energy": 20
+        "Energy": 20,
+        "MaxHealth": 100,
+        "MaxEnergy": 100
       },
       "tags": {
         "State.ComboWindow": 0,
@@ -93,6 +98,9 @@
       "controller": "dummy",
       "after": "finish",
       "current": {
+        "Health": 50
+      },
+      "base": {
         "Health": 50
       }
     }
