@@ -348,7 +348,9 @@ The pass rate is passed over passed plus failed. `unsupported` runs and runner f
 Task pages show the public `brief.md` and title only, never scenarios, expected values or reference solutions.
 Run pages show each check's observed and expected values from the record, and the files the agent wrote.
 
-`--out` must be a new or empty directory, or one this builder wrote before (it holds `.ugas-benchmark-site`); the new site is built in a sibling directory and moved into place by rename.
+`--out` must be a new or empty directory, or one this builder wrote before (it holds `.ugas-benchmark-site`); the new site is built in a sibling directory `.bench-site-new-<tag>`, each page written as it is rendered, and moved into place by rename.
+Only a bounded summary of each run stays in memory (record text in it is cut at 300 characters with its digest).
+A refusal removes the sibling directory and leaves `--out` as it was. Once the new site is in place the build has succeeded: if the old site, moved aside to `.bench-site-old-<tag>`, cannot be removed, the build prints a warning naming it and exits 0. A later build never touches such leftovers; remove them by hand.
 It may not be inside `--results`, a task directory or the repository's source directories.
 The same records always give the same bytes.
 

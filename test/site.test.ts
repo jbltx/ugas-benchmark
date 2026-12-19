@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,8 +8,8 @@ import { stableStringify, validateResult, type ResultRecord } from '../src/resul
 import { FakeDriver } from '../src/runner/fake.ts';
 import { runOne } from '../src/runner/run.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
-import { boundedName, buildSite, checkOut, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, publish, SiteError, SiteFiles, slug, slugs, taskSlug, type SiteLimits } from '../src/site/build.ts';
-import { outcomeOf, passRate, PASS_RATE_RULE } from '../src/site/model.ts';
+import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, slug, slugs, stage, taskSlug, type SiteLimits } from '../src/site/build.ts';
+import { MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, summarise, type RunSummary } from '../src/site/model.ts';
 import { PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks } from '../src/task.ts';
@@ -432,7 +432,7 @@ describe('output names', () => {
   });
 
   it('refuses a second file at the same path, or at a case-only variant, naming both sources', () => {
-    const f = new SiteFiles();
+    const f = new SiteFiles(tmp('ugas-site-files-'));
     f.set('runs/x.html', '1', 'run a');
     expect(() => f.set('runs/x.html', '2', 'run b')).toThrow(/run b and run a would both write runs\/x\.html/);
     expect(() => f.claim('runs/X.html', 'run c')).toThrow(/run c and run a would both write runs\/x\.html and runs\/X\.html/);
@@ -497,7 +497,7 @@ describe('name bounds', () => {
   });
 
   it('refuses, as an internal error, a path with a name over the bound', () => {
-    const f = new SiteFiles();
+    const f = new SiteFiles(tmp('ugas-site-files-'));
     expect(() => f.set(`runs/${'é'.repeat(MAX_NAME_BYTES / 2 + 1)}`, '1', 'run a')).toThrow(/internal error: run a .*MAX_NAME_BYTES/);
     expect(() => f.claim(`${'b'.repeat(MAX_NAME_BYTES + 1)}/x.json`, 'run b')).toThrow(/internal error/);
     f.set(`runs/${'é'.repeat(MAX_NAME_BYTES / 2)}`, '1', 'run c');
@@ -515,10 +515,8 @@ describe('name bounds', () => {
   it('a write failure ends as one refusal naming the path and code, leaving the old site and nothing else', () => {
     const out = build(results([good()]));
     const before = snapshot(out);
-    const state = checkOut(out, tmp('ugas-site-elsewhere-'), TASKS);
-    expect(state.kind).toBe('ours');
     let err: unknown;
-    try { publish(out, state, new Map([['a', 'file'], ['a/b', 'under a file']])); } catch (e) { err = e; }
+    try { stage(out, (f) => { f.set('a', 'file', 'one'); f.set('a/b', 'under a file', 'two'); }); } catch (e) { err = e; }
     expect(err).toBeInstanceOf(SiteError);
     expect((err as Error).message).toMatch(/cannot write .*a\/b \((ENOTDIR|EEXIST)\)/);
     expect(snapshot(out)).toEqual(before);
@@ -529,6 +527,85 @@ describe('name bounds', () => {
     const root = tmp('ugas-site-out-');
     const out = join(root, ...Array.from({ length: 60 }, () => 'd'.repeat(100)));
     expect(() => build(results([good()]), { out })).toThrow(SiteError);
+    expect(readdirSync(root)).toEqual([]);
+  });
+});
+
+describe('memory per run', () => {
+  /** Every value reachable from `v`, objects included. */
+  const reachable = (v: unknown, seen = new Set<unknown>()): Set<unknown> => {
+    if (v !== null && typeof v === 'object' && !seen.has(v)) { seen.add(v); for (const x of Object.values(v)) reachable(x, seen); }
+    return seen;
+  };
+  const huge = (longTask = true) => {
+    const r = good();
+    r.grade.scenarios[0].checks[0].observed = 'o'.repeat(4 << 20);
+    r.grade.scenarios[0].checks[0].expected = { e: 'e'.repeat(1 << 20) };
+    if (longTask) r.task = `t${'k'.repeat(1 << 20)}`;
+    r.run.model = 'fake-m'.repeat(1 << 18);
+    r.run.sandbox!.network.contacted = Array.from({ length: 2000 }, (_, i) => ({ host: `h${i}.example.org`, port: 443, verdict: 'refused' as const, count: 1, bytes_up: 0, bytes_down: 0 }));
+    return r;
+  };
+  const SUMMARY_BOUND = 32 * 1024;
+
+  it('keeps a summary of bounded size whatever the record holds, with no reference into its checks', () => {
+    const r = huge();
+    const s: RunSummary = summarise('b/x/1', 'x-00000000', r);
+    expect(Buffer.byteLength(JSON.stringify(s))).toBeLessThan(SUMMARY_BOUND);
+    const mine = reachable(s);
+    for (const o of reachable(r)) if (typeof o === 'object') expect(mine.has(o)).toBe(false);
+    for (const v of [s.task, s.config, ...s.flags, ...s.provenance]) expect([...v].length).toBeLessThan(MAX_SUMMARY_TEXT + 200);
+    expect(Object.keys(s).sort()).toEqual(['brief_sha256', 'checks', 'config', 'cost_usd', 'flags', 'outcome', 'provenance', 'rel', 'scenarios', 'slug', 'task', 'token_breakdown', 'tokens', 'wall_time_s']);
+    expect(summarise('b/x/1', 'x', { ...r, task: `${r.task}2` }).task).not.toBe(s.task);
+  });
+
+  it('keeps only the summary and where the record is after each page is written', () => {
+    const res = results([huge(false)]);
+    const loaded = loadRuns(res, { preview: true, viewer: 'viewer/', files: new SiteFiles(tmp('ugas-site-files-')) });
+    expect(loaded).toHaveLength(1);
+    expect(Object.keys(loaded[0]).sort()).toEqual(['record', 'run']);
+    expect(Object.keys(loaded[0].record).sort()).toEqual(['path', 'rel', 'replays', 'sha256', 'slug']);
+    expect(Buffer.byteLength(JSON.stringify(loaded[0]))).toBeLessThan(SUMMARY_BOUND);
+  });
+});
+
+describe('publication phases', () => {
+  const siblings = (out: string) => readdirSync(join(out, '..')).filter((n) => n.startsWith('.bench-site-'));
+
+  it('a backup that cannot be removed after the swap is a warning: the new site is published whole', () => {
+    const out = build(results([good('fake-old')]));
+    writeFileSync(join(out, 'stale.html'), 'old');
+    chmodSync(join(out, 'runs'), 0o555);
+    const removeBackup = () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); };
+    let leftover = '';
+    try {
+      const lines = buildSite({ results: results([good('fake-new')]), out, preview: false, viewer: null, seams: { removeBackup } });
+      expect(lines[0]).toMatch(/^published the site: \d+ files for 1 runs$/);
+      const left = siblings(out);
+      expect(left).toHaveLength(1);
+      expect(left[0]).toMatch(/^\.bench-site-old-[0-9a-f]+$/);
+      leftover = join(out, '..', left[0]);
+      expect(lines.slice(1)).toEqual([expect.stringContaining(`${leftover} was left in place (cannot be removed: EACCES); it can be removed by hand`)]);
+      expect(lines[1]).toMatch(/^warning: the site was published/);
+      expect(existsSync(join(out, 'stale.html'))).toBe(false);
+      const text = allText(out);
+      expect(text).toContain('fake-new');
+      expect(text).not.toContain('fake-old');
+      expect(existsSync(join(out, MARKER))).toBe(true);
+      // A later build is not confused by the leftover and leaves it alone.
+      buildSite({ results: results([good('fake-third')]), out, preview: false, viewer: null });
+      expect(readFileSync(join(out, 'index.html'), 'utf8')).toContain('fake-third');
+      expect(siblings(out)).toEqual([left[0]]);
+      expect(readFileSync(join(leftover, 'stale.html'), 'utf8')).toBe('old');
+    } finally {
+      if (leftover) chmodSync(join(leftover, 'runs'), 0o755);
+    }
+  });
+
+  it('a refusal while staging leaves no parent directory it made', () => {
+    const root = tmp('ugas-site-out-');
+    const out = join(root, 'a', 'b', 'site');
+    expect(() => stage(out, () => { throw new SiteError('stop'); })).toThrow('stop');
     expect(readdirSync(root)).toEqual([]);
   });
 });

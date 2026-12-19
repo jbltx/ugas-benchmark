@@ -1,5 +1,5 @@
 // pnpm bench:site --results <dir> --out <dir> [--preview] [--viewer <relative path>]
-// Exit status: 0 when the site was written, 2 on a usage error or a refusal (nothing written), 1 on an unexpected error.
+// Exit status: 0 when the site was published (a cleanup warning after that goes to stderr), 2 on a usage error or a refusal (nothing written), 1 on an unexpected error.
 import { buildSite, SiteError } from './build.ts';
 import { parseViewerPath } from './viewer.ts';
 
@@ -25,7 +25,7 @@ function parse(argv: string[]): { results: string; out: string; preview: boolean
 
 let status = 0;
 try {
-  for (const line of buildSite(parse(process.argv.slice(2)))) console.log(line);
+  for (const line of buildSite(parse(process.argv.slice(2)))) (line.startsWith('warning:') ? console.error : console.log)(line);
 } catch (e) {
   const known = e instanceof SiteError || (e instanceof Error && e.message.startsWith('--viewer'));
   console.error(`bench:site: ${e instanceof Error ? e.message : String(e)}`);

@@ -1,6 +1,6 @@
-// Build the static results site from result records. Everything is read and checked first; a refusal
-// writes nothing. The site is rendered in memory, written into a fresh sibling directory and moved
-// into place by rename.
+// Build the static results site from result records. Each record is checked and its page written at
+// once into a fresh sibling directory of --out, which is moved into place by rename. A refusal removes
+// that directory and leaves --out as it was. Only a bounded summary of each run stays in memory.
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -10,7 +10,7 @@ import { canonical } from '../outputs.ts';
 import { contains } from '../paths.ts';
 import { stableStringify, validateResult, type ResultRecord } from '../result.ts';
 import { REPO_ROOT } from '../runner/workdir.ts';
-import { behaviourChecks, configKey, flagsOf, gateReasons, outcomeOf, siteData, type RunEntry } from './model.ts';
+import { behaviourChecks, configKey, flagsOf, gateReasons, outcomeOf, siteData, summarise, type RunEntry, type RunSummary } from './model.ts';
 import { indexPage, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, STYLE, taskPage, type AgentFile, type PageCaps, type ReplayRef } from './render.ts';
 import { parseViewerPath, replayable, replayLink } from './viewer.ts';
 
@@ -38,7 +38,7 @@ export const MAX_REPLAY_BYTES = 64 * 1024 * 1024;
 export const MAX_COLLECTION_ENTRIES = 200_000;
 /** Deepest directory level searched for records: a batch nests runs as `<batch>/<task>/<n>/`. */
 export const MAX_COLLECTION_DEPTH = 16;
-/** Most records in one site. Each one's summary and run page stay in memory until the site is written. */
+/** Most records in one site. Each one's bounded summary (RunSummary) stays in memory until the site is written. */
 export const MAX_RECORDS = 5_000;
 /** Most entries listed in one run's archive (`<run>/ugas/`). The runner archives at most 10,000 entries a run. */
 export const MAX_RUN_ARCHIVE_ENTRIES = 20_000;
@@ -66,7 +66,10 @@ export const TRACKED_DIRS = ['.changeset', '.github', 'python', 'sandbox', 'sche
 
 export class SiteError extends Error {}
 
-export interface BuildOptions { results: string; out: string; preview: boolean; viewer: string | null; tasksDir?: string; limits?: Partial<SiteLimits> }
+/** Test seams: the removal of the old site after publication. */
+export interface PublishSeams { removeBackup?: (path: string) => void }
+
+export interface BuildOptions { results: string; out: string; preview: boolean; viewer: string | null; tasksDir?: string; limits?: Partial<SiteLimits>; seams?: PublishSeams }
 
 /** Hex digits of the digest a slug carries; a group of inputs whose short slugs collide all get the whole digest. */
 const SLUG_DIGEST = 8;
@@ -121,13 +124,16 @@ export function slugs(inputs: Iterable<string>): Map<string, string> {
 }
 
 /**
- * The site's output files by relative path. A second file at a path already taken, compared under
- * `foldName`, is an internal error naming both sources: no two inputs ever share one output file.
+ * The site's output files, written into the staging directory `root` as they are made. A second file at
+ * a path already claimed, compared under `foldName`, is an internal error naming both sources: no two
+ * inputs ever share one output file. Only the claimed paths are kept, never the content.
  */
 export class SiteFiles {
-  readonly text = new Map<string, string>();
+  /** Files written so far. */
+  count = 0;
+  readonly root: string;
   private readonly owner = new Map<string, { path: string; source: string }>();
-  /** Reserve `path` for `source` without content (a replay JSON written at publish time). */
+  constructor(root: string) { this.root = root; }
   claim(path: string, source: string): void {
     const long = path.split('/').find((c) => !nameFits(c));
     if (long !== undefined) throw new Error(`internal error: ${source} would write ${JSON.stringify(path)}, whose name ${JSON.stringify(long)} is longer than MAX_NAME_BYTES (${MAX_NAME_BYTES})`);
@@ -138,7 +144,17 @@ export class SiteFiles {
   }
   set(path: string, text: string, source: string): void {
     this.claim(path, source);
-    this.text.set(path, text);
+    this.write(path, text);
+  }
+  /** Write a file whose path is unique by construction (a replay under its run's own directory) without claiming it. */
+  write(path: string, text: string): void {
+    if (path.split('/').some((c) => !nameFits(c))) throw new Error(`internal error: ${JSON.stringify(path)} has a name longer than MAX_NAME_BYTES`);
+    const at = join(this.root, ...path.split('/'));
+    try {
+      mkdirSync(dirname(at), { recursive: true });
+      writeFileSync(at, text, { flag: 'wx' });
+    } catch (e) { writeRefusal(e, at, 'the old site is unchanged and nothing was written'); }
+    this.count += 1;
   }
 }
 
@@ -160,10 +176,16 @@ function readBounded(path: string, max: number): { bytes: Buffer; size: number }
 const STRICT = new TextDecoder('utf-8', { fatal: true });
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
-/** A scenario's replay JSON, written from the record file again at publish time, record by record. */
-interface ReplayOut { path: string; index: number }
-/** One run as kept in memory: its summary, its rendered page and where its replay JSON comes from. */
-export interface Loaded { run: RunEntry; page: string; record: { path: string; rel: string; sha256: string; replays: ReplayOut[] } }
+/** Where a run's replay JSON comes from: the record file, read again and required to match `sha256`; `replays` scenarios are written. */
+export interface RecordRef { path: string; rel: string; slug: string; sha256: string; replays: number }
+/** One run as kept in memory after its page is written: its bounded summary and where its replay JSON comes from. */
+export interface Loaded { run: RunSummary; record: RecordRef }
+
+/** The path of scenario `i`'s replay JSON in run `runSlug`: unique by construction, under the run's own directory. */
+function replayPath(runSlug: string, i: number, name: string): string {
+  const stem = `${String(i).padStart(3, '0')}-${slug(name)}`;
+  return `replays/${runSlug}/${boundedName(stem, '.json', () => `${String(i).padStart(3, '0')}-x-${slug(name, SLUG_DIGEST_FULL).slice(-SLUG_DIGEST_FULL)}`)}.json`;
+}
 
 /**
  * The run directories under `root` (canonical): every directory holding a `record.json`. A run
@@ -209,18 +231,12 @@ function listArchive(root: string, rel: string, lim: SiteLimits): Array<{ rel: s
   return tree.entries;
 }
 
-/** A record with each scenario cut to what the pages show: no trace, replay or runtime data. */
-function summarise(r: ResultRecord): ResultRecord {
-  const scenarios = r.grade.scenarios.map((s) => ({ scenario: s.scenario, status: s.status, pass: s.pass, checks: s.checks }));
-  return { ...r, grade: { ...r.grade, scenarios } };
-}
-
 /**
- * Every run under `root` (canonical), validated and checked against the limits, each rendered to its
- * page as it is read so that only summaries stay in memory. Without `preview`, a record the publishing
- * gate refuses is named and not rendered. Throws a SiteError naming each bad run.
+ * Every run under `root` (canonical), validated and checked against the limits, each page written to
+ * `files` as its record is read, so that only a RunSummary of each stays in memory. Without `preview`,
+ * a record the publishing gate refuses is named and not rendered. Throws a SiteError naming each bad run.
  */
-export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; limits?: Partial<SiteLimits> }): Loaded[] {
+export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits> }): Loaded[] {
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   const bad: string[] = [];
   const refused: string[] = [];
@@ -248,17 +264,16 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     const why = gateReasons(r);
     if (why.length > 0 && !opts.preview) { refused.push(`${recordRel}: ${why.join(', ')}`); continue; }
     const runSlug = runSlugs.get(rel)!;
-    const replays: ReplayOut[] = [];
+    let replays = 0;
     const refs: ReplayRef[] = [];
     let tooBig: string | null = null;
     r.grade.scenarios.forEach((s, i) => {
       const name = String(s.scenario);
       if (opts.viewer === null || !replayable(s)) { refs.push({ scenario: name, href: null }); return; }
-      const stem = `${String(i).padStart(3, '0')}-${slug(name)}`;
-      const jsonPath = `replays/${runSlug}/${boundedName(stem, '.json', () => `${String(i).padStart(3, '0')}-x-${slug(name, SLUG_DIGEST_FULL).slice(-SLUG_DIGEST_FULL)}`)}.json`;
+      const jsonPath = replayPath(runSlug, i, name);
       const size = Buffer.byteLength(stableStringify(s));
       if (size > lim.replayBytes && tooBig === null) tooBig = `${recordRel}: scenario ${i} replay JSON is ${size} bytes, more than ${lim.replayBytes} (limit MAX_REPLAY_BYTES)`;
-      replays.push({ path: jsonPath, index: i });
+      replays += 1;
       refs.push({ scenario: name, href: replayLink(opts.viewer, jsonPath, 1) });
     });
     if (tooBig !== null) { bad.push(tooBig); continue; }
@@ -268,10 +283,11 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
       bad.push(err.message); continue;
     }
     const files = agentFiles(root, rel, archive, lim);
+    const run = summarise(rel, runSlug, r);
     const full: RunEntry = { rel, slug: runSlug, record: r, checks: behaviourChecks(r), outcome: outcomeOf(r), config: configKey(r), flags: flagsOf(r) };
     const caps: PageCaps = { scenarios: lim.pageScenarios, checks: lim.pageChecks, failures: lim.pageFailures };
-    const page = runPage({ preview: opts.preview, depth: 1 }, full, taskSlug(r.task), files.files, files.filesNote, refs, caps);
-    out.push({ run: { ...full, record: summarise(r) }, page, record: { path, rel: recordRel, sha256: sha256(read.bytes), replays } });
+    opts.files.set(`runs/${runSlug}.html`, runPage({ preview: opts.preview, depth: 1 }, full, taskSlug(run.task), files.files, files.filesNote, refs, caps), `run ${rel}`);
+    out.push({ run, record: { path, rel: recordRel, slug: runSlug, sha256: sha256(read.bytes), replays } });
   }
   if (bad.length > 0) throw new SiteError(`not valid result records, nothing written:\n${bad.map((b) => `  ${b}`).join('\n')}`);
   if (refused.length > 0) {
@@ -308,11 +324,6 @@ function agentFiles(root: string, rel: string, entries: Array<{ rel: string; kin
   return { files, filesNote };
 }
 
-/** Refusals of the publishing gate, one line per record; empty when every record may be published. */
-export function gate(runs: RunEntry[]): string[] {
-  return runs.flatMap((r) => { const why = gateReasons(r.record); return why.length === 0 ? [] : [`${r.rel}/record.json: ${why.join(', ')}`]; });
-}
-
 /** The public brief and title of a task, read from the repository's task folder; never anything else in it. */
 function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title: string | null; brief: string | null; note: string | null } {
   if (!PLAIN_TASK.test(id) || !nameFits(id)) return { title: null, brief: null, note: 'The task id is not a task folder name.' };
@@ -341,9 +352,9 @@ export function taskSlug(id: string): string {
   return boundedName(PLAIN_TASK.test(id) ? id : null, '.html', () => `_${slug(id, SLUG_DIGEST_FULL)}`);
 }
 
-/** The site's files by relative path, rendered in memory; replay JSON paths are claimed here and written later, record by record. */
-export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string }): Map<string, string> {
-  const files = new SiteFiles();
+/** The index, data and task pages, written to `files`; run pages are already there. */
+export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles }): void {
+  const files = opts.files;
   const runs = loaded.map((l) => l.run);
   const data = siteData(runs, opts.preview);
   const taskSlugs = new Map(data.tasks.map((t) => [t, taskSlug(t)]));
@@ -352,16 +363,35 @@ export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir:
   files.set('style.css', STYLE, 'the style sheet');
   files.set('data.json', stableStringify(data), 'the site data');
   files.set('index.html', indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs), 'the index page');
-  for (const l of loaded) {
-    files.set(`runs/${l.run.slug}.html`, l.page, `run ${l.run.rel}`);
-    for (const r of l.record.replays) files.claim(r.path, `run ${l.run.rel} scenario ${r.index}`);
-  }
   for (const task of data.tasks) {
-    const shas = new Set(runs.filter((r) => r.record.task === task).flatMap((r) => (r.record.run.brief_sha256 ? [r.record.run.brief_sha256] : [])));
+    const shas = new Set(runs.filter((r) => r.task === task).flatMap((r) => (r.brief_sha256 ? [r.brief_sha256] : [])));
     const info = taskInfo(opts.tasksDir, task, shas);
     files.set(`tasks/${taskSlugs.get(task)}.html`, taskPage({ preview: opts.preview, depth: 1 }, task, info.title, info.brief, info.note), `task ${task}`);
   }
-  return files.text;
+}
+
+/** Each record's replay JSON, one record at a time: read again, required to be the bytes that were checked, and each replayable scenario written. */
+function writeReplays(files: SiteFiles, records: RecordRef[], lim: SiteLimits): void {
+  for (const rec of records) {
+    if (rec.replays === 0) continue;
+    let read;
+    try { read = readBounded(rec.path, lim.recordBytes); } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      if (e instanceof SiteError || typeof code === 'string') throw new SiteError(`${rec.rel}: cannot be read again (${e instanceof SiteError ? e.message : code}); nothing written`);
+      throw e;
+    }
+    if (read.size > lim.recordBytes || sha256(read.bytes) !== rec.sha256) throw new SiteError(`${rec.rel}: changed while the site was built; nothing written`);
+    const scenarios = (JSON.parse(STRICT.decode(read.bytes)) as ResultRecord).grade.scenarios;
+    let n = 0;
+    scenarios.forEach((s, i) => { if (replayable(s)) { files.write(replayPath(rec.slug, i, String(s.scenario)), stableStringify(s)); n += 1; } });
+    if (n !== rec.replays) throw new Error(`internal error: ${rec.rel} gave ${n} replays, ${rec.replays} expected`);
+  }
+}
+
+/** Whether `dir` holds this builder's marker file, with its exact text. */
+function hasMarker(dir: string): boolean {
+  const m = kindOf(join(dir, MARKER));
+  return m?.kind === 'file' && m.size === Buffer.byteLength(MARKER_TEXT) && readFileSync(join(dir, MARKER), 'utf8') === MARKER_TEXT;
 }
 
 type OutState = { kind: 'missing' } | { kind: 'empty' } | { kind: 'ours' };
@@ -384,8 +414,7 @@ export function checkOut(out: string, results: string, tasksDir: string): OutSta
   if (!st.isDirectory()) throw new SiteError('--out exists and is not a directory');
   const { names, over } = readDirBounded(out, MAX_OUT_PROBE_ENTRIES);
   if (!over && names.length === 0) return { kind: 'empty' };
-  const m = kindOf(join(out, MARKER));
-  if (m?.kind === 'file' && m.size === Buffer.byteLength(MARKER_TEXT) && readFileSync(join(out, MARKER), 'utf8') === MARKER_TEXT) return { kind: 'ours' };
+  if (hasMarker(out)) return { kind: 'ours' };
   throw new SiteError('--out exists, is not empty and was not written by this builder; choose another directory');
 }
 
@@ -400,53 +429,103 @@ function writeRefusal(e: unknown, path: string, what: string): never {
   throw new SiteError(`cannot write ${path} (${code}); ${what}`);
 }
 
+/** The error code of a file system error, or `error`. */
+const codeOf = (e: unknown): string => { const c = (e as NodeJS.ErrnoException)?.code; return typeof c === 'string' ? c : 'error'; };
+
+/** A staging directory this build created exclusively, and the backup name of the same build. */
+export interface Staged { fresh: string; old: string; count: number }
+
 /**
- * Write `files` into a fresh sibling of `out`, then move it into place. Removes only directories this call
- * created or that carry the marker. A file system error ends as one SiteError naming the path and its code,
- * with the old site untouched and the staging directory removed.
+ * Remove the staging directory `fresh` and the parents of `out` this build made (`made`, from mkdir), after
+ * a refusal. Returns a note to add to the refusal when the staging directory cannot be removed.
  */
-export function publish(out: string, state: OutState, files: Map<string, string>, records: Loaded['record'][] = [], limits?: Partial<SiteLimits>): void {
-  const lim: SiteLimits = { ...LIMITS, ...limits };
+function discard(fresh: string | null, parent: string, made: string | undefined): string {
+  let note = '';
+  if (fresh !== null) {
+    try { rmSync(fresh, { recursive: true, force: true }); } catch (e) { note = `; the staging directory ${fresh} could not be removed (${codeOf(e)}) and can be removed by hand`; }
+  }
+  // Only empty directories, from the deepest one this call made up to `made`; anything else stays.
+  for (let d = parent; made !== undefined && note === ''; d = dirname(d)) {
+    try { rmdirSync(d); } catch (e) { if (['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(codeOf(e))) break; throw e; }
+    if (d === made || dirname(d) === d) break;
+  }
+  return note;
+}
+
+/**
+ * Make a fresh staging directory next to `out` and let `fill` write the site into it. On any failure the
+ * staging directory and the parents made for it are removed and the error is a refusal: --out is untouched.
+ */
+export function stage(out: string, fill: (files: SiteFiles) => void): Staged {
   const parent = dirname(out);
   const tag = randomBytes(6).toString('hex');
   const fresh = join(parent, `${STAGING_PREFIX}${tag}`);
   const old = join(parent, `${BACKUP_PREFIX}${tag}`);
   if (!nameFits(basename(fresh)) || !nameFits(basename(old))) throw new Error('internal error: a staging name is longer than MAX_NAME_BYTES');
-  let at = parent;
-  try { mkdirSync(parent, { recursive: true }); at = fresh; mkdirSync(fresh); } catch (e) { writeRefusal(e, at, 'nothing written'); }
+  let made: string | undefined;
+  try { made = mkdirSync(parent, { recursive: true }); } catch (e) { writeRefusal(e, parent, 'nothing written'); }
+  try { mkdirSync(fresh); } catch (e) { discard(null, parent, made); writeRefusal(e, fresh, 'nothing written'); }
+  const files = new SiteFiles(fresh);
+  try { fill(files); } catch (e) {
+    const note = discard(fresh, parent, made);
+    if (note === '') throw e;
+    throw new SiteError(`${e instanceof Error ? e.message : String(e)}${note}`);
+  }
+  return { fresh, old, count: files.count };
+}
+
+/**
+ * Move the staged site into place. Three phases around one commit point, the rename of `fresh` to `out`:
+ * 1. Prepare: the old site (`ours`) is checked again (marker, identity) and moved aside to `old`, or the
+ *    empty --out is removed. A failure is a refusal: the old site is where it was, staging is removed.
+ * 2. Commit: rename `fresh` to `out`. A failure puts the old site back and is a refusal; when the old site
+ *    cannot be put back, the refusal says where it now is.
+ * 3. Clean up, after the commit: the build has succeeded. The old site is removed only when it is still
+ *    the directory moved aside, with its marker; a failure here is a warning naming what is left. Never throws.
+ * Returns the warnings.
+ */
+export function publish(out: string, state: OutState, staged: Staged, seams: PublishSeams = {}): string[] {
+  const { fresh, old } = staged;
+  const refuse = (e: unknown, what: string): never => {
+    const note = discard(fresh, dirname(out), undefined);
+    if (e instanceof SiteError) throw new SiteError(`${e.message}${note}`);
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (typeof code !== 'string') throw e;
+    throw new SiteError(`cannot write ${out} (${code}); ${what}${note}`);
+  };
+  // 1. Prepare.
+  let id: { dev: number; ino: number } | null = null;
   try {
-    for (const rel of [...files.keys()].sort(compareStrings)) {
-      at = join(fresh, ...rel.split('/'));
-      mkdirSync(dirname(at), { recursive: true });
-      writeFileSync(at, files.get(rel)!, { flag: 'wx' });
-    }
-    // One record at a time: read again, required to be the bytes that were checked, and each scenario written out.
-    for (const rec of records) {
-      if (rec.replays.length === 0) continue;
-      const { bytes, size } = readBounded(rec.path, lim.recordBytes);
-      if (size > lim.recordBytes || sha256(bytes) !== rec.sha256) throw new SiteError(`${rec.rel}: changed while the site was built; nothing written`);
-      const scenarios = (JSON.parse(STRICT.decode(bytes)) as ResultRecord).grade.scenarios;
-      for (const r of rec.replays) {
-        at = join(fresh, ...r.path.split('/'));
-        mkdirSync(dirname(at), { recursive: true });
-        writeFileSync(at, stableStringify(scenarios[r.index]), { flag: 'wx' });
-      }
-    }
-    at = out;
     if (state.kind === 'empty') rmdirSync(out);
-    if (state.kind === 'ours') renameSync(out, old);
-  } catch (e) {
-    rmSync(fresh, { recursive: true });
-    writeRefusal(e, at, 'the old site is unchanged and nothing was written');
-  }
+    if (state.kind === 'ours') {
+      const st = lstatSync(out);
+      if (!st.isDirectory() || !hasMarker(out)) throw new SiteError(`--out ${out} changed while the site was built; the old site is unchanged and nothing was written`);
+      id = { dev: st.dev, ino: st.ino };
+      renameSync(out, old);
+    }
+  } catch (e) { refuse(e, 'the old site is unchanged and nothing was written'); }
+  // 2. Commit.
   try { renameSync(fresh, out); } catch (e) {
-    if (state.kind === 'ours') renameSync(old, out);
-    if (state.kind === 'empty') mkdirSync(out);
-    rmSync(fresh, { recursive: true });
-    writeRefusal(e, out, 'the old site is unchanged and nothing was written');
+    let where = 'the old site is unchanged and nothing was written';
+    if (state.kind === 'ours') {
+      try { renameSync(old, out); } catch (r) { where = `the old site could not be put back (${codeOf(r)}) and is now at ${old}; nothing was published`; }
+    }
+    if (state.kind === 'empty') {
+      try { mkdirSync(out); } catch (r) { where = `the empty --out could not be made again (${codeOf(r)}); nothing was published`; }
+    }
+    refuse(e, where);
   }
-  // `old` carried the marker when checked, and this call moved it aside itself.
-  if (state.kind === 'ours' && kindOf(join(old, MARKER))?.kind === 'file') rmSync(old, { recursive: true });
+  // 3. Clean up: the site is published, whatever happens now.
+  const warnings: string[] = [];
+  if (state.kind === 'ours' && id !== null) {
+    const leftover = (why: string) => `warning: the site was published, but the old site moved aside to ${old} was left in place (${why}); it can be removed by hand`;
+    try {
+      const st = lstatSync(old);
+      if (!st.isDirectory() || st.dev !== id.dev || st.ino !== id.ino || !hasMarker(old)) warnings.push(leftover('it is no longer the directory this build moved aside'));
+      else (seams.removeBackup ?? ((p: string) => rmSync(p, { recursive: true })))(old);
+    } catch (e) { warnings.push(leftover(`cannot be removed: ${codeOf(e)}`)); }
+  }
+  return warnings;
 }
 
 /**
@@ -467,9 +546,14 @@ export function buildSite(opts: BuildOptions): string[] {
   const tasksDir = userPath('tasks directory', opts.tasksDir ?? join(REPO_ROOT, 'tasks'));
   if (kindOf(results)?.kind !== 'dir') throw new SiteError('--results is not a directory');
   const state = checkOut(out, results, tasksDir);
-  const loaded = loadRuns(results, { preview: opts.preview, viewer, limits: opts.limits });
-  const files = renderSite(loaded, { preview: opts.preview, tasksDir });
-  const records = loaded.map((l) => l.record);
-  publish(out, state, files, records, opts.limits);
-  return [`wrote ${files.size + records.reduce((n, r) => n + r.replays.length, 0)} files for ${loaded.length} runs${opts.preview ? ' (preview)' : ''}`];
+  const lim: SiteLimits = { ...LIMITS, ...opts.limits };
+  let runs = 0;
+  const staged = stage(out, (files) => {
+    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits });
+    renderSite(loaded, { preview: opts.preview, tasksDir, files });
+    writeReplays(files, loaded.map((l) => l.record), lim);
+    runs = loaded.length;
+  });
+  const warnings = publish(out, state, staged, opts.seams);
+  return [`published the site: ${staged.count} files for ${runs} runs${opts.preview ? ' (preview)' : ''}`, ...warnings];
 }

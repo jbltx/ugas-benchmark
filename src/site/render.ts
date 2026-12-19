@@ -1,7 +1,7 @@
 // HTML for the results site. Every value from a record or an agent-written file is untrusted:
 // it goes through `esc` (text and attributes), and hrefs are built from slugs only.
 import type { ResultRecord } from '../result.ts';
-import { OUTCOME_LABEL, OUTCOMES, PASS_RATE_RULE, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, type Counts, type TokenBreakdown, type Outcome, type RunEntry, type SiteData } from './model.ts';
+import { OUTCOME_LABEL, OUTCOMES, PASS_RATE_RULE, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, type Counts, type TokenBreakdown, type Outcome, type RunEntry, type RunSummary, type SiteData } from './model.ts';
 
 export const PREVIEW_BANNER = 'Preview. Not a benchmark result.';
 /** Longest string from a record shown as is; the rest is cut with a visible note. */
@@ -84,7 +84,7 @@ function countsText(c: Counts): string {
   return OUTCOMES.filter((o) => c[o] > 0).map((o) => `${c[o]} ${OUTCOME_LABEL[o].toLowerCase()}`).join(', ');
 }
 
-export function indexPage(ctx: PageContext, data: SiteData, runsBySlug: Map<string, RunEntry>, taskSlugs: Map<string, string>): string {
+export function indexPage(ctx: PageContext, data: SiteData, runsBySlug: Map<string, RunSummary>, taskSlugs: Map<string, string>): string {
   const lb = data.leaderboard.map((r) => `<tr><th scope="row">${t(r.config)}</th><td>${r.runs}</td><td>${r.pass}</td><td>${r.fail}</td><td>${fmtRate(r.pass_rate)}</td><td>${r.unsupported}</td><td>${r.runner_failure}</td><td>${r.behaviour_checks.passed} / ${r.behaviour_checks.total}</td><td>${fmtInt(r.median_tokens)}<br><span class="note">${fmtBreakdown(r.median_token_breakdown)}</span></td><td>${fmtCost(r.median_cost_usd)}</td><td>${fmtTime(r.median_wall_time_s)}</td></tr>`).join('\n');
   const head = data.configs.map((c) => `<th scope="col">${t(c)}</th>`).join('');
   const rows = data.tasks.map((task) => {
