@@ -119,6 +119,7 @@ ul, ol { margin: 0.5rem 0; padding-left: 1.25rem; }
 .foot { max-width: 76rem; margin: 0 auto; padding: 1.25rem; color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--line); }
 
 .intro { margin-top: 2rem; }
+.intro h2 { margin-top: 2.5rem; }
 .lede { font-size: 1.15rem; line-height: 1.45; max-width: 62ch; margin-top: 1rem; }
 .tally { color: var(--muted); }
 .empty-state { background: var(--surface); border-left: 4px solid var(--muted); padding: 0.8rem 1rem; max-width: 72ch; }

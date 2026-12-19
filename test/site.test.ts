@@ -15,7 +15,7 @@ import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTE
 import { configId, configKey, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_STEPS, scenarioView } from '../src/site/behaviour.ts';
 import { scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
-import { builtinsCell, CONTENT_POLICY, indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
+import { builtinsCell, CONTENT_POLICY, indexPage, leakCell, MAX_MATRIX_CELLS, PREVIEW_BANNER, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -1397,6 +1397,22 @@ describe('what the grader found beside what counts', () => {
     expect(readFileSync(join(out, 'tasks/fireball.html'), 'utf8').match(/<span class="graded graded-/g)).toHaveLength(4);
   });
 
+  it('shows what a clean leak verdict rests on and where the tokens came from, escaped, and says when a record has neither', () => {
+    const old = good();
+    for (const k of ['contamination_basis', 'unverified_accesses', 'tokens_source', 'tokens_by_model'] as const) delete old.run[k];
+    expect(leakCell(old)).toBe('clean');
+    expect(tokenSourceCell(old)).toBe('<span class="none">not recorded</span>');
+    expect(tokenSourceCell({ ...old, run: { ...old.run, tokens_source: null } })).toBe('<span class="none">none</span>');
+    const r = good();
+    r.run.contamination_basis = 'sandbox';
+    r.run.unverified_accesses = { covered_by_sandbox: true, count: 3, unrecognised: 1, kinds: [{ kind: 'tool/Bash', count: 2 }, { kind: `tool/${BAD}`, count: 1 }], more_kinds: 4 };
+    r.run.tokens_source = 'modelUsage';
+    r.run.tokens_by_model = { models: [{ model: `m-${BAD}`, input: 1, output: 2, cache_read: 3, cache_write: 4 }], more: 2 };
+    const html = noOwnScript(runHtml(build(results([r]))));
+    for (const s of ['clean: some accesses could not be checked, and the proven sandbox bounded them', '3 accesses not verified (covered by the sandbox; 1 of a kind the check does not know)', '<li>tool/Bash: 2</li>', 'and 4 more kinds not shown', 'modelUsage<ul', ': 10 (input 1, output 2, cache read 3, cache write 4)</li>', 'and 2 more models not shown']) expect(html).toContain(s);
+    expect(html).not.toMatch(/<img/);
+  });
+
   it('says when a run stopped at its cost cap', () => {
     const r = good();
     r.run.max_cost_usd = 0.5;
@@ -1443,6 +1459,8 @@ describe('a site with no result yet', () => {
     expect(index).toContain('<strong>No results are published yet.</strong>');
     expect(index).not.toContain('Preview');
     expect(index).not.toContain('<table');
+    // Every link of the page leads somewhere: no link to a section the empty page does not have.
+    expect([...index.matchAll(/href="([^"]*)"/g)].map((m) => m[1])).toEqual(['style.css', '#main', 'index.html', 'https://github.com/jbltx/ugas-benchmark', 'https://ugas.jbltx.com']);
     expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'))).toMatchObject({ preview: false, leaderboard: [], runs: [], tasks: [] });
     const again = emptyBuild(res);
     for (const f of files(out)) expect(readFileSync(join(again.out, f)).equals(readFileSync(join(out, f))), f).toBe(true);
