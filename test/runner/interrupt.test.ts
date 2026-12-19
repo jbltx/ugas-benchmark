@@ -1,0 +1,88 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { exitStatus } from '../../src/runner/interrupt.ts';
+import { stubExecutable, tmp } from './helpers.ts';
+
+const HARNESS = fileURLToPath(new URL('./fixtures/interrupt-harness.ts', import.meta.url));
+
+/** Every process group or pid this file started, stopped in `afterEach` whatever the test did. */
+const started: number[] = [];
+afterEach(() => {
+  for (const id of started.splice(0)) {
+    try { process.kill(id, 'SIGKILL'); } catch { /* gone */ }
+  }
+});
+
+const gone = (pid: number): boolean => {
+  try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; }
+};
+
+/** Polls `check` every 20 ms until it holds or `ms` passed; no fixed sleep decides a result. */
+async function until(check: () => boolean, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) return false;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return true;
+}
+
+/**
+ * A stub agent that ignores SIGTERM, starts a grandchild in its group that ignores SIGTERM too,
+ * then writes both pids to `ready` (by rename, so the file is whole when it appears) and waits forever.
+ */
+function stubbornAgent(ready: string): string {
+  return stubExecutable(`
+if (process.argv[2] === '--version') { console.log('9.9.9'); process.exit(0); }
+const { spawn } = require('node:child_process');
+const { writeFileSync, renameSync } = require('node:fs');
+process.on('SIGTERM', () => {});
+const g = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
+writeFileSync(${JSON.stringify(`${ready}.tmp`)}, process.pid + ' ' + g.pid);
+renameSync(${JSON.stringify(`${ready}.tmp`)}, ${JSON.stringify(ready)});
+setInterval(() => {}, 1000);
+`);
+}
+
+function startHarness(stub: string, runsRoot: string, outRoot: string, throwAfter?: string): { child: ChildProcess; exit: Promise<{ code: number | null; stderr: string }> } {
+  // Its own group, so cleanup can stop it and anything it left by one id.
+  const child = spawn(process.execPath, [HARNESS, stub, runsRoot, outRoot, ...(throwAfter ? [throwAfter] : [])], { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  started.push(-child.pid!);
+  let stderr = '';
+  child.stderr!.on('data', (d: Buffer) => { stderr += d.toString(); });
+  const exit = new Promise<{ code: number | null; stderr: string }>((done) => child.on('close', (code) => done({ code, stderr })));
+  return { child, exit };
+}
+
+describe.skipIf(process.platform === 'win32')('runner interrupted', () => {
+  const cases: Array<[string, NodeJS.Signals | null]> = [['SIGTERM', 'SIGTERM'], ['SIGINT', 'SIGINT'], ['SIGHUP', 'SIGHUP'], ['an uncaught exception', null]];
+  for (const [name, signal] of cases) {
+    it(`on ${name}: stops the agent's whole group, records the run as interrupted, starts no other run`, async () => {
+      const dir = tmp();
+      const ready = join(dir, 'ready');
+      const runsRoot = tmp('ugas-bench-runs-');
+      const outRoot = tmp('ugas-bench-out-');
+      const { child, exit } = startHarness(stubbornAgent(ready), runsRoot, outRoot, signal === null ? ready : undefined);
+      expect(await until(() => existsSync(ready), 20_000), 'the stub agent started').toBe(true);
+      const [agent, grandchild] = readFileSync(ready, 'utf8').split(' ').map(Number) as [number, number];
+      started.push(-agent, grandchild);
+      if (signal !== null) child.kill(signal);
+
+      const { code, stderr } = await exit;
+      expect(code, stderr).toBe(exitStatus({ signal, reason: name }));
+      expect(code).toBe(signal === null ? 1 : ({ SIGTERM: 143, SIGINT: 130, SIGHUP: 129 } as Record<string, number>)[signal]);
+      // The group leader was reaped by the harness; the grandchild is reaped by init once orphaned.
+      expect(await until(() => gone(-agent), 5000), 'no process of the agent group is left').toBe(true);
+      expect(await until(() => gone(grandchild), 5000), 'the grandchild is gone').toBe(true);
+
+      const record = JSON.parse(readFileSync(join(outRoot, 'r', 'fireball', '1', 'record.json'), 'utf8'));
+      expect(record.run.exit).toBe('error');
+      expect(record.run.error).toMatch(/^interrupted \(/);
+      expect(existsSync(join(outRoot, 'r', 'fireball', '2'))).toBe(false);
+      expect(stderr).toMatch(/run 2: not started: the runner was interrupted/);
+    }, 60_000);
+  }
+});

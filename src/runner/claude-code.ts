@@ -33,6 +33,7 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { strictlyContains } from '../paths.ts';
 import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
+import { interruption, trackGroup, untrackGroup } from './interrupt.ts';
 import { isInside } from './workdir.ts';
 import type { TokenUsage } from '../result.ts';
 import { envBin, inside, pythonEnvVars, realOr, runnerPath, type PythonEnvInfo } from './python-env.ts';
@@ -499,8 +500,13 @@ export class ClaudeCodeDriver implements AgentDriver {
       // Never a binary the agent could have written: none was found, or it lies in this work directory.
       const refused = this.binError ?? (inside(this.bin, realOr(req.workdir)) ? `${this.bin} lies inside the work directory` : null);
       if (refused !== null) { done({ code: null, timedOut: false, spawnError: refused }); return; }
+      // An interrupted runner starts no agent.
+      if (interruption() !== null) { done({ code: null, timedOut: false, spawnError: null }); return; }
       // Its own process group, so a timeout or exit can signal every descendant, not only the agent.
       const child = spawn(this.bin, claudeArgs(req), { cwd: req.workdir, env, stdio: ['ignore', out, 'pipe'], detached: process.platform !== 'win32' });
+      // Tracked so an interrupted runner stops the whole group (see `interrupt.ts`).
+      const group = process.platform !== 'win32' ? child.pid : undefined;
+      if (group !== undefined) trackGroup(group);
       const killTree = (signal: NodeJS.Signals) => {
         if (child.pid === undefined) return;
         try {
@@ -516,6 +522,7 @@ export class ClaudeCodeDriver implements AgentDriver {
         finished = true;
         for (const t of timers) clearTimeout(t);
         killTree('SIGKILL');
+        if (group !== undefined) untrackGroup(group);
         child.stderr?.destroy();
         done({ ...r, timedOut });
       };
@@ -543,7 +550,9 @@ export class ClaudeCodeDriver implements AgentDriver {
 
     let exit: AgentRunInfo['exit'] = 'ok';
     let error: string | null = null;
-    if (timedOut) { exit = 'timeout'; error = `timed out after ${req.timeoutMs} ms`; }
+    const stopped = interruption();
+    if (stopped !== null) { exit = 'error'; error = `interrupted (${stopped.reason}): the runner stopped the agent`; }
+    else if (timedOut) { exit = 'timeout'; error = `timed out after ${req.timeoutMs} ms`; }
     else if (spawnError) { exit = 'error'; error = `cannot start ${this.bin}: ${spawnError}`; }
     else if (code !== 0) { exit = 'error'; error = `exit code ${code}${stderr.trim() ? `: ${stderr.trim().split('\n').pop()}` : ''}`; }
     else if (r === null) { exit = 'error'; error = 'no result message in the output'; }
