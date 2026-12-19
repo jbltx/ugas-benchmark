@@ -12,6 +12,7 @@ import { VERSION } from '@ugas/spec';
 import { PINNED_VERSION } from './protocol.ts';
 import { checkPythonEnv, envBin, envPython, pythonEnvDir, realOr, type EnvCheck } from './python-env.ts';
 import { listSkills } from './skills.ts';
+import { checkSkillsDir, loadSkillsLock } from './skills-lock.ts';
 import { ancestorContext } from './workdir.ts';
 
 const lexecutable = (p: string): boolean => { try { accessSync(p, constants.X_OK); return true; } catch { return false; } };
@@ -35,7 +36,7 @@ function runIn(cmd: string, args: string[], envDir: string | null, forbidden: st
  * environment passed, must be the environment's own, and is started by its path. `python` overrides
  * the interpreter and `checkEnv` the lock check (tests).
  */
-export async function preflight(options: { claudeBin?: string; python?: string; pythonEnv?: string; checkEnv?: () => EnvCheck; skillsDir?: string | null; runsDir?: string; fetchImpl?: typeof fetch } = {}): Promise<PreflightItem[]> {
+export async function preflight(options: { claudeBin?: string; python?: string; pythonEnv?: string; checkEnv?: () => EnvCheck; skillsDir?: string | null; skillsLock?: string; runsDir?: string; fetchImpl?: typeof fetch } = {}): Promise<PreflightItem[]> {
   const items: PreflightItem[] = [];
   const envDir = options.pythonEnv ?? pythonEnvDir();
 
@@ -112,6 +113,14 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
       items.push({ name: 'skills dir', ok: names.length > 0, detail: names.length > 0 ? names.join(', ') : 'no skill folder with a SKILL.md' });
     } catch (e) {
       items.push({ name: 'skills dir', ok: false, detail: (e as Error).message });
+    }
+    try {
+      const loaded = loadSkillsLock(options.skillsLock);
+      const { problems } = checkSkillsDir(options.skillsDir, loaded.lock);
+      const src = loaded.lock.source;
+      items.push({ name: 'skills match lock', ok: problems.length === 0, detail: problems.length === 0 ? `${src.repository} ${src.tag} (${src.commit}) ${src.path}` : problems.join('; ') });
+    } catch (e) {
+      items.push({ name: 'skills match lock', ok: false, detail: `cannot read the skills lock: ${(e as Error).message}` });
     }
   } else {
     items.push({ name: 'skills dir', ok: true, detail: 'not given, skipped' });

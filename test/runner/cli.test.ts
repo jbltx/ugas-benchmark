@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { validateResult } from '../../src/result.ts';
 import { ClaudeCodeDriver, resolveAgentBin } from '../../src/runner/claude-code.ts';
 import { preflight } from '../../src/runner/preflight.ts';
+import { lockText } from '../../src/runner/skills-lock.ts';
 import { fakePythonEnv, fakeSkills, stubExecutable, tmp } from './helpers.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -71,13 +72,16 @@ describe('bench cli', () => {
   it('exits 1 when a run is recorded with a launch error, such as a missing claude binary', () => {
     const out = tmp();
     const r = bench(['run', '--driver', 'claude-code', '--model', 'm', '--task', 'fireball', '--skills-dir', fakeSkills(), '--protect', tmp(), '--claude-bin', join(tmp(), 'none'),
-      '--run-id', 'missing', '--runs-dir', tmp(), '--out', out, '--allow-model-runs'], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1' });
+      '--run-id', 'missing', '--runs-dir', tmp(), '--out', out, '--allow-model-runs', '--unlocked-skills'], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1' });
     expect(r.status, r.stderr).toBe(1);
     const record = JSON.parse(readFileSync(join(out, 'missing', 'fireball', '1', 'record.json'), 'utf8'));
     expect(record.run.exit).toBe('error');
     expect(r.stderr).toContain('runner error: fireball m #1');
     expect(record.run.python).toMatchObject({ version: '3.13.1', packages: { pyyaml: expect.any(String), jsonschema: expect.any(String) }, lock_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(record.run.python.packages.pip).toBeUndefined();
+    // Fake skills never match the repository lock; --unlocked-skills lets the run start and the record says so.
+    expect(record.run.skills_lock).toMatchObject({ source: { repository: 'jbltx/ugas' }, lock_sha256: expect.stringMatching(/^[0-9a-f]{64}$/), matches: false, unlocked: true });
+    expect(record.run.error).toContain('installed skills differ from the skills lock (--unlocked-skills)');
   });
 
   it('records no Python for the fake driver', () => {
@@ -108,7 +112,7 @@ describe('bench cli refusals before any run', () => {
     const bin = stubExecutable("require('node:fs').writeFileSync(process.env.STUB_MARK, 'ran');");
     const mark = join(tmp(), 'mark');
     const out = tmp();
-    const r = bench(['run', '--driver', 'claude-code', '--model', 'm', '--skills-dir', skills, '--protect', tmp(), '--claude-bin', bin, '--runs-dir', runsDir, '--out', out, '--task', 'fireball', '--allow-model-runs', ...extraArgs], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1', STUB_MARK: mark, ...extraEnv });
+    const r = bench(['run', '--driver', 'claude-code', '--model', 'm', '--skills-dir', skills, '--protect', tmp(), '--claude-bin', bin, '--runs-dir', runsDir, '--out', out, '--task', 'fireball', '--allow-model-runs', '--unlocked-skills', ...extraArgs], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1', STUB_MARK: mark, ...extraEnv });
     expect(() => readFileSync(mark)).toThrow();
     expect(readdirSync(out)).toEqual([]);
     return r;
@@ -145,7 +149,7 @@ describe('bench cli refusals before any run', () => {
           : `const p = ${JSON.stringify(join(envDir, 'pyvenv.cfg'))}; require('node:fs').rmSync(p); require('node:child_process').execFileSync('mkfifo', [p]);`;
       const out = tmp();
       const r = bench(['run', '--driver', 'claude-code', '--model', 'm', '--task', 'fireball', '--repeat', '2', '--skills-dir', fakeSkills(), '--protect', tmp(), '--claude-bin', stubExecutable(body),
-        '--run-id', 'drift', '--runs-dir', tmp(), '--out', out, '--allow-model-runs'], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1', UGAS_BENCH_PYTHON_ENV: envDir });
+        '--run-id', 'drift', '--runs-dir', tmp(), '--out', out, '--allow-model-runs', '--unlocked-skills'], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1', UGAS_BENCH_PYTHON_ENV: envDir });
       expect(r.status, change).toBe(1);
       const first = JSON.parse(readFileSync(join(out, 'drift', 'fireball', '1', 'record.json'), 'utf8'));
       expect(validateResult(first)).toBe(true);
@@ -155,9 +159,31 @@ describe('bench cli refusals before any run', () => {
       expect(r.stderr).toContain('fireball m #2: not started');
       expect(r.stderr).toContain('pnpm bench:python-env');
       const summary = JSON.parse(readFileSync(join(out, 'drift', 'summary.json'), 'utf8'));
-      expect(summary.rows[0]).toMatchObject({ runs: 1, python_changed: 1 });
+      expect(summary.rows[0]).toMatchObject({ runs: 1, python_changed: 1, skills_off_lock: 1 });
     }
   }, 60_000);
+
+  it('refuses a model run whose skills differ from the lock, after the spend and Python guards, and writes nothing', () => {
+    const bin = stubExecutable("require('node:fs').writeFileSync(process.env.STUB_MARK, 'ran');");
+    const mark = join(tmp(), 'mark');
+    const out = tmp();
+    const runs = join(tmp(), 'runs');
+    const args = ['run', '--driver', 'claude-code', '--model', 'm', '--skills-dir', fakeSkills(), '--protect', tmp(), '--claude-bin', bin, '--runs-dir', runs, '--out', out, '--task', 'fireball'];
+    const locked = bench([...args, '--allow-model-runs'], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1', STUB_MARK: mark });
+    expect(locked.status).toBe(2);
+    expect(locked.stderr).toContain('does not match the skills lock');
+    expect(locked.stderr).toContain('ugas-author: not in the lock');
+    // The spend guard still answers first.
+    const unpaid = bench([...args, '--unlocked-skills'], { STUB_MARK: mark });
+    expect(unpaid.status).toBe(2);
+    expect(unpaid.stderr).toContain('costs money');
+    // And the Python guard before the skills guard.
+    const noEnv = bench([...args, '--allow-model-runs'], { UGAS_BENCH_ALLOW_MODEL_RUNS: '1', STUB_MARK: mark, UGAS_BENCH_PYTHON_ENV: join(tmp(), 'none') });
+    expect(noEnv.stderr).toContain('Python environment');
+    expect(() => readFileSync(mark)).toThrow();
+    expect(readdirSync(out)).toEqual([]);
+    expect(existsSync(runs)).toBe(false);
+  }, 20_000);
 
   it('refuses a skills dir with a symlinked SKILL.md, with exit 2', () => {
     const skills = fakeSkills();
@@ -186,10 +212,17 @@ describe('preflight', () => {
   it('passes every item with working tools, the spec site and a skills dir', async () => {
     const claude = stubExecutable("console.log('2.0.0 (Claude Code)');");
     const python = stubExecutable("console.log('Python 3.12.0');");
-    const items = await preflight({ checkEnv: goodEnv, claudeBin: claude, python, skillsDir: fakeSkills(), fetchImpl: okFetch });
+    const skills = fakeSkills();
+    const skillsLock = join(tmp(), 'skills.lock.json');
+    writeFileSync(skillsLock, lockText(skills, { repository: 'o/r', tag: 't', commit: 'f'.repeat(40), path: 'skills' }));
+    const items = await preflight({ checkEnv: goodEnv, claudeBin: claude, python, skillsDir: skills, skillsLock, fetchImpl: okFetch });
     expect(items.map((i) => [i.name, i.ok])).toEqual([
-      ['claude binary', true], ['python 3', true], ['python module yaml', true], ['python module jsonschema', true], ['python env matches lock', true], ['spec site', true], ['spec latest', true], ['skills dir', true],
+      ['claude binary', true], ['python 3', true], ['python module yaml', true], ['python module jsonschema', true], ['python env matches lock', true], ['spec site', true], ['spec latest', true], ['skills dir', true], ['skills match lock', true],
     ]);
+    expect(items.find((i) => i.name === 'skills match lock')!.detail).toBe(`o/r t (${'f'.repeat(40)}) skills`);
+    // Against the repository lock, the fake skill is listed as a difference.
+    const other = await preflight({ checkEnv: goodEnv, claudeBin: claude, python, skillsDir: skills, fetchImpl: okFetch });
+    expect(other.find((i) => i.name === 'skills match lock')).toMatchObject({ ok: false, detail: expect.stringContaining('ugas-author: not in the lock') });
     expect(items[0]!.detail).toBe('2.0.0 (Claude Code)');
     expect(items.find((i) => i.name === 'spec latest')!.detail).toBe('latest v1.0.0-draft.17 equals pinned v1.0.0-draft.17');
   });
@@ -202,7 +235,7 @@ describe('preflight', () => {
       fetchImpl: (async () => new Response(JSON.stringify({ versions: [{ version: 'v0.1' }] }))) as unknown as typeof fetch,
     });
     expect(items.map((i) => [i.name, i.ok])).toEqual([
-      ['claude binary', false], ['python 3', false], ['python module yaml', false], ['python module jsonschema', false], ['python env matches lock', false], ['spec site', false], ['spec latest', true], ['skills dir', false],
+      ['claude binary', false], ['python 3', false], ['python module yaml', false], ['python module jsonschema', false], ['python env matches lock', false], ['spec site', false], ['spec latest', true], ['skills dir', false], ['skills match lock', false],
     ]);
     // Nothing from an environment that failed its file checks runs.
     expect(items.find((i) => i.name === 'python 3')!.detail).toContain('not run');

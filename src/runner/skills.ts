@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, copyFileSync, lstatSync, openSync, readSync, mkdirSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, fstatSync, lstatSync, openSync, readSync, mkdirSync, readdirSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SkillInfo } from '../result.ts';
 
@@ -70,11 +70,35 @@ function files(dir: string, prefix = ''): string[] {
   return out.sort();
 }
 
+/** Largest file a skill may hold. A skill is text and small scripts; anything larger is refused, not read. */
+export const MAX_SKILL_FILE = 8 * 1024 * 1024;
+
+/**
+ * A regular file's bytes, read without following a symlink and without blocking on a FIFO
+ * (`O_NOFOLLOW | O_NONBLOCK`, then `fstat` on the open descriptor). Refuses anything else, and any
+ * file over `max` bytes, before reading it.
+ */
+export function readRegular(path: string, max: number): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new SkillError(`${path}: not a regular file`);
+    if (st.size > max) throw new SkillError(`${path}: ${st.size} bytes, more than ${max}`);
+    const buf = Buffer.alloc(st.size);
+    let done = 0;
+    for (let n; done < buf.length && (n = readSync(fd, buf, done, buf.length - done, null)) > 0;) done += n;
+    if (done !== st.size || readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0) throw new SkillError(`${path}: changed size while read`);
+    return buf;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** sha256 over each file's relative path and contents, in sorted path order. */
 export function hashSkill(dir: string): string {
   const h = createHash('sha256');
   for (const rel of files(dir)) {
-    const body = readFileSync(join(dir, rel));
+    const body = readRegular(join(dir, rel), MAX_SKILL_FILE);
     h.update(`${rel}\0${body.length}\0`);
     h.update(body);
   }
