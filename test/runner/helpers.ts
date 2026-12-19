@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LOCK_FILE, markerHolds, parseLock } from '../../src/runner/python-env.ts';
+import { LOCK_FILE, markerHolds, parseLock, writeEnvDigest } from '../../src/runner/python-env.ts';
 
 /** A fresh directory under the OS temp directory, outside any checkout. */
 export function tmp(prefix = 'ugas-bench-test-'): string {
@@ -46,5 +46,9 @@ export function fakePythonEnv(override: Record<string, unknown> = {}): string {
   const probe = { version: '3.13.1', executable: join(dir, 'bin', 'python3'), prefix: dir, base_prefix: '/usr', packages, modules: { yaml: null, jsonschema: null }, ...override };
   writeFileSync(join(dir, 'bin', 'python3'), `#!/usr/bin/env node\nconsole.log(${JSON.stringify(JSON.stringify(probe))});\n`);
   chmodSync(join(dir, 'bin', 'python3'), 0o755);
+  writeFileSync(join(dir, 'pyvenv.cfg'), 'home = /usr/bin\n');
+  mkdirSync(join(dir, 'lib', 'site-packages'), { recursive: true });
+  writeFileSync(join(dir, 'lib', 'site-packages', 'yaml.py'), '# fake\n');
+  writeEnvDigest(dir);
   return dir;
 }

@@ -47,7 +47,7 @@ describe('result record', () => {
       protocol: 'ugas-benchmark/protocol@1', brief_sha256: 'b'.repeat(64), prompt_suffix: '\nUse UGAS version v1 for every $schema.\n', prompt_sha256: 'c'.repeat(64), schema_versions: ['v1'], workdir: 'deleted',
       archive: { status: 'complete', files: 3, bytes: 120, snapshot: null },
       context: { requested: { setting_sources: 'project' }, env: ['HOME', 'PATH'], installed_skills: ['ugas-author'], loaded: { skills: ['ugas-author'] }, unexpected: [] },
-      python: { version: '3.12.8', packages: { jsonschema: '4.26.0', pyyaml: '6.0.5' }, lock_sha256: 'd'.repeat(64) },
+      python: { version: '3.12.8', packages: { jsonschema: '4.26.0', pyyaml: '6.0.5' }, lock_sha256: 'd'.repeat(64), matches_after_run: true },
     };
     expect(validateResult(record), JSON.stringify(validateResult.errors)).toBe(true);
     expect(validateResult({ ...record, run: { ...record.run, python: { ...record.run.python!, path: '/x/bin/python3' } } })).toBe(false);

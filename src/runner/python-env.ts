@@ -2,7 +2,7 @@
 // (exact pins with hashes), so a result never depends on the host's Python packages.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import type { PythonInfo } from '../result.ts';
 import { REPO_ROOT } from './workdir.ts';
@@ -27,10 +27,13 @@ export interface LockPin { name: string; version: string; marker: string | null 
 
 export const normalizeName = (n: string): string => n.toLowerCase().replace(/[-_.]+/g, '-');
 
+/** The lock as parsed and hashed: no byte order mark, LF line endings, so every checkout gives the same pins and hash. */
+export const normalizeLock = (text: string): string => text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+
 /** Pins of a `uv pip compile` lock. Only `name==version`, an optional Python version marker, and hashes are accepted. */
 export function parseLock(text: string): LockPin[] {
   const pins: LockPin[] = [];
-  for (const raw of text.replace(/\\\n/g, ' ').split('\n')) {
+  for (const raw of normalizeLock(text).replace(/\\\n/g, ' ').split('\n')) {
     const line = raw.replace(/#.*$/, '').trim();
     if (line === '') continue;
     const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)\s*(?:;\s*([^-]+?))?\s*((?:--hash=sha256:[0-9a-f]{64}\s*)+)$/.exec(line);
@@ -94,7 +97,7 @@ export interface Probe { version: string; executable: string; prefix: string; ba
 export type ProbeFn = (python: string) => Probe;
 
 export const probePython: ProbeFn = (python) => {
-  const r = spawnSync(python, ['-I', '-c', PROBE, ...MODULES], { encoding: 'utf8', timeout: 60_000, env: { PATH: process.env.PATH ?? '' } });
+  const r = spawnSync(python, ['-I', '-c', PROBE, ...MODULES], { encoding: 'utf8', timeout: 60_000, env: { PATH: process.env.PATH ?? '', PYTHONDONTWRITEBYTECODE: '1' } });
   if (r.error) throw new Error(`${python}: ${r.error.message}`);
   if (r.status !== 0) throw new Error(`${python} failed: ${r.stderr.trim().split('\n').pop() ?? ''}`);
   return JSON.parse(r.stdout) as Probe;
@@ -102,16 +105,90 @@ export const probePython: ProbeFn = (python) => {
 
 export interface EnvCheck { ok: boolean; python: string; problems: string[]; info: PythonEnvInfo | null }
 
-/** Checks the environment against the lock: interpreter present and supported, a virtual environment, installed set equal to the lock, modules import. */
+const realOr = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
+
+/**
+ * Proves that `p` (an `-I` probe of the interpreter) is the virtual environment in `envDir`: its
+ * `sys.prefix` is that directory (real paths) and differs from `sys.base_prefix`, and, unless
+ * `requireCfg` is false (unit tests with an injected probe), `pyvenv.cfg` is there. Null when proven.
+ */
+export function notOurVenv(envDir: string, p: Pick<Probe, 'prefix' | 'base_prefix'>, requireCfg = true): string | null {
+  if (requireCfg && !existsSync(join(envDir, 'pyvenv.cfg'))) return `${envDir} holds no pyvenv.cfg`;
+  if (p.prefix === p.base_prefix) return `its interpreter is not in a virtual environment (sys.prefix ${p.prefix} equals sys.base_prefix)`;
+  if (realOr(p.prefix) !== realOr(envDir)) return `its interpreter's sys.prefix ${p.prefix} is not the virtual environment in ${envDir}`;
+  return null;
+}
+
+/** Written at build time inside the environment; holds the digest of every other entry. */
+export const DIGEST_FILE = '.ugas-bench-digest.json';
+
+/**
+ * A digest of the environment's file list: every entry below `envDir` (not the root itself, not the
+ * digest file) with its type, size and modification time, and a link's target. Contents are not read:
+ * a change that keeps size and modification time is not seen.
+ */
+export function envDigest(envDir: string): string {
+  const lines: string[] = [];
+  const walk = (dir: string, rel: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      if (rel === '' && name === DIGEST_FILE) continue;
+      const abs = join(dir, name);
+      const r = rel === '' ? name : `${rel}/${name}`;
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) lines.push(`l ${r} -> ${readlinkSync(abs)}`);
+      else if (st.isDirectory()) { lines.push(`d ${r} ${st.mtimeMs}`); walk(abs, r); }
+      else lines.push(`f ${r} ${st.size} ${st.mtimeMs}`);
+    }
+  };
+  walk(envDir, '');
+  return sha256Hex(lines.join('\n'));
+}
+
+export function writeEnvDigest(envDir: string): void {
+  writeFileSync(join(envDir, DIGEST_FILE), `${JSON.stringify({ sha256: envDigest(envDir) })}\n`);
+}
+
+function digestProblem(envDir: string): string | null {
+  let stored: string;
+  try { stored = (JSON.parse(readFileSync(join(envDir, DIGEST_FILE), 'utf8')) as { sha256: string }).sha256; } catch { return `${envDir} holds no readable ${DIGEST_FILE}; run pnpm bench:python-env`; }
+  return stored === envDigest(envDir) ? null : `files in ${envDir} changed since pnpm bench:python-env built it`;
+}
+
+/**
+ * Adds or removes write permission on everything below `envDir` and on itself. Symlinks are skipped,
+ * never followed: a virtual environment's `bin/python3` links to the host interpreter.
+ */
+export function setEnvWritable(envDir: string, writable: boolean): void {
+  const apply = (p: string, mode: number): void => chmodSync(p, writable ? mode | 0o200 : mode & ~0o222);
+  const walk = (dir: string): void => {
+    for (const name of readdirSync(dir)) {
+      const abs = join(dir, name);
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) { if (writable) apply(abs, st.mode); walk(abs); if (!writable) apply(abs, st.mode); } else apply(abs, st.mode);
+    }
+  };
+  const st = lstatSync(envDir);
+  if (writable) apply(envDir, st.mode);
+  walk(envDir);
+  if (!writable) apply(envDir, st.mode);
+}
+
+/**
+ * Checks the environment against the lock: interpreter present and supported, the virtual environment
+ * in `envDir`, installed set equal to the lock (names and versions, nothing missing, nothing extra
+ * beyond pip, setuptools and wheel), modules import, and (unless a probe is injected) the file list
+ * unchanged since the build.
+ */
 export function checkPythonEnv(options: { envDir?: string; lockFile?: string; probe?: ProbeFn } = {}): EnvCheck {
   const envDir = options.envDir ?? pythonEnvDir();
   const python = envPython(envDir);
   const problems: string[] = [];
-  let lockText: Buffer;
+  let lockText: string;
   let pins: LockPin[];
   try {
-    lockText = readFileSync(options.lockFile ?? LOCK_FILE);
-    pins = parseLock(lockText.toString('utf8'));
+    lockText = normalizeLock(readFileSync(options.lockFile ?? LOCK_FILE, 'utf8'));
+    pins = parseLock(lockText);
   } catch (e) {
     return { ok: false, python, problems: [`lock: ${(e as Error).message}`], info: null };
   }
@@ -120,7 +197,8 @@ export function checkPythonEnv(options: { envDir?: string; lockFile?: string; pr
   try { p = (options.probe ?? probePython)(python); } catch (e) { return { ok: false, python, problems: [(e as Error).message], info: null }; }
   const minor = p.version.split('.').slice(0, 2).join('.');
   if (!(SUPPORTED_PYTHON as readonly string[]).includes(minor)) problems.push(`Python ${p.version} is not supported (supported: ${SUPPORTED_PYTHON.join(', ')})`);
-  if (p.prefix === p.base_prefix) problems.push(`${python} is not a virtual environment`);
+  const notOurs = notOurVenv(envDir, p, !options.probe);
+  if (notOurs !== null) problems.push(`${python} is not a virtual environment made by pnpm bench:python-env: ${notOurs}`);
   const want = expectedPackages(pins, p.version);
   const have: Record<string, string> = {};
   for (const [n, v] of Object.entries(p.packages)) if (!TOOLING.has(normalizeName(n))) have[normalizeName(n)] = v;
@@ -130,6 +208,7 @@ export function checkPythonEnv(options: { envDir?: string; lockFile?: string; pr
   }
   for (const [n, v] of Object.entries(have)) if (want[n] === undefined) problems.push(`${n} ${v} is installed but not in the lock`);
   for (const [m, err] of Object.entries(p.modules)) if (err !== null) problems.push(`import ${m} failed: ${err}`);
+  if (!options.probe) { const d = digestProblem(envDir); if (d !== null) problems.push(d); }
   const packages: Record<string, string> = {};
   for (const n of Object.keys(have).sort()) packages[n] = have[n]!;
   return { ok: problems.length === 0, python: p.executable, problems, info: { version: p.version, packages, lock_sha256: sha256Hex(lockText) } };
