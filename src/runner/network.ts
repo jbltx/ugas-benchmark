@@ -72,67 +72,153 @@ export function allowed(list: Pick<AllowList, 'entries'>, host: string, port: nu
   return list.entries.some((e) => e.host === host && e.port === port);
 }
 
-const v4 = (a: string): number[] | null => {
-  const p = a.split('.');
-  if (p.length !== 4 || !p.every((x) => /^[0-9]{1,3}$/.test(x) && Number(x) <= 255)) return null;
-  return p.map(Number);
-};
+/** An address as one number: its family and its 32 or 128 bits. */
+export interface ParsedAddress { family: 4 | 6; n: bigint }
 
-/** Why an IPv4 address must not be dialled (this machine, a private or special network), or null. */
-function v4Problem(b: number[]): string | null {
-  const [a, c] = [b[0]!, b[1]!];
-  if (a === 0) return 'unspecified';
-  if (a === 127) return 'loopback';
-  if (a === 10 || (a === 172 && c >= 16 && c <= 31) || (a === 192 && c === 168)) return 'private';
-  if (a === 169 && c === 254) return 'link-local';
-  if (a === 100 && c >= 64 && c <= 127) return 'shared address space';
-  if (a === 192 && c === 0 && b[2] === 0) return 'IETF protocol assignments';
-  if (a === 198 && (c === 18 || c === 19)) return 'benchmarking';
-  if (a >= 224) return 'multicast or reserved';
-  return null;
+/** Strict dotted decimal: four parts, 0 to 255, no leading zero (so `0177` is never read as octal or as decimal). */
+function parseV4(s: string): bigint | null {
+  const parts = s.split('.');
+  if (parts.length !== 4) return null;
+  let n = 0n;
+  for (const p of parts) {
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(p) || Number(p) > 255) return null;
+    n = (n << 8n) | BigInt(p);
+  }
+  return n;
 }
 
-/** The 8 groups of an IPv6 address, or null. */
-function v6Groups(a: string): number[] | null {
-  let s = a.toLowerCase();
+/** IPv6 in any textual form: zero-compressed, mixed with a dotted IPv4 tail, upper case, with a zone (dropped). */
+function parseV6(s: string): bigint | null {
   const pct = s.indexOf('%');
   if (pct !== -1) s = s.slice(0, pct);
-  let tail: number[] = [];
-  const lastColon = s.lastIndexOf(':');
-  const maybe4 = v4(s.slice(lastColon + 1));
-  if (maybe4 !== null) { tail = [(maybe4[0]! << 8) | maybe4[1]!, (maybe4[2]! << 8) | maybe4[3]!]; s = `${s.slice(0, lastColon + 1)}0:0`; }
   const halves = s.split('::');
   if (halves.length > 2) return null;
-  const parse = (h: string): number[] => (h === '' ? [] : h.split(':').map((g) => parseInt(g, 16)));
-  const head = parse(halves[0]!);
-  const back = halves.length === 2 ? parse(halves[1]!) : [];
-  const fill = halves.length === 2 ? 8 - head.length - back.length : 0;
-  const all = [...head, ...Array<number>(fill).fill(0), ...back];
-  if (all.length !== 8 || all.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) return null;
-  if (tail.length === 2) { all[6] = tail[0]!; all[7] = tail[1]!; }
-  return all;
+  const groups = (h: string, last: boolean): number[] | null => {
+    if (h === '') return [];
+    const out: number[] = [];
+    const parts = h.split(':');
+    for (let i = 0; i < parts.length; i += 1) {
+      const g = parts[i]!;
+      if (last && i === parts.length - 1 && g.includes('.')) {
+        const v = parseV4(g);
+        if (v === null) return null;
+        out.push(Number(v >> 16n), Number(v & 0xffffn));
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(g)) out.push(parseInt(g, 16));
+      else return null;
+    }
+    return out;
+  };
+  const head = groups(halves[0]!, halves.length === 1);
+  const back = halves.length === 2 ? groups(halves[1]!, true) : [];
+  if (head === null || back === null) return null;
+  if (halves.length === 1 ? head.length !== 8 : head.length + back.length > 7) return null;
+  const all = [...head, ...Array<number>(8 - head.length - back.length).fill(0), ...back];
+  return all.reduce((n, g) => (n << 16n) | BigInt(g), 0n);
+}
+
+/** The number an address string stands for, or null when it is not exactly one IPv4 or IPv6 address. Brackets are taken around IPv6 only. */
+export function parseAddress(raw: string): ParsedAddress | null {
+  let s = raw;
+  const bracketed = s.startsWith('[') && s.endsWith(']');
+  if (bracketed) s = s.slice(1, -1).replace(/%25/, '%');
+  if (!bracketed) { const v = parseV4(s); if (v !== null) return { family: 4, n: v }; }
+  if (!s.includes(':')) return null;
+  const v = parseV6(s);
+  return v === null ? null : { family: 6, n: v };
+}
+
+/** Where a row's IPv4 address sits inside an IPv6 one: the shift of its 32 bits, inverted for a Teredo client. */
+type Carried = { shift: bigint; invert?: boolean };
+interface Row { family: 4 | 6; prefix: string; len: number; label: string; carries?: Carried[] }
+
+/**
+ * Every special-purpose range (IANA IPv4 and IPv6 special-purpose registries, plus multicast, reserved and
+ * deprecated site-local). A row that carries an IPv4 address is judged by that address: refused under the
+ * row's label and the IPv4 reason, taken when the IPv4 address is public. Rows are tried in order.
+ */
+const TABLE: Row[] = [
+  { family: 4, prefix: '255.255.255.255', len: 32, label: 'broadcast' },
+  { family: 4, prefix: '0.0.0.0', len: 8, label: 'unspecified' },
+  { family: 4, prefix: '10.0.0.0', len: 8, label: 'private' },
+  { family: 4, prefix: '100.64.0.0', len: 10, label: 'shared address space' },
+  { family: 4, prefix: '127.0.0.0', len: 8, label: 'loopback' },
+  { family: 4, prefix: '169.254.0.0', len: 16, label: 'link-local' },
+  { family: 4, prefix: '172.16.0.0', len: 12, label: 'private' },
+  { family: 4, prefix: '192.0.0.0', len: 24, label: 'IETF protocol assignments' },
+  { family: 4, prefix: '192.0.2.0', len: 24, label: 'documentation' },
+  { family: 4, prefix: '192.31.196.0', len: 24, label: 'AS112' },
+  { family: 4, prefix: '192.52.193.0', len: 24, label: 'AMT' },
+  { family: 4, prefix: '192.88.99.0', len: 24, label: '6to4 relay anycast' },
+  { family: 4, prefix: '192.168.0.0', len: 16, label: 'private' },
+  { family: 4, prefix: '192.175.48.0', len: 24, label: 'AS112' },
+  { family: 4, prefix: '198.18.0.0', len: 15, label: 'benchmarking' },
+  { family: 4, prefix: '198.51.100.0', len: 24, label: 'documentation' },
+  { family: 4, prefix: '203.0.113.0', len: 24, label: 'documentation' },
+  { family: 4, prefix: '224.0.0.0', len: 4, label: 'multicast' },
+  { family: 4, prefix: '240.0.0.0', len: 4, label: 'reserved' },
+  { family: 6, prefix: '::', len: 128, label: 'unspecified' },
+  { family: 6, prefix: '::1', len: 128, label: 'loopback' },
+  { family: 6, prefix: '::ffff:0:0', len: 96, label: 'IPv4-mapped', carries: [{ shift: 0n }] },
+  { family: 6, prefix: '::ffff:0:0:0', len: 96, label: 'IPv4-translated', carries: [{ shift: 0n }] },
+  { family: 6, prefix: '::', len: 96, label: 'IPv4-compatible', carries: [{ shift: 0n }] },
+  { family: 6, prefix: '64:ff9b::', len: 96, label: 'NAT64', carries: [{ shift: 0n }] },
+  { family: 6, prefix: '64:ff9b:1::', len: 48, label: 'local-use NAT64' },
+  { family: 6, prefix: '100::', len: 64, label: 'discard-only' },
+  { family: 6, prefix: '2001::', len: 32, label: 'Teredo', carries: [{ shift: 0n, invert: true }, { shift: 64n }] },
+  { family: 6, prefix: '2001:2::', len: 48, label: 'benchmarking' },
+  { family: 6, prefix: '2001:db8::', len: 32, label: 'documentation' },
+  { family: 6, prefix: '2001:10::', len: 28, label: 'ORCHID' },
+  { family: 6, prefix: '2001:20::', len: 28, label: 'ORCHIDv2' },
+  { family: 6, prefix: '2002::', len: 16, label: '6to4', carries: [{ shift: 80n }] },
+  { family: 6, prefix: '3fff::', len: 20, label: 'documentation' },
+  { family: 6, prefix: '5f00::', len: 16, label: 'SRv6 SIDs' },
+  { family: 6, prefix: 'fc00::', len: 7, label: 'unique local' },
+  { family: 6, prefix: 'fe80::', len: 10, label: 'link-local' },
+  { family: 6, prefix: 'fec0::', len: 10, label: 'site-local' },
+  { family: 6, prefix: 'ff00::', len: 8, label: 'multicast' },
+];
+const ROWS = TABLE.map((r) => ({ ...r, net: parseAddress(r.prefix)!.n }));
+const inRow = (a: ParsedAddress, r: (typeof ROWS)[number]): boolean => {
+  if (a.family !== r.family) return false;
+  const shift = BigInt((a.family === 4 ? 32 : 128) - r.len);
+  return a.n >> shift === r.net >> shift;
+};
+const carried = (n: bigint, c: Carried): bigint => { const v = (n >> c.shift) & 0xffffffffn; return c.invert ? v ^ 0xffffffffn : v; };
+
+/** The table's verdict and the IPv4 addresses the address carries (for the comparison with this machine's own). */
+function judge(a: ParsedAddress): { problem: string | null; inner: bigint[] } {
+  for (const r of ROWS) {
+    if (!inRow(a, r)) continue;
+    if (r.carries === undefined) return { problem: r.label, inner: [] };
+    const inner = r.carries.map((c) => carried(a.n, c));
+    for (const v of inner) { const p = judge({ family: 4, n: v }).problem; if (p !== null) return { problem: `${r.label} ${p}`, inner }; }
+    return { problem: null, inner };
+  }
+  // IPv6 outside the global unicast block 2000::/3 is not routable on the internet, whatever the table forgets.
+  if (a.family === 6 && a.n >> 125n !== 1n) return { problem: 'not global unicast', inner: [] };
+  return { problem: null, inner: [] };
+}
+
+/** This machine's interface addresses, parsed (zones dropped), unparsable ones ignored. */
+function localAddressSet(addresses: Iterable<string>): Set<string> {
+  const out = new Set<string>();
+  for (const s of addresses) { const p = parseAddress(s); if (p !== null) out.add(`${p.family}:${p.n}`); }
+  return out;
 }
 
 /**
- * Why the proxy must not dial `address`, or null when it is a public unicast address: loopback, unspecified,
- * private, link-local, shared (CGNAT), multicast and reserved IPv4; and IPv6 loopback, unspecified, unique
- * local, link-local, multicast, and IPv4-mapped, compatible or NAT64 forms of a refused IPv4 address.
- * Anything that does not parse is refused.
+ * Why the proxy must not dial `address`, or null when it is a public unicast address that is not this machine's.
+ * The address is read as a number first, so no spelling slips through; anything that does not parse is refused.
+ * Then every row of the special-purpose table is tried, IPv4 carried inside IPv6 judged by itself, and finally
+ * the address and any IPv4 it carries are compared with `local`, the addresses of the machine's own interfaces.
  */
-export function addressProblem(address: string): string | null {
-  const fam = isIP(address);
-  if (fam === 4) return v4Problem(v4(address)!);
-  if (fam !== 6) return 'not an IP address';
-  const g = v6Groups(address);
-  if (g === null) return 'not an IP address';
-  if (g.every((x) => x === 0)) return 'unspecified';
-  if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return 'loopback';
-  const embedded = [(g[6]! >> 8) & 255, g[6]! & 255, (g[7]! >> 8) & 255, g[7]! & 255];
-  if (g.slice(0, 5).every((x) => x === 0) && (g[5] === 0xffff || g[5] === 0)) return v4Problem(embedded) === null ? null : `IPv4 ${v4Problem(embedded)}`;
-  if (g[0] === 0x64 && g[1] === 0xff9b) return v4Problem(embedded) === null ? null : `IPv4 ${v4Problem(embedded)}`;
-  if ((g[0]! & 0xfe00) === 0xfc00) return 'unique local';
-  if ((g[0]! & 0xffc0) === 0xfe80) return 'link-local';
-  if ((g[0]! & 0xff00) === 0xff00) return 'multicast';
+export function addressProblem(address: string, local: Iterable<string> = []): string | null {
+  const a = parseAddress(address);
+  if (a === null) return 'not an IP address';
+  const { problem, inner } = judge(a);
+  if (problem !== null) return problem;
+  const mine = localAddressSet(local);
+  if (mine.has(`${a.family}:${a.n}`) || inner.some((v) => mine.has(`4:${v}`))) return 'this machine';
   return null;
 }
 

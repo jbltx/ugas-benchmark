@@ -42,6 +42,41 @@ describe('address check', () => {
   it.each(['8.8.8.8', '104.18.0.1', '2606:4700::1', '::ffff:8.8.8.8'])('takes the public address %s', (a) => {
     expect(addressProblem(a)).toBeNull();
   });
+  // One address from every row of the table, with the label it must be refused under.
+  it.each([
+    ['0.1.2.3', 'unspecified'], ['10.0.0.1', 'private'], ['100.64.0.1', 'shared address space'], ['127.0.0.1', 'loopback'],
+    ['169.254.1.1', 'link-local'], ['172.31.255.255', 'private'], ['192.0.0.8', 'IETF protocol assignments'], ['192.0.2.1', 'documentation'],
+    ['192.31.196.1', 'AS112'], ['192.52.193.1', 'AMT'], ['192.88.99.1', '6to4 relay anycast'], ['192.168.0.1', 'private'],
+    ['192.175.48.1', 'AS112'], ['198.18.0.1', 'benchmarking'], ['198.51.100.1', 'documentation'], ['203.0.113.1', 'documentation'],
+    ['224.0.0.1', 'multicast'], ['240.0.0.1', 'reserved'], ['255.255.255.255', 'broadcast'],
+    ['::', 'unspecified'], ['::1', 'loopback'], ['::ffff:10.0.0.1', 'IPv4-mapped private'], ['::10.0.0.1', 'IPv4-compatible private'],
+    ['::ffff:0:10.0.0.1', 'IPv4-translated private'], ['64:ff9b::7f00:1', 'NAT64 loopback'], ['64:ff9b:1::1', 'local-use NAT64'],
+    ['100::1', 'discard-only'], ['2001::ffff:ffff:80ff:fffe', 'Teredo loopback'], ['2001:2::1', 'benchmarking'], ['2001:db8::1', 'documentation'],
+    ['2001:10::1', 'ORCHID'], ['2001:20::1', 'ORCHIDv2'], ['2002:c0a8:101::1', '6to4 private'], ['3fff::1', 'documentation'],
+    ['5f00::1', 'SRv6 SIDs'], ['fc00::1', 'unique local'], ['fd12::1', 'unique local'], ['fe80::1', 'link-local'], ['fec0::1', 'site-local'],
+    ['ff02::1', 'multicast'], ['4000::1', 'not global unicast'],
+  ])('refuses the table row of %s as %s', (a, label) => {
+    expect(addressProblem(a)).toBe(label);
+  });
+  it.each([
+    ['::FFFF:127.0.0.1', 'IPv4-mapped loopback'], ['0:0:0:0:0:ffff:7f00:1', 'IPv4-mapped loopback'], ['0000:0000::0001', 'loopback'],
+    ['[::1]', 'loopback'], ['fe80::1%en0', 'link-local'], ['[fe80::1%25en0]', 'link-local'], ['2002:7f00:1::', '6to4 loopback'],
+    ['2001:0:4136:e378:8000:63bf:80ff:fffe', 'Teredo loopback'],
+    ['127.000.000.001', 'not an IP address'], ['0177.0.0.1', 'not an IP address'], ['::ffff:0177.0.0.1', 'not an IP address'],
+    ['2130706433', 'not an IP address'], ['127.1', 'not an IP address'], ['0x7f.0.0.1', 'not an IP address'], ['1::2::3', 'not an IP address'],
+    ['12345::1', 'not an IP address'], ['', 'not an IP address'], ['[8.8.8.8]', 'not an IP address'],
+  ])('reads the spelling %s by its number: %s', (a, label) => {
+    expect(addressProblem(a)).toBe(label);
+  });
+  it.each(['2001:0:4136:e378:8000:63bf:f7f7:f7f7', '2002:808:808::1', '64:ff9b::808:808', '[2606:4700::1]', '2606:4700:0000::0001'])('takes the public address %s carried in another form', (a) => {
+    expect(addressProblem(a)).toBeNull();
+  });
+  it('refuses an address assigned to this machine, whatever its spelling', () => {
+    expect(addressProblem('8.8.4.4', ['8.8.4.4'])).toBe('this machine');
+    expect(addressProblem('2606:4700:0:0::1', ['2606:4700::1'])).toBe('this machine');
+    expect(addressProblem('::ffff:8.8.4.4', ['8.8.4.4'])).toBe('this machine');
+    expect(addressProblem('2606:4700::2', ['2606:4700::1', 'fe80::1%en0', 'garbage'])).toBeNull();
+  });
 });
 
 describe('recorded contacts', () => {
