@@ -1,0 +1,34 @@
+// pnpm bench:site --results <dir> --out <dir> [--preview] [--viewer <relative path>]
+// Exit status: 0 when the site was written, 2 on a usage error or a refusal (nothing written), 1 on an unexpected error.
+import { buildSite, SiteError } from './build.ts';
+import { parseViewerPath } from './viewer.ts';
+
+const USAGE = 'usage: pnpm bench:site --results <dir> --out <dir> [--preview] [--viewer <relative URL path>]';
+
+function parse(argv: string[]): { results: string; out: string; preview: boolean; viewer: string | null } {
+  let results: string | null = null;
+  let out: string | null = null;
+  let preview = false;
+  let viewer: string | null = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    const value = () => { const v = argv[i + 1]; if (v === undefined || v.startsWith('--')) throw new SiteError(`${a} needs a value\n${USAGE}`); i += 1; return v; };
+    if (a === '--results') results = value();
+    else if (a === '--out') out = value();
+    else if (a === '--viewer') viewer = parseViewerPath(value());
+    else if (a === '--preview') preview = true;
+    else throw new SiteError(`unknown argument ${JSON.stringify(a)}\n${USAGE}`);
+  }
+  if (results === null || out === null) throw new SiteError(USAGE);
+  return { results, out, preview, viewer };
+}
+
+let status = 0;
+try {
+  for (const line of buildSite(parse(process.argv.slice(2)))) console.log(line);
+} catch (e) {
+  const known = e instanceof SiteError || (e instanceof Error && e.message.startsWith('--viewer'));
+  console.error(`bench:site: ${e instanceof Error ? e.message : String(e)}`);
+  status = known ? 2 : 1;
+}
+process.exitCode = status;

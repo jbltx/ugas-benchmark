@@ -15,7 +15,8 @@
     "grade": "node src/cli.ts",
     "bench": "node src/runner/cli.ts",
     "bench:python-env": "node src/runner/python-env-cli.ts",
-    "bench:skills": "node src/runner/skills-lock-cli.ts"
+    "bench:skills": "node src/runner/skills-lock-cli.ts",
+    "bench:site": "node src/site/cli.ts"
   },
   "dependencies": {
     "@ugas/spec": "catalog:",
