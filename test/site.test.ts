@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,12 +10,12 @@ import { FakeDriver } from '../src/runner/fake.ts';
 import { runOne } from '../src/runner/run.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
-import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, slug, slugs, stage, taskSlug, type SiteLimits } from '../src/site/build.ts';
+import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
 import { MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, siteData, summarise, type RunSummary } from '../src/site/model.ts';
 import { indexPage, MAX_MATRIX_CELLS, PREVIEW_BANNER } from '../src/site/render.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
-import { MAX_DEPTH } from '../src/grader/tree.ts';
+import { MAX_DEPTH, readDirBounded } from '../src/grader/tree.ts';
 import { MAX_LAYOUT_NAME_BYTES } from '../src/runner/layout.ts';
 import { copyOutput } from '../src/runner/output.ts';
 import { fakeSkills, tmp } from './runner/helpers.ts';
@@ -870,5 +870,122 @@ describe('index size', () => {
     expect(html).toContain(`${n} tasks and ${n} configurations make ${n * n} cells`);
     expect(html.length).toBeLessThan(n * 4000);
     expect(stableStringify(data).length).toBeLessThan(n * 4000);
+  });
+});
+
+describe('read failures follow who wrote the input', () => {
+  const failing = (code: string) => Object.assign(new Error(`${code}: injected`), { code });
+  /** Seams whose `call` throws `code` for exactly `path`, and acts as the real call everywhere else. */
+  const lstatFails = (path: string, code: string): Partial<SiteIo> => ({ lstat: (p) => { if (p === path) throw failing(code); return lstatSync(p); } });
+  const readDirFails = (path: string, code: string): Partial<SiteIo> => ({ readDir: (p, n) => { if (p === path) throw failing(code); return readDirBounded(p, n); } });
+  const openFails = (path: string, code: string): Partial<SiteIo> => ({ open: (p, f) => { if (p === path) throw failing(code); return openSync(p, f); } });
+  const run = (res: string, seam: Partial<SiteIo>, out = join(tmp('ugas-site-out-'), 'site'), tasksDir?: string) => ({ out, said: () => buildSite({ results: res, out, preview: false, viewer: null, tasksDir, seams: { io: seam } }) });
+  const runPageOf = (out: string) => readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
+
+  it.each(['EACCES', 'EPERM', 'ELOOP', 'EIO', 'ENAMETOOLONG', 'EMFILE', 'EWHATEVER'])('refuses when a run directory cannot be inspected (%s), naming the path and the code and writing nothing', (code) => {
+    const res = realpathSync(results([good(), good('fake-b')]));
+    const at = join(res, 'b', 'fireball', '2');
+    const r = run(res, lstatFails(at, code));
+    expect(r.said).toThrow(new SiteError(`--results: ${at} cannot be inspected (${code}); nothing written`));
+    expect(existsSync(r.out)).toBe(false);
+  });
+
+  it('refuses when a batch, a task, a record or summary.json cannot be inspected', () => {
+    const res = realpathSync(results([good()]));
+    writeFileSync(join(res, 'b', 'summary.json'), '{}');
+    for (const rel of ['b', 'b/fireball', 'b/fireball/1/record.json', 'b/summary.json']) {
+      const at = join(res, ...rel.split('/'));
+      expect(run(res, lstatFails(at, 'EACCES')).said, rel).toThrow(`--results: ${at} cannot be inspected (EACCES)`);
+    }
+  });
+
+  it('refuses when a layout directory cannot be listed, and when a record cannot be opened', () => {
+    const res = realpathSync(results([good()]));
+    const task = join(res, 'b', 'fireball');
+    expect(run(res, readDirFails(task, 'EACCES')).said).toThrow(`--results: ${task}/ cannot be read (EACCES); nothing written`);
+    expect(run(res, openFails(join(task, '1', 'record.json'), 'EIO')).said).toThrow(/b\/fireball\/1\/record\.json: cannot be read \(EIO\)/);
+  });
+
+  it('skips a listed entry proven gone (ENOENT), and says so', () => {
+    const res = realpathSync(results([good(), good('fake-b')]));
+    const said = run(res, lstatFails(join(res, 'b', 'fireball', '2'), 'ENOENT')).said();
+    expect(said[0]).toMatch(/for 1 runs read, 1 entries skipped$/);
+    expect(said[1]).toBe('skipped b/fireball/2: went away while the results were read');
+  });
+
+  it('refuses when --results or an existing site marker cannot be checked', () => {
+    const res = realpathSync(results([good()]));
+    expect(run(res, lstatFails(res, 'EACCES')).said).toThrow(`--results ${res} cannot be checked (EACCES); nothing written`);
+    const out = build(res);
+    const marker = join(realpathSync(out), MARKER);
+    expect(run(res, lstatFails(marker, 'EACCES'), out).said).toThrow(`${marker} cannot be checked (EACCES)`);
+    expect(run(res, readDirFails(realpathSync(out), 'EMFILE'), out).said).toThrow(/--out .* cannot be read \(EMFILE\); nothing written/);
+  });
+
+  it('never refuses over the agent archive: each failure is a note with its code', () => {
+    const res = realpathSync(results([good()], { 'a.txt': 'a', 'sub/b.txt': 'b' }));
+    const archive = join(res, 'b', 'fireball', '1', 'ugas');
+    const plain = build(res);
+    for (const [seam, note] of [
+      [lstatFails(archive, 'EACCES'), 'ugas cannot be read (EACCES), not shown'],
+      [lstatFails(join(archive, 'a.txt'), 'EIO'), 'a.txt: cannot be read (EIO), not shown'],
+      [readDirFails(join(archive, 'sub'), 'EACCES'), 'sub/: cannot be read (EACCES), not shown'],
+      [openFails(join(archive, 'a.txt'), 'ELOOP'), 'cannot be read (ELOOP), not shown'],
+    ] as const) {
+      const r = run(res, seam);
+      expect(r.said()[0]).toMatch(/for 1 runs read, 0 entries skipped$/);
+      expect(runPageOf(r.out)).toContain(note);
+      expect(readFileSync(join(r.out, 'data.json'), 'utf8')).toBe(readFileSync(join(plain, 'data.json'), 'utf8'));
+    }
+  });
+
+  it('never refuses over repository task files: an unreadable one is a page note with its code', () => {
+    const res = realpathSync(results([good()]));
+    const tasksDir = realpathSync(TASKS);
+    for (const [seam, note] of [
+      [openFails(join(tasksDir, 'fireball', 'brief.md'), 'EACCES'), 'brief.md cannot be read (EACCES).'],
+      [openFails(join(tasksDir, 'fireball', 'task.json'), 'EIO'), 'task.json cannot be read (EIO).'],
+      [lstatFails(join(tasksDir, 'fireball'), 'EPERM'), 'The task folder cannot be read (EPERM).'],
+    ] as const) {
+      const r = run(res, seam, undefined, tasksDir);
+      r.said();
+      expect(readFileSync(join(r.out, 'tasks', 'fireball.html'), 'utf8')).toContain(note);
+    }
+  });
+
+  const root = process.getuid?.() === 0;
+  if (root) console.info('skipping the mode-bit test of a task directory without search permission: running as root, mode bits do not stop access');
+  it.skipIf(root)('refuses a task directory that can be listed but not searched (mode 0444)', () => {
+    const res = realpathSync(results([good()]));
+    const task = join(res, 'b', 'fireball');
+    chmodSync(task, 0o444);
+    try {
+      expect(() => build(res)).toThrow(`--results: ${join(task, '1')} cannot be inspected (EACCES); nothing written`);
+    } finally { chmodSync(task, 0o755); }
+  });
+});
+
+describe('skipped entries well above the old crash point', () => {
+  it('counts them all, shows the first by path whatever the listing order, and holds only those', () => {
+    const res = realpathSync(results([good()]));
+    const task = join(res, 'b', 'fireball');
+    const extra = Array.from({ length: 150_000 }, (_, i) => `n${String(150_000 - i).padStart(6, '0')}`);
+    const io: Partial<SiteIo> = { readDir: (p, n) => (p === task ? { names: ['1', ...extra], over: false } : readDirBounded(p, n)) };
+    const said = buildSite({ results: res, out: join(tmp('ugas-site-out-'), 'site'), preview: false, viewer: null, seams: { io } });
+    expect(said[0]).toMatch(/^published the site: \d+ files for 1 runs read, 150000 entries skipped$/);
+    expect(said.slice(1)).toEqual([
+      ...Array.from({ length: 20 }, (_, i) => `skipped b/fireball/n${String(i + 1).padStart(6, '0')}: not a run directory`),
+      'skipped 149980 more entries (limit MAX_SKIPPED_SHOWN)',
+    ]);
+  });
+
+  it('keeps the smallest entries in a bounded report, in any insertion order', () => {
+    const r = new SkipReport(3);
+    for (const rel of ['e', 'b', 'd', 'a', 'c', 'a']) r.add({ rel, why: 'x' });
+    expect(r.total).toBe(6);
+    expect(r.shown.map((s) => s.rel)).toEqual(['a', 'a', 'b']);
+    const none = new SkipReport(0);
+    none.add({ rel: 'a', why: 'x' });
+    expect([none.total, none.shown.length]).toEqual([1, 0]);
   });
 });

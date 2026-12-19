@@ -2,9 +2,9 @@
 // once into a fresh sibling directory of --out, which is moved into place by rename. A refusal removes
 // that directory and leaves --out as it was. Only a bounded summary of each run stays in memory.
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmdirSync, rmSync, writeFileSync, type Stats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { kindOf, MAX_DEPTH, readDirBounded, type TreeEntry } from '../grader/tree.ts';
+import { MAX_DEPTH, readDirBounded, type EntryKind, type TreeEntry } from '../grader/tree.ts';
 import { compareStrings } from '../grader/util.ts';
 import { canonical } from '../outputs.ts';
 import { contains } from '../paths.ts';
@@ -71,8 +71,48 @@ export const TRACKED_DIRS = ['.changeset', '.github', 'python', 'sandbox', 'sche
 
 export class SiteError extends Error {}
 
-/** Test seams: the removal of the old site after publication. */
-export interface PublishSeams { removeBackup?: (path: string) => void }
+/**
+ * The file system calls the builder reads with. Tests replace one to make a given call fail with a given
+ * code for a given path, so no test depends on mode bits (which do not stop root).
+ */
+export interface SiteIo {
+  lstat: (path: string) => Stats;
+  /** The names in a directory, sorted, or `over` when it holds more than `limit` (see `readDirBounded`). */
+  readDir: (path: string, limit: number) => { names: string[]; over: boolean };
+  open: (path: string, flags: number) => number;
+}
+const REAL_IO: SiteIo = { lstat: (p) => lstatSync(p), readDir: readDirBounded, open: (p, f) => openSync(p, f) };
+/** The calls in use; `buildSite` sets them from its seams for the length of one build. */
+let io: SiteIo = REAL_IO;
+
+/** Test seams: the removal of the old site after publication, and the file system calls the builder reads with. */
+export interface PublishSeams { removeBackup?: (path: string) => void; io?: Partial<SiteIo> }
+
+/** Error codes that prove a path is absent: ENOENT, and ENOTDIR (a component of the path is not a directory). */
+const ABSENT_CODES: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR']);
+
+/**
+ * The one rule for a failed file system call: `absent` only for a code that proves the path is not there;
+ * any other code (EACCES, EPERM, ELOOP, EIO, ENAMETOOLONG, EMFILE, unknown) is a failure the caller must
+ * report with the code. An error with no code is not a file system error and is rethrown, as is a SiteError.
+ */
+export function fsFailure(e: unknown): { absent: boolean; code: string } {
+  const code = (e as NodeJS.ErrnoException)?.code;
+  if (e instanceof SiteError || typeof code !== 'string') throw e;
+  return { absent: ABSENT_CODES.has(code), code };
+}
+
+/** What `path` is, without following a symlink: its kind and size, `absent`, or the code of a failure to inspect it. */
+type Inspected = { kind: EntryKind; size: number } | { kind: 'absent' } | { kind: 'error'; code: string };
+function inspect(path: string): Inspected {
+  try {
+    const st = io.lstat(path);
+    return { kind: st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other', size: st.size };
+  } catch (e) {
+    const f = fsFailure(e);
+    return f.absent ? { kind: 'absent' } : { kind: 'error', code: f.code };
+  }
+}
 
 export interface BuildOptions { results: string; out: string; preview: boolean; viewer: string | null; tasksDir?: string; limits?: Partial<SiteLimits>; seams?: PublishSeams }
 
@@ -120,7 +160,7 @@ export function slugs(inputs: Iterable<string>): Map<string, string> {
   const digits = new Map(all.map((s) => [s, SLUG_DIGEST]));
   for (;;) {
     const groups = new Map<string, string[]>();
-    for (const s of all) { const k = foldName(slug(s, digits.get(s)!)); groups.set(k, [...(groups.get(k) ?? []), s]); }
+    for (const s of all) { const k = foldName(slug(s, digits.get(s)!)); const g = groups.get(k); if (g) g.push(s); else groups.set(k, [s]); }
     const clashing = [...groups.values()].filter((g) => g.length > 1).flat();
     if (clashing.length === 0) return new Map(all.map((s) => [s, slug(s, digits.get(s)!)]));
     const stuck = clashing.filter((s) => digits.get(s) === SLUG_DIGEST_FULL);
@@ -166,7 +206,7 @@ export class SiteFiles {
 
 /** Read at most `max` bytes of a regular file without following a symlink at its last component. `size` is the opened file's size. */
 function readBounded(path: string, max: number): { bytes: Buffer; size: number } {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const fd = io.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new SiteError('not a regular file');
@@ -198,16 +238,47 @@ function replayPath(runSlug: string, i: number, name: string): string {
 // | Input                                         | Written by          | May refuse the build?                         |
 // |-----------------------------------------------|---------------------|-----------------------------------------------|
 // | `<batch>/<task>/<n>/` directories             | runner (layout)     | yes: unreadable, over MAX_COLLECTION_ENTRIES  |
+// |                                               |                     | or any entry that cannot be inspected         |
 // | `<run>/record.json` (with its scenarios)      | runner              | yes: not a file, too large, invalid, gated    |
 // | `<batch>/summary.json`                        | runner              | never read                                    |
 // | dot names (`.snapshot-*`, scratch)            | runner, agent data  | never read                                    |
 // | `<run>/ugas/` archive                         | agent               | never: listed and embedded up to presentation |
 // |                                               |                     | limits, the rest named in a note on its page  |
-// | `tasks/<id>/task.json`, `brief.md`            | repository          | never: a missing or bad file is a page note   |
+// | `tasks/<id>/task.json`, `brief.md`            | repository          | never: a missing, unreadable or bad file is a |
+// |                                               |                     | page note with the code. They describe a task |
+// |                                               |                     | and hold no result, so no leaderboard entry   |
+// |                                               |                     | depends on them.                              |
+//
+// A runner-owned path is taken as absent only on a code that proves it (`fsFailure`); any other failure
+// refuses the build naming the path and the code. "Skipped" is only for an entry positively identified as
+// something the layout has no place for. An agent-written path never refuses: a failure is a note with the code.
 // | `--viewer` path                               | user                | yes: checked before anything is read          |
 
 /** One entry discovery met where the layout has no place for it, with the reason. */
 export interface Skipped { rel: string; why: string }
+
+const compareSkipped = (a: Skipped, b: Skipped) => compareStrings(a.rel, b.rel) || compareStrings(a.why, b.why);
+
+/**
+ * The skipped entries as reported: the total count, and the first `keep` by path in code-unit order (then
+ * reason), whatever the order they were met in. Holds at most `keep` entries, however many are skipped.
+ */
+export class SkipReport {
+  total = 0;
+  readonly shown: Skipped[] = [];
+  readonly keep: number;
+  constructor(keep: number) { this.keep = keep; }
+  add(s: Skipped): void {
+    this.total += 1;
+    const sh = this.shown;
+    if (this.keep <= 0 || (sh.length >= this.keep && compareSkipped(s, sh[sh.length - 1]) >= 0)) return;
+    let lo = 0;
+    let hi = sh.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (compareSkipped(sh[mid], s) <= 0) lo = mid + 1; else hi = mid; }
+    sh.splice(lo, 0, s);
+    if (sh.length > this.keep) sh.pop();
+  }
+}
 
 /**
  * The run directories under `root` (canonical, the results root the runner writes with `--out`), found by
@@ -223,44 +294,56 @@ export interface Skipped { rel: string; why: string }
  *   not named as a run number, a batch without tasks, a task without runs, a run without a record (an
  *   interrupted run). Nothing the runner wrote is left out without being counted.
  */
-function findRuns(root: string, lim: SiteLimits): { runs: Array<{ rel: string; recordKind: string }>; skipped: Skipped[] } {
+function findRuns(root: string, lim: SiteLimits, skipped: SkipReport): Array<{ rel: string; recordKind: string }> {
   const runs: Array<{ rel: string; recordKind: string }> = [];
-  const skipped: Skipped[] = [];
   let seen = 0;
   /** The names in `rel` (relative to root, '' for the root), dot names left out; within the collection limit. */
   const list = (rel: string): string[] => {
     let read;
-    try { read = readDirBounded(rel ? join(root, rel) : root, lim.collectionEntries - seen); } catch (e) {
-      throw new SiteError(`--results: ${rel || '.'}/ cannot be read (${(e as NodeJS.ErrnoException).code ?? 'error'}); nothing written`);
+    // A directory just listed or inspected is read whole or the build refuses, whatever the code: ENOENT here
+    // means it went away while the results were read, and what it held cannot be counted.
+    try { read = io.readDir(rel ? join(root, rel) : root, lim.collectionEntries - seen); } catch (e) {
+      throw new SiteError(`--results: ${join(root, rel)}/ cannot be read (${fsFailure(e).code}); nothing written`);
     }
     if (read.over) throw new SiteError(`--results: more than ${lim.collectionEntries} entries searched for records (limit MAX_COLLECTION_ENTRIES, reached in ${rel || '.'}/); nothing written`);
     seen += read.names.length;
     return read.names.filter((n) => !n.startsWith('.')).sort(compareStrings);
   };
-  const isDir = (rel: string) => kindOf(join(root, rel))?.kind === 'dir';
+  /** What a listed entry is; refuses when it cannot be inspected. `absent`: it went away after the listing. */
+  const kind = (rel: string): EntryKind | 'absent' => {
+    const k = inspect(join(root, rel));
+    if (k.kind === 'error') throw new SiteError(`--results: ${join(root, rel)} cannot be inspected (${k.code}); nothing written`);
+    return k.kind;
+  };
+  const gone = 'went away while the results were read';
   for (const batch of list('')) {
-    if (!isDir(batch)) { skipped.push({ rel: batch, why: 'not a batch directory' }); continue; }
+    const bk = kind(batch);
+    if (bk !== 'dir') { skipped.add({ rel: batch, why: bk === 'absent' ? gone : 'not a batch directory' }); continue; }
     let tasks = 0;
     for (const task of list(batch)) {
       const taskRel = `${batch}/${task}`;
-      if (task === SUMMARY_FILE && kindOf(join(root, taskRel))?.kind === 'file') continue;
-      if (!isDir(taskRel)) { skipped.push({ rel: taskRel, why: 'not a task directory' }); continue; }
+      const tk = kind(taskRel);
+      if (task === SUMMARY_FILE && tk === 'file') continue;
+      if (tk !== 'dir') { skipped.add({ rel: taskRel, why: tk === 'absent' ? gone : 'not a task directory' }); continue; }
       tasks += 1;
       let found = 0;
       for (const n of list(taskRel)) {
         const runRel = `${taskRel}/${n}`;
-        if (!isRunNumber(n) || !isDir(runRel)) { skipped.push({ rel: runRel, why: 'not a run directory' }); continue; }
+        if (!isRunNumber(n)) { skipped.add({ rel: runRel, why: 'not a run directory' }); continue; }
+        const rk = kind(runRel);
+        if (rk !== 'dir') { skipped.add({ rel: runRel, why: rk === 'absent' ? gone : 'not a run directory' }); continue; }
         found += 1;
         const names = list(runRel);
-        if (!names.includes(RECORD_FILE)) { skipped.push({ rel: runRel, why: `no ${RECORD_FILE} (an interrupted run)` }); continue; }
+        if (!names.includes(RECORD_FILE)) { skipped.add({ rel: runRel, why: `no ${RECORD_FILE} (an interrupted run)` }); continue; }
         if (runs.length >= lim.records) throw new SiteError(`--results: more than ${lim.records} records (limit MAX_RECORDS, reached at ${runRel}/${RECORD_FILE}); nothing written`);
-        runs.push({ rel: runRel, recordKind: kindOf(join(root, runRel, RECORD_FILE))?.kind ?? 'missing' });
+        const ck = kind(`${runRel}/${RECORD_FILE}`);
+        runs.push({ rel: runRel, recordKind: ck === 'absent' ? 'missing' : ck });
       }
-      if (found === 0) skipped.push({ rel: taskRel, why: 'a task directory without runs' });
+      if (found === 0) skipped.add({ rel: taskRel, why: 'a task directory without runs' });
     }
-    if (tasks === 0) skipped.push({ rel: batch, why: 'a batch directory without tasks' });
+    if (tasks === 0) skipped.add({ rel: batch, why: 'a batch directory without tasks' });
   }
-  return { runs: runs.sort((a, b) => compareStrings(a.rel, b.rel)), skipped: skipped.sort((a, b) => compareStrings(a.rel, b.rel)) };
+  return runs.sort((a, b) => compareStrings(a.rel, b.rel));
 }
 
 /**
@@ -272,31 +355,32 @@ function findRuns(root: string, lim: SiteLimits): { runs: Array<{ rel: string; r
  */
 export function listArchive(root: string, rel: string, lim: SiteLimits): { entries: TreeEntry[]; notes: string[] } {
   const dir = join(root, rel, ARCHIVE_DIR);
-  const k = kindOf(dir);
-  if (k === null) return { entries: [], notes: [] };
+  const k = inspect(dir);
+  if (k.kind === 'absent') return { entries: [], notes: [] };
+  if (k.kind === 'error') return { entries: [], notes: [`${ARCHIVE_DIR} cannot be read (${k.code}), not shown`] };
   if (k.kind !== 'dir') return { entries: [], notes: [`${ARCHIVE_DIR} is a ${k.kind === 'symlink' ? 'symlink' : k.kind === 'file' ? 'file' : 'special file'}, not shown`] };
   const entries: TreeEntry[] = [];
   const notes: string[] = [];
   const queue: Array<{ rel: string; depth: number }> = [{ rel: '', depth: 0 }];
-  walk: while (queue.length > 0) {
-    const { rel: d, depth } = queue.shift()!;
+  walk: for (let next = 0; next < queue.length; next += 1) {
+    const { rel: d, depth } = queue[next];
     let names: string[];
     try {
-      const read = readDirBounded(d ? join(dir, d) : dir, lim.runArchiveEntries - entries.length);
+      const read = io.readDir(d ? join(dir, d) : dir, lim.runArchiveEntries - entries.length);
       if (read.over) { notes.push(`listing stopped after ${entries.length} entries (limit MAX_RUN_ARCHIVE_ENTRIES)`); break walk; }
       names = read.names;
-    } catch { notes.push(`${d || '.'}/: cannot be read, not shown`); continue; }
+    } catch (e) { notes.push(`${d || '.'}/: cannot be read (${fsFailure(e).code}), not shown`); continue; }
     for (const name of names) {
       const childRel = d ? `${d}/${name}` : name;
-      const c = kindOf(join(dir, childRel));
-      if (c === null) { notes.push(`${childRel}: cannot be read, not shown`); continue; }
-      entries.push({ rel: childRel, ...c });
+      const c = inspect(join(dir, childRel));
+      if (c.kind === 'absent' || c.kind === 'error') { notes.push(`${childRel}: cannot be read (${c.kind === 'error' ? c.code : 'ENOENT'}), not shown`); continue; }
+      entries.push({ rel: childRel, kind: c.kind, size: c.size });
       if (c.kind !== 'dir') continue;
       if (depth + 1 < MAX_DEPTH) { queue.push({ rel: childRel, depth: depth + 1 }); continue; }
       // The runner keeps a directory at its depth cap empty; anything in one here is named, not listed.
-      let empty: boolean;
-      try { empty = !readDirBounded(join(dir, childRel), 0).over; } catch { empty = false; }
-      if (!empty) notes.push(`${childRel}/: deeper than ${MAX_DEPTH} levels, not listed`);
+      try {
+        if (io.readDir(join(dir, childRel), 0).over) notes.push(`${childRel}/: deeper than ${MAX_DEPTH} levels, not listed`);
+      } catch (e) { notes.push(`${childRel}/: deeper than ${MAX_DEPTH} levels and cannot be read (${fsFailure(e).code}), not listed`); }
     }
   }
   return { entries: entries.sort((a, b) => compareStrings(a.rel, b.rel)), notes };
@@ -307,13 +391,13 @@ export function listArchive(root: string, rel: string, lim: SiteLimits): { entri
  * `files` as its record is read, so that only a RunSummary of each stays in memory. Without `preview`,
  * a record the publishing gate refuses is named and not rendered. Throws a SiteError naming each bad run.
  */
-export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: Skipped[] }): Loaded[] {
+export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: SkipReport }): Loaded[] {
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   const bad: string[] = [];
   const refused: string[] = [];
   const out: Loaded[] = [];
-  const { runs, skipped } = findRuns(root, lim);
-  opts.skipped?.push(...skipped);
+  const skipped = opts.skipped ?? new SkipReport(lim.skippedShown);
+  const runs = findRuns(root, lim, skipped);
   const runSlugs = slugs(runs.map((x) => x.rel));
   for (const { rel, recordKind } of runs) {
     const recordRel = `${rel}/${RECORD_FILE}`;
@@ -321,7 +405,7 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     if (recordKind !== 'file') { bad.push(`${recordRel}: not a regular file (a symlink is never followed)`); continue; }
     let read;
     try { read = readBounded(path, lim.recordBytes); } catch (err) {
-      bad.push(`${recordRel}: cannot be read (${err instanceof SiteError ? err.message : (err as NodeJS.ErrnoException).code ?? 'error'})`); continue;
+      bad.push(`${recordRel}: cannot be read (${err instanceof SiteError ? err.message : fsFailure(err).code})`); continue;
     }
     if (read.size > lim.recordBytes) { bad.push(`${recordRel}: ${read.size} bytes, more than ${lim.recordBytes} (limit MAX_RECORD_BYTES)`); continue; }
     let record: unknown;
@@ -361,7 +445,7 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
   if (refused.length > 0) {
     throw new SiteError(`refused to build a publishable site, nothing written; these records cannot be published (use --preview for a marked preview):\n${refused.map((x) => `  ${x}`).join('\n')}`);
   }
-  if (out.length === 0) throw new SiteError(`--results holds no run at <batch>/<task>/<n>/${RECORD_FILE}${skipped.length > 0 ? ` (${skipped.length} entries skipped)` : ''}; nothing written`);
+  if (out.length === 0) throw new SiteError(`--results holds no run at <batch>/<task>/<n>/${RECORD_FILE}${skipped.total > 0 ? ` (${skipped.total} entries skipped)` : ''}; nothing written`);
   return out;
 }
 
@@ -384,8 +468,8 @@ function agentFiles(root: string, rel: string, entries: TreeEntry[], listNotes: 
       } else text = new TextDecoder('utf-8').decode(bytes); // cut mid-file: a split last character shows as a replacement mark
       used += bytes.length;
       files.push({ rel: name, text, note: size > room ? `truncated: showing ${bytes.length} of ${size} bytes` : null });
-    } catch {
-      files.push({ rel: name, text: null, note: 'cannot be read, not shown' });
+    } catch (e) {
+      files.push({ rel: name, text: null, note: `cannot be read (${e instanceof SiteError ? e.message : fsFailure(e).code}), not shown` });
     }
   }
   const notes = [...(mine.length > lim.embedFiles ? [`truncated: showing ${lim.embedFiles} of ${mine.length} entries`] : []), ...listNotes];
@@ -397,16 +481,33 @@ function taskInfo(tasksDir: string, id: string, briefSha: Set<string>): { title:
   // The folder name is the repository's, so the layout's source-name rule applies, not MAX_NAME_BYTES.
   if (!PLAIN_TASK.test(id) || layoutNameProblem(id) !== null) return { title: null, brief: null, note: 'The task id is not a task folder name.' };
   const dir = join(tasksDir, id);
-  if (kindOf(dir)?.kind !== 'dir') return { title: null, brief: null, note: 'No such task in this checkout.' };
+  const k = inspect(dir);
+  if (k.kind === 'error') return { title: null, brief: null, note: `The task folder cannot be read (${k.code}).` };
+  if (k.kind !== 'dir') return { title: null, brief: null, note: 'No such task in this checkout.' };
+  // Repository files: never refuse (see the table above). A failure is a page note with its code.
+  const why = (e: unknown) => (e instanceof SiteError ? e.message : fsFailure(e).code);
   let title: string | null = null;
-  let brief: string | null = null;
-  try { const tj = JSON.parse(STRICT.decode(readBounded(join(dir, 'task.json'), MAX_TASK_FILE_BYTES).bytes)); if (typeof tj?.title === 'string') title = tj.title; } catch { /* the title is optional on the page */ }
-  let bytes: Buffer | null = null;
-  try { bytes = readBounded(join(dir, 'brief.md'), MAX_TASK_FILE_BYTES).bytes; brief = STRICT.decode(bytes); } catch { return { title, brief: null, note: 'brief.md cannot be read.' }; }
+  let titleNote: string | null = null;
+  try {
+    const tj = JSON.parse(STRICT.decode(readBounded(join(dir, 'task.json'), MAX_TASK_FILE_BYTES).bytes));
+    if (typeof tj?.title === 'string') title = tj.title;
+  } catch (e) {
+    // The title is optional on the page; a task.json that is there but cannot be read is still said.
+    if (e instanceof SyntaxError || e instanceof TypeError) titleNote = 'task.json is not valid UTF-8 JSON text.';
+    else if (!fsAbsent(e)) titleNote = `task.json cannot be read (${why(e)}).`;
+  }
+  const withTitleNote = (n: string | null) => [titleNote, n].filter((x) => x !== null).join(' ') || null;
+  let bytes: Buffer;
+  let brief: string;
+  try { bytes = readBounded(join(dir, 'brief.md'), MAX_TASK_FILE_BYTES).bytes; } catch (e) { return { title, brief: null, note: withTitleNote(`brief.md cannot be read (${why(e)}).`) }; }
+  try { brief = STRICT.decode(bytes); } catch { return { title, brief: null, note: withTitleNote('brief.md is not UTF-8 text.') }; }
   const sha = createHash('sha256').update(bytes).digest('hex');
   const note = briefSha.size === 0 || (briefSha.size === 1 && briefSha.has(sha)) ? null : 'This brief differs from the one at least one run was given (brief_sha256).';
-  return { title, brief, note };
+  return { title, brief, note: withTitleNote(note) };
 }
+
+/** Whether `e` is a file system error that proves the path absent (`fsFailure`). */
+const fsAbsent = (e: unknown): boolean => !(e instanceof SiteError) && typeof (e as NodeJS.ErrnoException)?.code === 'string' && fsFailure(e).absent;
 
 /** A task id that is a task folder name: lower case letters, digits and `-`. */
 const PLAIN_TASK = /^[a-z0-9][a-z0-9-]*$/;
@@ -458,10 +559,16 @@ function writeReplays(files: SiteFiles, records: RecordRef[], lim: SiteLimits): 
   }
 }
 
-/** Whether `dir` holds this builder's marker file, with its exact text. */
+/** Whether `dir` holds this builder's marker file, with its exact text. A marker that cannot be checked is a SiteError naming the code. */
 function hasMarker(dir: string): boolean {
-  const m = kindOf(join(dir, MARKER));
-  return m?.kind === 'file' && m.size === Buffer.byteLength(MARKER_TEXT) && readFileSync(join(dir, MARKER), 'utf8') === MARKER_TEXT;
+  const path = join(dir, MARKER);
+  const m = inspect(path);
+  if (m.kind === 'error') throw new SiteError(`${path} cannot be checked (${m.code}); the old site is unchanged and nothing was written`);
+  if (m.kind !== 'file' || m.size !== Buffer.byteLength(MARKER_TEXT)) return false;
+  try { return readBounded(path, m.size).bytes.toString('utf8') === MARKER_TEXT; } catch (e) {
+    if (fsAbsent(e)) return false;
+    throw new SiteError(`${path} cannot be checked (${e instanceof SiteError ? e.message : fsFailure(e).code}); the old site is unchanged and nothing was written`);
+  }
 }
 
 type OutState = { kind: 'missing' } | { kind: 'empty' } | { kind: 'ours' };
@@ -475,14 +582,15 @@ export function checkOut(out: string, results: string, tasksDir: string): OutSta
   if (out === repo || contains(out, repo)) throw new SiteError('--out must not be the repository or hold it');
   for (const d of TRACKED_DIRS) if (contains(join(repo, d), out)) throw new SiteError(`--out must not be inside the repository's ${d}/ directory`);
   let st;
-  try { st = lstatSync(out); } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return { kind: 'missing' };
-    if (typeof code === 'string') throw new SiteError(`--out ${out} cannot be checked (${code}); nothing written`);
-    throw e;
+  try { st = io.lstat(out); } catch (e) {
+    const f = fsFailure(e);
+    if (f.absent) return { kind: 'missing' };
+    throw new SiteError(`--out ${out} cannot be checked (${f.code}); nothing written`);
   }
   if (!st.isDirectory()) throw new SiteError('--out exists and is not a directory');
-  const { names, over } = readDirBounded(out, MAX_OUT_PROBE_ENTRIES);
+  let probe;
+  try { probe = io.readDir(out, MAX_OUT_PROBE_ENTRIES); } catch (e) { throw new SiteError(`--out ${out} cannot be read (${fsFailure(e).code}); nothing written`); }
+  const { names, over } = probe;
   if (!over && names.length === 0) return { kind: 'empty' };
   if (hasMarker(out)) return { kind: 'ours' };
   throw new SiteError('--out exists, is not empty and was not written by this builder; choose another directory');
@@ -516,7 +624,12 @@ function discard(fresh: string | null, parent: string, made: string | undefined)
   }
   // Only empty directories, from the deepest one this call made up to `made`; anything else stays.
   for (let d = parent; made !== undefined && note === ''; d = dirname(d)) {
-    try { rmdirSync(d); } catch (e) { if (['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(codeOf(e))) break; throw e; }
+    // ENOTEMPTY or EEXIST: something else is in it, so it stays; ENOENT: already gone. Anything else is said.
+    try { rmdirSync(d); } catch (e) {
+      const code = codeOf(e);
+      if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(code)) note = `; the directory ${d}, made for --out, could not be removed (${code}) and can be removed by hand`;
+      break;
+    }
     if (d === made || dirname(d) === d) break;
   }
   return note;
@@ -568,7 +681,7 @@ export function publish(out: string, state: OutState, staged: Staged, seams: Pub
   try {
     if (state.kind === 'empty') rmdirSync(out);
     if (state.kind === 'ours') {
-      const st = lstatSync(out);
+      const st = io.lstat(out);
       if (!st.isDirectory() || !hasMarker(out)) throw new SiteError(`--out ${out} changed while the site was built; the old site is unchanged and nothing was written`);
       id = { dev: st.dev, ino: st.ino };
       renameSync(out, old);
@@ -590,7 +703,7 @@ export function publish(out: string, state: OutState, staged: Staged, seams: Pub
   if (state.kind === 'ours' && id !== null) {
     const leftover = (why: string) => `warning: the site was published, but the old site moved aside to ${old} was left in place (${why}); it can be removed by hand`;
     try {
-      const st = lstatSync(old);
+      const st = io.lstat(old);
       if (!st.isDirectory() || st.dev !== id.dev || st.ino !== id.ino || !hasMarker(old)) warnings.push(leftover('it is no longer the directory this build moved aside'));
       else (seams.removeBackup ?? ((p: string) => rmSync(p, { recursive: true })))(old);
     } catch (e) { warnings.push(leftover(`cannot be removed: ${codeOf(e)}`)); }
@@ -610,15 +723,23 @@ function userPath(flag: string, input: string): string {
 
 /** The whole build: read, check, gate, render, publish. Returns lines to print. */
 export function buildSite(opts: BuildOptions): string[] {
+  const prev = io;
+  io = { ...REAL_IO, ...opts.seams?.io };
+  try { return build(opts); } finally { io = prev; }
+}
+
+function build(opts: BuildOptions): string[] {
   const viewer = opts.viewer === null ? null : parseViewerPath(opts.viewer);
   const results = userPath('--results', opts.results);
   const out = userPath('--out', opts.out);
   const tasksDir = userPath('tasks directory', opts.tasksDir ?? join(REPO_ROOT, 'tasks'));
-  if (kindOf(results)?.kind !== 'dir') throw new SiteError('--results is not a directory');
+  const rk = inspect(results);
+  if (rk.kind === 'error') throw new SiteError(`--results ${results} cannot be checked (${rk.code}); nothing written`);
+  if (rk.kind !== 'dir') throw new SiteError('--results is not a directory');
   const state = checkOut(out, results, tasksDir);
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   let runs = 0;
-  const skipped: Skipped[] = [];
+  const skipped = new SkipReport(lim.skippedShown);
   const staged = stage(out, (files) => {
     const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped });
     renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells });
@@ -626,7 +747,7 @@ export function buildSite(opts: BuildOptions): string[] {
     runs = loaded.length;
   });
   const warnings = publish(out, state, staged, opts.seams);
-  const shown = skipped.slice(0, lim.skippedShown).map((x) => `skipped ${x.rel.slice(0, MAX_SKIPPED_REL)}: ${x.why}`);
-  if (skipped.length > lim.skippedShown) shown.push(`skipped ${skipped.length - lim.skippedShown} more entries (limit MAX_SKIPPED_SHOWN)`);
-  return [`published the site: ${staged.count} files for ${runs} runs read, ${skipped.length} entries skipped${opts.preview ? ' (preview)' : ''}`, ...shown, ...warnings];
+  const shown = skipped.shown.map((x) => `skipped ${x.rel.slice(0, MAX_SKIPPED_REL)}: ${x.why}`);
+  if (skipped.total > skipped.shown.length) shown.push(`skipped ${skipped.total - skipped.shown.length} more entries (limit MAX_SKIPPED_SHOWN)`);
+  return [`published the site: ${staged.count} files for ${runs} runs read, ${skipped.total} entries skipped${opts.preview ? ' (preview)' : ''}`, ...shown, ...warnings];
 }
