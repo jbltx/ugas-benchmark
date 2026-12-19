@@ -217,6 +217,8 @@ describe('a secret-named key keeps its name and loses its value', () => {
       'Tokens:\n  gold: 5\n  silver_coins_bag: 1200\n', 'Key: DungeonKeyOfTheNorthTower', 'Cost: ManaCostReductionModifier', 'Secret: true',
       'name: Secret\nid: SecretPassageEntrance\n', 'keys: [KeyOfTheNorthTowerGate]', 'TokenCost: 12', 'tags: [State.Debuff.Poisoned]',
       'max_tokens: 4096', 'context_tokens: 123456789012', 'https://example.test/a/b@c',
+      // Quoted: a short value, a variable reference after an auth scheme, and a value closed before 8 characters.
+      'password: "a b c"', "token: 'not yet'", '"Authorization": "Bearer $TOKEN"', "--token 'Bearer ${TOKEN}'", 'token: "abc" + "defghijkl"',
     ];
     for (const k of keep) expect(redactKeyed(k), k).toEqual({ text: k, redacted: 0 });
   });
@@ -226,8 +228,103 @@ describe('a secret-named key keeps its name and loses its value', () => {
     for (const bad of [
       'a_'.repeat(n), '-'.repeat(n), `${'x_'.repeat(30)}token`.repeat(n / 64), 'token:'.repeat(n / 6), `"api_key":"`.repeat(n / 11),
       'a://b:'.repeat(n / 6), `a://${'b'.repeat(255)}:`.repeat(n / 260), '--token '.repeat(n / 8), `password=${'x'.repeat(n)}`,
+      // Quoted values: a quote that never closes, one that closes too soon each time, escapes only, and the other quote all along.
+      `token:"${'x'.repeat(n)}`, 'token:"x'.repeat(n / 8), `token:"${'\\'.repeat(n)}`, `token:'${'token:"'.repeat(n / 7)}`, `--token "${'Token '.repeat(n / 6)}`,
     ]) {
       expect(typeof redactKeyed(bad).text).toBe('string');
+    }
+  });
+});
+
+describe('a credential with white space in it is never published in part', () => {
+  // Built at run time from parts: no credential-shaped literal sits in the repository.
+  const PHRASE = [['correct', 'horse'].join('-'), ['battery', 'staple', 'long', 'password'].join('-')].join(' ');
+  const noFragment = (json: string, secret: string) => {
+    for (let i = 0; i + 6 <= secret.length; i += 1) expect(json.includes(secret.slice(i, i + 6)), `fragment at ${i}`).toBe(false);
+  };
+  const both = (line: string, secrets: string[] = []) => {
+    const [a, b] = [id(), id()];
+    return derive([init(), use(1, 'm', 'Bash', { command: line }, a), res(2, a), use(3, 'm', 'Write', { file_path: 'ugas/a.yaml', content: line }, b), res(4, b)], WORK, [HOME], secrets);
+  };
+
+  // The value of a secret-named key is redacted first; a known secret must be looked for before that, or
+  // its first word goes and the rest no longer matches.
+  const KNOWN: Array<[string, string]> = [
+    ['double quotes', `password: "${PHRASE}"\n`],
+    ['single quotes', `password: '${PHRASE}'\n`],
+    ['no quote', `password: ${PHRASE}\n`],
+    ['a flag', `tool --password ${PHRASE} --verbose`],
+    ['an env line', `DB_PASSWORD=${PHRASE}\n`],
+  ];
+  for (const [what, line] of KNOWN) {
+    it(`drops a command and a file that hold a known secret after a secret-named key, with ${what}`, () => {
+      const roots = { workdir: spellings([WORK]), forbidden: spellings([HOME]), secrets: [PHRASE] };
+      expect(scrub(line, roots)).toEqual({ text: null, changed: true, redacted: 0 });
+      const t = both(line, [PHRASE]);
+      noFragment(stableStringify(t), PHRASE);
+      expect(tools(t).map((e) => [e.detail, e.preview, e.preview_cut])).toEqual([['[not shown: it looks like a credential]', null, false], [null, null, true]]);
+      expect(t.previews).toHaveLength(0);
+      expect(t.cut).toEqual({ events: 0, previews: 1, redacted: 2 });
+    });
+  }
+
+  it('looks for a known secret in the string as given, hiding characters included', () => {
+    const hidden = ['abcd', 'efgh1234'].join('\u200b');
+    const roots = { workdir: spellings([WORK]), forbidden: [], secrets: [hidden] };
+    expect(scrub(`x ${hidden}`, roots).text).toBeNull();
+    // And still with the hiding characters removed from the text.
+    expect(scrub('x ab\u200bcd\u200befgh1234', { ...roots, secrets: ['abcdefgh1234'] }).text).toBeNull();
+    const t = both(`echo ${hidden}`, [hidden]);
+    noFragment(stableStringify(t), 'abcdefgh1234');
+    expect(t.previews).toHaveLength(0);
+  });
+
+  // No known secret here: the key's name alone says the value is one, and a quoted value goes whole.
+  const QUOTED: Array<[string, string]> = [
+    ['YAML, double quotes', `api_key: "${PHRASE}"\n`],
+    ['YAML, single quotes', `api_key: '${PHRASE}'\n`],
+    ['JSON', `{"client_secret": "${PHRASE}", "n": 1}`],
+    ['shell export', `export GITHUB_TOKEN="${PHRASE}" && run`],
+    ['a flag', `tool --token '${PHRASE}' --verbose`],
+    ['a flag with equals', `tool --api-key="${PHRASE}"`],
+    ['an auth scheme', `{"Authorization": "${['Bea', 'rer'].join('')} ${PHRASE}"}`],
+    ['an escaped quote', `{"api_key": "ab\\"${PHRASE}"}`],
+    ['the other quote inside', `api_key: "it's ${PHRASE}"\n`],
+    ['several lines', `API_KEY="first line of it\n${PHRASE}\nlast line"\n`],
+    ['a quote that never closes', `api_key: "${PHRASE}`],
+  ];
+  for (const [what, line] of QUOTED) {
+    it(`redacts a quoted value whole, not its first word: ${what}`, () => {
+      const t = both(line);
+      noFragment(stableStringify(t), PHRASE);
+      expect(t.cut.redacted).toBe(2);
+      expect(t.previews).toHaveLength(1);
+      expect(t.previews[0].text).toContain('[redacted]');
+      expect(tools(t)[0].detail).toContain('[redacted]');
+    });
+  }
+
+  it('keeps the quotes, the key and the text after the closing quote', () => {
+    expect(redactKeyed(`api_key: "${PHRASE}" # note\nnext: 1\n`)).toEqual({ text: 'api_key: "[redacted]" # note\nnext: 1\n', redacted: 1 });
+    expect(redactKeyed(`{'token': '${PHRASE}', 'n': "two words"}`)).toEqual({ text: `{'token': '[redacted]', 'n': "two words"}`, redacted: 1 });
+    expect(redactKeyed(`tool --password "${PHRASE}" --verbose`)).toEqual({ text: 'tool --password "[redacted]" --verbose', redacted: 1 });
+    expect(redactKeyed(`"Authorization": "Basic ${PHRASE}"`)).toEqual({ text: '"Authorization": "Basic [redacted]"', redacted: 1 });
+    // A second pass finds nothing more.
+    expect(redactKeyed(redactKeyed(`token: "${PHRASE}" --api-key '${PHRASE}'`).text).redacted).toBe(0);
+  });
+
+  it('redacts a quoted private key whole: the lines after its first word are the key', () => {
+    const head = `-----BEGIN ${'PRIVATE'} KEY-----`;
+    const body = ['Zm9v', 'YmFy', 'cXV4'].join('').repeat(8);
+    const json = `{"type": "service_account", "private_key": "${head}\\n${body}\\n-----END ${'PRIVATE'} KEY-----\\n", "client_id": "1"}`;
+    expect(redactKeyed(json)).toEqual({ text: '{"type": "service_account", "private_key": "[redacted]", "client_id": "1"}', redacted: 1 });
+    const env = `PRIVATE_KEY="${head}\n${body}\n-----END ${'PRIVATE'} KEY-----"\nNAME=x\n`;
+    expect(redactKeyed(env)).toEqual({ text: 'PRIVATE_KEY="[redacted]"\nNAME=x\n', redacted: 1 });
+    for (const file of [json, env]) {
+      const t = both(file);
+      noFragment(stableStringify(t), body);
+      expect(stableStringify(t)).not.toContain('PRIVATE KEY');
+      expect(t.previews).toHaveLength(1);
     }
   });
 });
