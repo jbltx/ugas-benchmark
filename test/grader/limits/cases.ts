@@ -24,6 +24,29 @@ export function aliasDepth(): string {
 /** Mappings whose values are sequences at the same column: two levels for each column, `n` columns. */
 export const sharedColumns = (n: number) => 'k:\n' + Array.from({ length: n }, (_, i) => `${'  '.repeat(i)}- k${i}:`).join('\n') + ' x\n';
 
+/** A block mapping nested `n` levels whose deepest value is `leaf`, after an optional `%YAML 1.1` header. */
+export const blockLeaf = (n: number, leaf: string, v11 = false) => (v11 ? '%YAML 1.1\n---\n' : '') + block(n).replace(/ x\n$/, ` ${leaf}\n`);
+
+/**
+ * Every tag the reader resolves beyond plain strings, numbers, booleans and null: with `yaml`'s default
+ * options these are the YAML 1.2 core schema with its known tags (`!!binary`, `!!omap`, `!!pairs`,
+ * `!!set`, `!!timestamp`, written explicitly), and under `%YAML 1.1` the 1.1 schema, which also reads
+ * plain timestamps and merge keys. No custom tag is enabled. Scalars add no level; `!!set` counts as the
+ * mapping it is written as, `!!omap` and `!!pairs` as the sequence of mappings they are written as.
+ * Each entry: name, the leaf, whether it needs `%YAML 1.1`, and the levels the leaf itself adds.
+ */
+export const TAG_LEAVES: Array<[string, string, boolean, number]> = [
+  ['plain timestamp under 1.1', '2024-01-01', true, 0],
+  ['explicit timestamp', '!!timestamp 2024-01-01T10:00:00Z', false, 0],
+  ['explicit binary', '!!binary aGVsbG8=', false, 0],
+  ['binary under 1.1', '!!binary aGVsbG8=', true, 0],
+  ['explicit set', '!!set {a, b}', false, 1],
+  ['explicit omap', '!!omap [ {a: 1} ]', false, 2],
+  ['explicit pairs', '!!pairs [ {a: 1} ]', false, 2],
+  ['set under 1.1', '!!set {a, b}', true, 1],
+  ['omap under 1.1', '!!omap [ {a: 1} ]', true, 2],
+];
+
 export const LIMIT_CASES: Array<[string, string, YamlLimitCode]> = [
   ['flow far past', flow(100_000), 'yaml-too-deep'],
   ['compact far past', compact(100_000), 'yaml-too-deep'],
@@ -44,7 +67,7 @@ export const LIMIT_CASES: Array<[string, string, YamlLimitCode]> = [
   ['alias cycle', 'a: &a [ *a ]\n', 'yaml-alias-cycle'],
   // `toJS` followed this merge alias into itself before any cycle check ran.
   ['merge key cycle', '%YAML 1.1\n---\na: &a {x: 1, <<: *a}\n', 'yaml-alias-cycle'],
-  ['merge key cycle through a sequence', '%YAML 1.1\n---\na: &a {x: 1, <<: [*a]}\n', 'yaml-alias-cycle'],
+  ['merge key cycle through a sequence', '%YAML 1.1\n---\na: &a {x: 1, <<: [*a]}\n', 'yaml-alias-cycle'],  ...TAG_LEAVES.map(([name, leaf, v11, adds]): [string, string, YamlLimitCode] => [`${name}, one past`, blockLeaf(MAX_NESTING + 1 - adds, leaf, v11), 'yaml-too-deep']),
 ];
 
 /** Texts at each limit, read in full. */
@@ -55,4 +78,5 @@ export const WITHIN_CASES: Array<[string, string]> = [
   ['sequences sharing their mapping column at the limit', sharedColumns((MAX_NESTING - 2) / 2)],
   ['documents at the limit', '---\na: 1\n'.repeat(MAX_DOCUMENTS)],
   ['merge key', '%YAML 1.1\n---\nb: &b {x: 1}\nc:\n  <<: *b\n'],
+  ...TAG_LEAVES.map(([name, leaf, v11, adds]): [string, string] => [`${name}, at the limit`, blockLeaf(MAX_NESTING - adds, leaf, v11)]),
 ];
