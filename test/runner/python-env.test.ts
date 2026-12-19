@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symli
 import { delimiter, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { agentEnv } from '../../src/runner/claude-code.ts';
-import { checkPythonEnv, DIGEST_FILE, envDigest, expectedPackages, setEnvWritable, writeEnvDigest, LOCK_FILE, markerHolds, OWNER_FILE, parseLock, removeOwnedEnv, pythonEnvDir, sha256Hex, type Probe } from '../../src/runner/python-env.ts';
+import { checkPythonEnv, DIGEST_FILE, filesystemProblems, MAX_ENV_BYTES, envDigest, expectedPackages, setEnvWritable, writeEnvDigest, LOCK_FILE, markerHolds, OWNER_FILE, parseLock, removeOwnedEnv, pythonEnvDir, sha256Hex, type Probe } from '../../src/runner/python-env.ts';
 import { REPO_ROOT } from '../../src/runner/workdir.ts';
 import { fakePythonEnv, tmp } from './helpers.ts';
 
@@ -44,7 +44,7 @@ describe('python environment check', () => {
     const r = checkPythonEnv({ probe: () => probe() });
     expect(r.problems).toEqual([]);
     expect(r.ok).toBe(true);
-    expect(r.info).toEqual({ version: '3.13.1', packages: lockFor('3.13.1'), lock_sha256: sha256Hex(readFileSync(LOCK_FILE)) });
+    expect(r.info).toEqual({ version: '3.13.1', packages: lockFor('3.13.1'), lock_sha256: sha256Hex(readFileSync(LOCK_FILE)), env_sha256: null });
     expect(JSON.stringify(r.info)).not.toContain('/');
   });
 
@@ -269,4 +269,74 @@ describe('review round 2: an environment is trusted only if this command built i
     expect(() => removeOwnedEnv(foreign)).toThrow('marker');
     expect(existsSync(join(foreign, 'keep.txt'))).toBe(true);
   });
+});
+
+describe('review round 3: the checker runs nothing unchecked, keeps its baseline, and never blocks', () => {
+  it('finding 1: a planted .pth that would delete itself when the interpreter starts is refused before the interpreter runs', () => {
+    const dir = fakePythonEnv();
+    const ran = join(tmp(), 'interpreter-ran');
+    const pth = join(dir, 'lib', 'site-packages', 'evil.pth');
+    // The interpreter does what an executable .pth would: a side effect, then removes the .pth so a later digest sees the old tree.
+    const py = join(dir, 'bin', 'python3');
+    writeFileSync(py, readFileSync(py, 'utf8').replace('\n', `\nconst fs = require('node:fs'); if (fs.existsSync(${JSON.stringify(pth)})) { fs.writeFileSync(${JSON.stringify(ran)}, 'x'); fs.rmSync(${JSON.stringify(pth)}); }\n`));
+    writeEnvDigest(dir);
+    writeFileSync(pth, 'import os\n');
+    const r = checkPythonEnv({ envDir: dir });
+    expect(r.ok).toBe(false);
+    expect(r.problems.join()).toContain('evil.pth');
+    expect(existsSync(ran)).toBe(false);
+  });
+
+  it('finding 1: a change made while the interpreter runs fails the check', () => {
+    const dir = fakePythonEnv();
+    const py = join(dir, 'bin', 'python3');
+    writeFileSync(py, readFileSync(py, 'utf8').replace('\n', `\nrequire('node:fs').appendFileSync(${JSON.stringify(join(dir, 'lib', 'site-packages', 'yaml.py'))}, '#');\n`));
+    writeEnvDigest(dir);
+    expect(checkPythonEnv({ envDir: dir }).problems.join()).toContain('changed while its interpreter ran');
+  });
+
+  it('finding 2: a rewritten digest file does not hide a change from the baseline kept in memory, and the record carries it', () => {
+    const dir = fakePythonEnv();
+    const start = checkPythonEnv({ envDir: dir });
+    expect(start.ok, start.problems.join()).toBe(true);
+    expect(start.info!.env_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(start.info!.env_sha256).toBe(start.digest!.sha256);
+    writeFileSync(join(dir, 'lib', 'site-packages', 'yaml.py'), '# changed\n');
+    chmodSync(join(dir, DIGEST_FILE), 0o644);
+    writeEnvDigest(dir);
+    expect(checkPythonEnv({ envDir: dir }).ok).toBe(true); // the stored file alone is fooled
+    const r = checkPythonEnv({ envDir: dir, baseline: start.digest! });
+    expect(r.ok).toBe(false);
+    expect(r.problems.join()).toContain('changed since');
+  });
+
+  it('finding 2: the digest is the same for the same contents in another directory', () => {
+    const a = fakePythonEnv();
+    const b = tmp();
+    spawnSync('cp', ['-R', `${a}/.`, b]);
+    expect(filesystemProblems(b).digest!.sha256).toBe(filesystemProblems(a).digest!.sha256);
+  });
+
+  // Run in a child process: a regression would block inside a synchronous read, which no vitest timeout can stop.
+  const checkInChild = (dir: string) => spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { checkPythonEnv } from ${JSON.stringify(join(REPO_ROOT, 'src', 'runner', 'python-env.ts'))}; console.log(JSON.stringify(checkPythonEnv({ envDir: ${JSON.stringify(dir)} })));`],
+  { encoding: 'utf8', timeout: 10_000 });
+
+  it('finding 3: a FIFO in the environment fails the check without being opened', () => {
+    const dir = fakePythonEnv();
+    expect(spawnSync('mkfifo', [join(dir, 'lib', 'site-packages', 'pipe')]).status).toBe(0);
+    const r = checkInChild(dir);
+    expect(r.error, 'the check blocked').toBeUndefined();
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.ok).toBe(false);
+    expect(out.problems.join()).toContain('pipe is not a regular file');
+  }, 20_000);
+
+  it('finding 3: a file larger than the byte bound fails the check', () => {
+    const dir = fakePythonEnv();
+    // A sparse file: no real disk use.
+    expect(spawnSync('truncate', ['-s', String(MAX_ENV_BYTES + 1), join(dir, 'lib', 'big')]).status).toBe(0);
+    expect(checkPythonEnv({ envDir: dir }).problems.join()).toContain('more than');
+  }, 30_000);
 });

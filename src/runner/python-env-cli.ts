@@ -45,7 +45,7 @@ function step(cmd: string, argv: string[]): void {
 }
 
 function minorOf(python: string): string {
-  const r = spawnSync(python, ['-I', '-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], { encoding: 'utf8', env });
+  const r = spawnSync(python, ['-I', '-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], { encoding: 'utf8', env, timeout: 60_000 });
   if (r.error || r.status !== 0) fail(`${python} is not usable: ${r.error?.message ?? r.stderr.trim()}`);
   return r.stdout.trim();
 }

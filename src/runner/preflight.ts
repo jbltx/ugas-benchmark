@@ -33,28 +33,36 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
   const claude = run(options.claudeBin ?? 'claude', ['--version']);
   items.push({ name: 'claude binary', ok: claude.ok, detail: claude.ok ? claude.out.split('\n')[0]! : `not usable: ${claude.out.split('\n').pop()}` });
 
-  const py = options.python ?? 'python3';
-  const ver = run(py, ['--version']);
-  // An empty directory as the current one, so no module beside the caller can satisfy an import.
-  const empty = mkdtempSync(join(tmpdir(), 'ugas-bench-preflight-'));
-  try {
-    const exe = run(py, ['-c', 'import sys; print(sys.executable)'], empty);
-    const where = exe.ok ? exe.out.split('\n').pop() ?? '' : 'interpreter path unknown';
-    items.push({ name: 'python 3', ok: ver.ok && /Python 3\./.test(ver.out), detail: `${ver.out.split('\n').pop() ?? ''} (${where})` });
-    for (const mod of ['yaml', 'jsonschema']) {
-      const r = run(py, ['-c', `import ${mod}`], empty);
-      items.push({ name: `python module ${mod}`, ok: r.ok, detail: r.ok ? 'importable' : (r.out.split('\n').pop() ?? 'not importable') });
-    }
-  } finally {
-    rmSync(empty, { recursive: true, force: true });
-  }
+  // The environment's files first, by Node alone: nothing from it runs unless they match.
   const env = (options.checkEnv ?? (() => checkPythonEnv({ envDir })))();
-  items.push({
+  const envItem = {
     name: 'python env matches lock', ok: env.ok,
     detail: env.ok && env.info
       ? `${env.python}: Python ${env.info.version}; ${Object.entries(env.info.packages).map(([n, v]) => `${n} ${v}`).join(', ')}`
       : `${env.problems.join('; ')} (run pnpm bench:python-env)`,
-  });
+  };
+  const py = options.python ?? 'python3';
+  if (!env.ok) {
+    const skipped = 'not run: the Python environment does not match the lock';
+    items.push({ name: 'python 3', ok: false, detail: skipped });
+    for (const mod of ['yaml', 'jsonschema']) items.push({ name: `python module ${mod}`, ok: false, detail: skipped });
+  } else {
+    const ver = run(py, ['--version']);
+    // An empty directory as the current one, so no module beside the caller can satisfy an import.
+    const empty = mkdtempSync(join(tmpdir(), 'ugas-bench-preflight-'));
+    try {
+      const exe = run(py, ['-c', 'import sys; print(sys.executable)'], empty);
+      const where = exe.ok ? exe.out.split('\n').pop() ?? '' : 'interpreter path unknown';
+      items.push({ name: 'python 3', ok: ver.ok && /Python 3\./.test(ver.out), detail: `${ver.out.split('\n').pop() ?? ''} (${where})` });
+      for (const mod of ['yaml', 'jsonschema']) {
+        const r = run(py, ['-c', `import ${mod}`], empty);
+        items.push({ name: `python module ${mod}`, ok: r.ok, detail: r.ok ? 'importable' : (r.out.split('\n').pop() ?? 'not importable') });
+      }
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+    }
+  }
+  items.push(envItem);
 
   const pinned = PINNED_VERSION;
   try {
