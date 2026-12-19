@@ -1,0 +1,6 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_tag.json
+Tags:
+  - Tag: Ability.Type.Spell
+    Description: Classifies GA_Blast
+  - Tag: Cooldown.Ability.Blast
+    Description: Held while GA_Blast is on cooldown

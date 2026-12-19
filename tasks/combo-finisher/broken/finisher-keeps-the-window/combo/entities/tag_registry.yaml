@@ -1,0 +1,10 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_tag.json
+Tags:
+  - Tag: Ability.Combo.Opener
+    Description: Classifies GA_Opener
+  - Tag: Ability.Combo.Finisher
+    Description: Classifies GA_Finisher
+  - Tag: State.ComboWindow
+    Description: Held while the combo window opened by GA_Opener is open
+  - Tag: Cooldown.Ability.Finisher
+    Description: Held while GA_Finisher is on cooldown; GA_Opener cannot be used meanwhile

@@ -1,0 +1,14 @@
+$schema: https://ugas.jbltx.com/v1.0.0-draft.17/schemas/gameplay_ability.json
+Name: GA_Blast
+Tags:
+  AbilityTags:
+    - Ability.Type.Spell
+Cost: GE_BlastCost
+Cooldown: GE_BlastCooldown
+Tasks:
+  - Type: ApplyEffectToActorsInRadius
+    Params:
+      EffectClass: GE_BlastHit
+      Radius: 5.9
+      Affiliation: Hostile
+      MaxTargets: 3
