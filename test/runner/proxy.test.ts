@@ -1,8 +1,9 @@
 // The run's allow-list proxy, offline: stand-in servers on loopback, an allow list made for each test, and
 // the resolver seam pointing a listed name at the stand-in. Works on Linux and macOS alike.
+import { createHash } from 'node:crypto';
 import { connect, createServer, Socket, type Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { startProxy, type RunProxy } from '../../src/runner/proxy.ts';
+import { EARLY_LIMIT, startProxy, type RunProxy } from '../../src/runner/proxy.ts';
 import { trackedClosers } from '../../src/runner/interrupt.ts';
 
 const open: Array<{ close(): unknown }> = [];
@@ -246,4 +247,173 @@ describe('allow-list proxy', () => {
     expect(pending[0]!.destroyed).toBe(true);
     c.destroy();
   });
+});
+
+/** A manual clock for the proxy's timers: nothing fires until the test says so. */
+function manualTimers(): { timers: { set(fn: () => void, ms: number): unknown; clear(h: unknown): void }; pending: () => number[]; fire: (ms: number) => void } {
+  const list = new Map<number, { fn: () => void; ms: number }>();
+  let n = 0;
+  return {
+    timers: { set: (fn, ms) => { n += 1; list.set(n, { fn, ms }); return n; }, clear: (h) => { list.delete(h as number); } },
+    pending: () => [...list.values()].map((t) => t.ms),
+    fire: (ms) => { for (const [k, t] of [...list]) if (t.ms === ms) { list.delete(k); t.fn(); } },
+  };
+}
+
+const sha = (b: Buffer): string => createHash('sha256').update(b).digest('hex');
+const payload = (size: number, seed: number): Buffer => { const b = Buffer.alloc(size); for (let i = 0; i < size; i += 1) b[i] = (i * 31 + seed) & 0xff; return b; };
+const closed = (s: Socket): Promise<void> => new Promise((r) => { if (s.destroyed) r(); else s.once('close', () => r()); });
+
+/** Reads everything until end, optionally slowly (one chunk per timer turn), and resolves with it. */
+function readAll(s: Socket, slow: boolean, first: Buffer = Buffer.alloc(0)): Promise<Buffer> {
+  const parts: Buffer[] = [first];
+  return new Promise((done) => {
+    s.on('data', (d: Buffer) => { parts.push(d); if (slow) { s.pause(); setTimeout(() => s.resume(), 1); } });
+    s.on('end', () => done(Buffer.concat(parts)));
+  });
+}
+
+/** A server that sends `out` and ends, and hashes what it reads until the client's end. */
+async function exchange(out: Buffer, slow: boolean): Promise<{ port: number; got: Promise<Buffer>; close(): Promise<void> }> {
+  let got!: (b: Buffer) => void;
+  const gotP = new Promise<Buffer>((r) => { got = r; });
+  const conns = new Set<Socket>();
+  const s = createServer({ allowHalfOpen: true }, (c) => { conns.add(c); c.on('error', () => c.destroy()); void readAll(c, slow).then(got); c.end(out); });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  const h = { port: (s.address() as { port: number }).port, got: gotP, close: () => new Promise<void>((r) => { s.close(() => r()); for (const c of conns) c.destroy(); }) };
+  open.push(h);
+  return h;
+}
+
+describe('tunnel life cycle', () => {
+  for (const slowSide of ['client', 'upstream'] as const) {
+    it(`relays several megabytes each way exactly with a slow ${slowSide} reader, and logs the bytes written`, async () => {
+      const down = payload(6 * 1024 * 1024, 7);
+      const upData = payload(5 * 1024 * 1024 + 13, 3);
+      const srv = await exchange(down, slowSide === 'upstream');
+      const p = await proxyFor(srv.port);
+      const r = await ask(p, `CONNECT listed.test:${srv.port} HTTP/1.1\r\n\r\n`);
+      expect(r.line).toBe('HTTP/1.1 200 Connection Established');
+      const got = readAll(r.sock, slowSide === 'client', Buffer.from(r.rest, 'latin1'));
+      r.sock.end(upData);
+      expect(sha(await got)).toBe(sha(down));
+      expect(sha(await srv.got)).toBe(sha(upData));
+      await expect.poll(() => p.handles().tunnels).toBe(0);
+      expect(p.log()).toEqual([{ host: 'listed.test', port: srv.port, verdict: 'allowed', reason: 'tunnel', bytes_up: upData.length, bytes_down: down.length }]);
+    });
+  }
+
+  it('passes on every byte when the upstream ends first with data still queued for a slow client', async () => {
+    const down = payload(8 * 1024 * 1024, 11);
+    const conns = new Set<Socket>();
+    // The upstream sends everything and ends at once; the client reads one chunk per timer turn, so the proxy
+    // always has bytes queued for it when the upstream's end arrives.
+    const s = createServer({ allowHalfOpen: true }, (c) => { conns.add(c); c.on('error', () => c.destroy()); c.resume(); c.end(down); });
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    open.push({ close: () => new Promise<void>((r) => { s.close(() => r()); for (const c of conns) c.destroy(); }) });
+    const port = (s.address() as { port: number }).port;
+    const p = await proxyFor(port);
+    const r = await ask(p, `CONNECT listed.test:${port} HTTP/1.1\r\n\r\n`);
+    const got = readAll(r.sock, true, Buffer.from(r.rest, 'latin1'));
+    r.sock.on('close', () => { r.sock.emit('end'); });
+    const all = await got;
+    expect(all.length).toBe(down.length);
+    expect(sha(all)).toBe(sha(down));
+    r.sock.end();
+    await expect.poll(() => p.handles().tunnels).toBe(0);
+    expect(p.log()[0]).toMatchObject({ bytes_down: down.length });
+  });
+
+  it('passes a client half-close on and still carries the reply', async () => {
+    const s = createServer({ allowHalfOpen: true }, (c) => { let got = ''; c.on('data', (d) => { got += d; }); c.on('end', () => c.end(`pong:${got}`)); });
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    open.push({ close: () => new Promise<void>((r) => s.close(() => r())) });
+    const port = (s.address() as { port: number }).port;
+    const p = await proxyFor(port);
+    const r = await ask(p, `CONNECT listed.test:${port} HTTP/1.1\r\n\r\n`);
+    const got = readAll(r.sock, false, Buffer.from(r.rest, 'latin1'));
+    r.sock.end('ping');
+    expect((await got).toString()).toBe('pong:ping');
+    await expect.poll(() => p.handles()).toMatchObject({ tunnels: 0, upstreams: 0 });
+  });
+
+  it('starts the next address after the stagger when the first never answers, and destroys the loser', async () => {
+    const up = await echo();
+    const clock = manualTimers();
+    const hung: Socket[] = [];
+    let dialled!: () => void;
+    const first = new Promise<void>((r) => { dialled = r; });
+    const p = await proxyFor(up.port, {
+      connectTimeoutMs: 100, staggerMs: 250, attemptTimeoutMs: 5000, timers: clock.timers,
+      resolve: async () => ['2001:db8::1', '192.0.2.1'],
+      dial: (a, port) => { if (a === '192.0.2.1') return connect(port, '127.0.0.1'); const s = new Socket(); hung.push(s); dialled(); return s; },
+    });
+    const answer = ask(p, `CONNECT listed.test:${up.port} HTTP/1.1\r\n\r\n`);
+    await first;
+    expect(clock.pending().sort((a, b) => a - b)).toEqual([100, 250, 5000]);
+    clock.fire(250);
+    const r = await answer;
+    expect(r.line).toBe('HTTP/1.1 200 Connection Established');
+    expect(hung[0]!.destroyed).toBe(true);
+    expect(clock.pending()).toEqual([]);
+    expect(await roundTrip(r.sock, 'ok')).toBe('ok');
+    r.sock.destroy();
+  });
+
+  it('refuses and destroys a client that floods before the answer, holding no more than the limit', async () => {
+    const p = await proxyFor(443, { connectTimeoutMs: 60_000, dial: () => new Socket() });
+    const c = connect(p.port, '127.0.0.1');
+    c.on('error', () => {});
+    c.write('CONNECT listed.test:443 HTTP/1.1\r\n\r\n');
+    const big = Buffer.alloc(64 * 1024, 1);
+    for (let i = 0; i < 16; i += 1) c.write(big);
+    await closed(c);
+    await expect.poll(() => p.handles()).toMatchObject({ sockets: 0, tunnels: 0, upstreams: 0, buffered: 0 });
+    expect(p.handles().bufferedPeak).toBeLessThanOrEqual(EARLY_LIMIT);
+    expect(p.log()[0]).toMatchObject({ verdict: 'refused', reason: 'client sent too much before the tunnel was open' });
+  });
+
+  it('closes a refused connection that keeps sending, reading nothing further and holding no slot', async () => {
+    const p = await proxyFor(443, { resolve: async () => { throw new Error('ENOTFOUND'); } });
+    const r = await ask(p, 'CONNECT listed.test:443 HTTP/1.1\r\n\r\n');
+    expect(r.line).toBe('HTTP/1.1 502 Bad Gateway');
+    r.sock.on('error', () => {});
+    const big = Buffer.alloc(64 * 1024, 2);
+    for (let i = 0; i < 16 && !r.sock.destroyed; i += 1) r.sock.write(big);
+    await closed(r.sock);
+    await expect.poll(() => p.handles()).toMatchObject({ sockets: 0, tunnels: 0, buffered: 0, timers: 0 });
+  });
+  it('treats an attempt timeout as a failure: the next address, then 502 when none is left', async () => {
+    const clock = manualTimers();
+    const made: Socket[] = [];
+    let dialled: () => void = () => {};
+    const p = await proxyFor(443, { timers: clock.timers, staggerMs: 250, attemptTimeoutMs: 5000, resolve: async () => ['192.0.2.1'], dial: () => { const s = new Socket(); made.push(s); dialled(); return s; } });
+    const first = new Promise<void>((r) => { dialled = r; });
+    const answer = ask(p, 'CONNECT listed.test:443 HTTP/1.1\r\n\r\n');
+    await first;
+    clock.fire(5000);
+    expect((await answer).line).toBe('HTTP/1.1 502 Bad Gateway');
+    expect(made.every((s) => s.destroyed)).toBe(true);
+    await expect.poll(() => p.handles()).toMatchObject({ tunnels: 0, upstreams: 0 });
+  });
+
+  for (const side of ['client', 'upstream'] as const) {
+    it(`destroys both sides at once when the ${side} resets an open tunnel`, async () => {
+      const conns: Socket[] = [];
+      const s = createServer({ allowHalfOpen: true }, (c) => { conns.push(c); c.on('error', () => {}); c.resume(); });
+      await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+      open.push({ close: () => new Promise<void>((r) => { s.close(() => r()); for (const c of conns) c.destroy(); }) });
+      const port = (s.address() as { port: number }).port;
+      const p = await proxyFor(port);
+      const r = await ask(p, `CONNECT listed.test:${port} HTTP/1.1\r\n\r\n`);
+      r.sock.on('error', () => {});
+      await expect.poll(() => conns.length).toBe(1);
+      const other = side === 'client' ? conns[0]! : r.sock;
+      // The stand-in upstream keeps its side half open, so its socket sees the proxy leave as an end.
+      const otherGone = new Promise<void>((r) => { other.once('end', () => r()); other.once('close', () => r()); });
+      if (side === 'client') r.sock.resetAndDestroy(); else conns[0]!.resetAndDestroy();
+      await otherGone;
+      await expect.poll(() => p.handles()).toMatchObject({ sockets: 0, tunnels: 0, upstreams: 0 });
+    });
+  }
 });

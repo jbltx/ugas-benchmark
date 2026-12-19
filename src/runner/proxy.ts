@@ -12,6 +12,9 @@ import type { Duplex } from 'node:stream';
 import { trackCloser } from './interrupt.ts';
 import { addressProblem, allowed, recordedHost, type AllowList, type ProxyLogEntry } from './network.ts';
 
+/** The timer functions the proxy uses for its own deadlines (attempt, stagger, overall, refusal flush). */
+export interface ProxyTimers { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void }
+
 export interface ProxyOptions {
   allow: Pick<AllowList, 'entries'>;
   /** Tunnels open at once; one more is refused with 503. */
@@ -20,18 +23,26 @@ export interface ProxyOptions {
   idleMs?: number;
   /** The most the proxy waits for an upstream connection, every address tried included. */
   connectTimeoutMs?: number;
+  /** The most one address may take to connect. */
+  attemptTimeoutMs?: number;
+  /** How long an address may be pending before the next one is dialled alongside it. */
+  staggerMs?: number;
   /**
    * Test seams, never set by the CLI: how a name resolves, which addresses are refused, this machine's own
-   * addresses (read again for every CONNECT), and how an address is dialled.
+   * addresses (read again for every CONNECT), how an address is dialled, and the clock of the proxy's deadlines.
    */
   resolve?: (host: string) => Promise<string[]>;
   addressCheck?: (address: string) => string | null;
   localAddresses?: () => string[];
   dial?: (address: string, port: number) => Socket;
+  timers?: ProxyTimers;
 }
 
-/** What the proxy still holds open: sockets (client and upstream), tunnel slots, upstream sockets, timers. */
-export interface ProxyHandles { sockets: number; tunnels: number; upstreams: number; timers: number }
+/**
+ * What the proxy still holds open: sockets (client and upstream), tunnel slots, upstream sockets, timers, the
+ * bytes a client sent before its tunnel was open and that the proxy holds now, and the most it ever held at once.
+ */
+export interface ProxyHandles { sockets: number; tunnels: number; upstreams: number; timers: number; buffered: number; bufferedPeak: number }
 
 export interface RunProxy {
   /** The port, the same on 127.0.0.1 and (when the machine has it) ::1. */
@@ -48,13 +59,12 @@ export interface RunProxy {
   close(): Promise<void>;
 }
 
-const STATUS: Record<number, string> = { 400: 'Bad Request', 403: 'Forbidden', 405: 'Method Not Allowed', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' };
+/** The most a client may send after its CONNECT head and before the proxy's answer; past it the connection is refused. */
+export const EARLY_LIMIT = 16 * 1024;
+/** The longest a refusal waits for its status line to be flushed before the socket is destroyed anyway. */
+const REFUSE_FLUSH_MS = 1_000;
 
-function refuse(sock: Duplex, code: number, reason: string): void {
-  const body = `${reason}\n`;
-  if (sock.writable) sock.end(`HTTP/1.1 ${code} ${STATUS[code]}\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
-  else sock.destroy();
-}
+const STATUS: Record<number, string> = { 400: 'Bad Request', 403: 'Forbidden', 405: 'Method Not Allowed', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' };
 
 const defaultLocal = (): string[] => Object.values(networkInterfaces()).flatMap((l) => (l ?? []).map((i) => i.address));
 
@@ -69,6 +79,7 @@ function interleave(addresses: string[]): string[] {
 }
 
 const defaultResolve = async (host: string): Promise<string[]> => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address);
+const defaultTimers: ProxyTimers = { set: (fn, ms) => setTimeout(fn, ms), clear: (h) => clearTimeout(h as NodeJS.Timeout) };
 
 /** The CONNECT target: `name:port`, nothing else (no brackets, no user info, no path). */
 const TARGET = /^([A-Za-z0-9.-]{1,253}):([0-9]{1,5})$/;
@@ -85,21 +96,69 @@ function listenOn(server: Server, host: string, port: number): Promise<void> {
 
 const closeServer = (s: Server): Promise<void> => new Promise((done) => { if (!s.listening) { done(); return; } s.close(() => done()); });
 
+/**
+ * The life cycle of one allowed CONNECT. Every state is one of these; `connecting` names the addresses being dialled.
+ *
+ * Effects per event and state (a state not named in a row: the event cannot happen there, or nothing is done):
+ *
+ * | event                        | accepted / resolving / connecting                 | open / half-closed-*                                       | refusing        |
+ * |------------------------------|---------------------------------------------------|------------------------------------------------------------|-----------------|
+ * | client data                  | held, up to EARLY_LIMIT in all; past it: refused  | written upstream, client paused while upstream is full     | not read        |
+ * |                              | (reason logged) and destroyed at once             |                                                            |                 |
+ * | client end                   | client gone: closed                               | open -> half-closed-client: upstream ended after its queue | -               |
+ * |                              |                                                   | drains; half-closed-upstream: same, closed once both drain |                 |
+ * | client error or reset        | closed                                            | closed (both destroyed, nothing drained)                   | closed          |
+ * | upstream connect             | connecting: 200 sent, held bytes written, -> open;| -                                                          | -               |
+ * |                              | the other attempts destroyed                      |                                                            |                 |
+ * | upstream connect failure     | connecting: next address now; none left and no    | -                                                          | -               |
+ * |                              | attempt pending: refusing 502                     |                                                            |                 |
+ * | upstream data                | -                                                 | written to the client, upstream paused while client full   | -               |
+ * | upstream end                 | -                                                 | open -> half-closed-upstream: client ended after its queue | -               |
+ * |                              |                                                   | drains; half-closed-client: same, closed once both drain   |                 |
+ * | upstream error or reset      | connecting: as a connect failure                  | closed (both destroyed, nothing drained)                   | -               |
+ * | attempt timeout              | connecting: that attempt destroyed (a failure)    | -                                                          | -               |
+ * | stagger                      | connecting: next address dialled alongside        | -                                                          | -               |
+ * | overall deadline             | refusing 504, every attempt destroyed             | -                                                          | -               |
+ * | name answers / fails         | resolving: refusing 403 or 502, or -> connecting  | -                                                          | -               |
+ * | idle timeout                 | closed                                            | closed                                                     | closed          |
+ * | status flushed / flush bound | -                                                 | -                                                          | closed          |
+ * | proxy close                  | closed                                            | closed                                                     | closed          |
+ *
+ * `refusing`: the status line is written, the client is no longer read, its slot and every attempt are gone; the
+ * socket is destroyed once the status is flushed or after REFUSE_FLUSH_MS. `closed`: both sockets destroyed,
+ * every timer cleared, the slot released. Destruction without draining is only for errors, resets, timeouts,
+ * refusals and proxy close; a clean end is passed on after everything queued is written.
+ */
+export type TunnelState =
+  | { kind: 'accepted' }
+  | { kind: 'resolving' }
+  | { kind: 'connecting'; addresses: string[] }
+  | { kind: 'open' }
+  | { kind: 'half-closed-client' }
+  | { kind: 'half-closed-upstream' }
+  | { kind: 'refusing' }
+  | { kind: 'closed' };
+
 /** Starts one run's proxy. Rejects, leaving nothing open, when it cannot listen. */
 export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
   const maxTunnels = o.maxTunnels ?? 32;
   const idleMs = o.idleMs ?? 600_000;
   const connectTimeoutMs = o.connectTimeoutMs ?? 15_000;
+  const attemptTimeoutMs = o.attemptTimeoutMs ?? 5_000;
+  const staggerMs = o.staggerMs ?? 250;
   const resolve = o.resolve ?? defaultResolve;
   const localAddresses = o.localAddresses ?? defaultLocal;
   const check = o.addressCheck ?? ((a: string) => addressProblem(a, localAddresses()));
   const dial = o.dial ?? ((address: string, port: number) => connect({ host: address, port }));
+  const clock = o.timers ?? defaultTimers;
   const entries: ProxyLogEntry[] = [];
   // Everything the proxy creates is entered here in the step that creates it, and leaves only when it is gone.
   const sockets = new Set<Duplex>();
   const upstreams = new Set<Duplex>();
-  const timers = new Set<NodeJS.Timeout>();
+  const timers = new Map<symbol, unknown>();
   let tunnels = 0;
+  let buffered = 0;
+  let bufferedPeak = 0;
   let closed = false;
   let drained: (() => void) | null = null;
   const checkDrained = (): void => { if (closed && sockets.size === 0 && drained !== null) { const d = drained; drained = null; d(); } };
@@ -117,12 +176,175 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     if (closed) s.destroy();
     return s;
   };
-  const timer = (fn: () => void, ms: number): NodeJS.Timeout => {
-    const t = setTimeout(() => { timers.delete(t); fn(); }, ms);
-    timers.add(t);
-    return t;
+  /** Starts a tracked timer and returns its cancel; a cancelled or fired timer leaves the bookkeeping. */
+  const timer = (fn: () => void, ms: number): (() => void) => {
+    const key = Symbol('timer');
+    timers.set(key, clock.set(() => { if (timers.delete(key)) fn(); }, ms));
+    return () => { if (timers.has(key)) { clock.clear(timers.get(key)); timers.delete(key); } };
   };
-  const clear = (t: NodeJS.Timeout | null): void => { if (t !== null) { clearTimeout(t); timers.delete(t); } };
+
+  /** Writes the status line, reads nothing more, and destroys the socket once that is flushed or after the bound. */
+  const refuse = (sock: Duplex, code: number, reason: string): void => {
+    sock.removeAllListeners('data');
+    sock.pause();
+    if (!sock.writable) { sock.destroy(); return; }
+    const body = `${reason}\n`;
+    const cancel = timer(() => sock.destroy(), REFUSE_FLUSH_MS);
+    sock.once('close', cancel);
+    sock.end(`HTTP/1.1 ${code} ${STATUS[code]}\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`, () => { cancel(); sock.destroy(); });
+  };
+
+  const tunnel = (sock: Socket, head: Buffer, host: string, port: number, entry: ProxyLogEntry): void => {
+    let state: TunnelState = { kind: 'accepted' };
+    let slot = true;
+    // Bytes the client sent before the tunnel was open, written first once it is.
+    let early: Buffer[] = [];
+    let held = 0;
+    const attempts = new Map<Socket, { address: string; cancel: () => void }>();
+    let cancelDeadline: () => void = () => {};
+    let cancelStagger: () => void = () => {};
+    let up: Socket | null = null;
+    // Each direction is done once its receiving side has written everything and ended.
+    let toUpDone = false;
+    let toClientDone = false;
+    let clientEnded = false;
+    let upEnded = false;
+
+    const preOpen = (): boolean => state.kind === 'accepted' || state.kind === 'resolving' || state.kind === 'connecting';
+    const relaying = (): boolean => state.kind === 'open' || state.kind === 'half-closed-client' || state.kind === 'half-closed-upstream';
+    const dropEarly = (): void => { buffered -= held; held = 0; early = []; };
+    const release = (): void => { if (slot) { slot = false; tunnels -= 1; } };
+    const stopDialling = (): void => {
+      cancelDeadline();
+      cancelStagger();
+      const pending = [...attempts];
+      attempts.clear();
+      for (const [u, a] of pending) { a.cancel(); u.destroy(); }
+    };
+    const close = (): void => {
+      if (state.kind === 'closed') return;
+      state = { kind: 'closed' };
+      stopDialling();
+      dropEarly();
+      release();
+      sock.destroy();
+      up?.destroy();
+    };
+    const refuseTunnel = (code: number, reason: string): void => {
+      if (!preOpen()) return;
+      state = { kind: 'refusing' };
+      entry.verdict = 'refused';
+      entry.reason = reason;
+      stopDialling();
+      dropEarly();
+      release();
+      refuse(sock, code, `refused: ${reason}`);
+    };
+
+    /** Writes `d` to `dst`, counting it once written, and pauses `src` until `dst` drains. */
+    const forward = (src: Duplex, dst: Duplex, d: Buffer, count: (n: number) => void): void => {
+      if (!dst.write(d, (e) => { if (e == null) count(d.length); })) { src.pause(); dst.once('drain', () => src.resume()); }
+    };
+    const countUp = (n: number): void => { entry.bytes_up += n; };
+    const countDown = (n: number): void => { entry.bytes_down += n; };
+    const maybeDone = (): void => { if (toUpDone && toClientDone && relaying()) close(); };
+
+    sock.on('data', (d: Buffer) => {
+      if (relaying()) { forward(sock, up!, d, countUp); return; }
+      if (!preOpen()) return;
+      // Past the limit nothing of the chunk is kept: the connection is refused and destroyed at once.
+      if (held + d.length > EARLY_LIMIT) {
+        entry.verdict = 'refused';
+        entry.reason = 'client sent too much before the tunnel was open';
+        close();
+        return;
+      }
+      held += d.length;
+      buffered += d.length;
+      bufferedPeak = Math.max(bufferedPeak, buffered);
+      early.push(d);
+    });
+    sock.on('end', () => {
+      clientEnded = true;
+      if (preOpen()) { close(); return; }
+      if (!relaying()) return;
+      state = state.kind === 'open' ? { kind: 'half-closed-client' } : state;
+      up!.end();
+    });
+    sock.on('finish', () => { if (relaying()) { toClientDone = true; maybeDone(); } });
+    // A clean close comes after the client's end and our end to it; anything else is a reset or an error.
+    sock.once('close', () => { if (!(clientEnded && toClientDone)) close(); });
+    if (head.length > 0) sock.emit('data', head);
+
+    const open = (u: Socket): void => {
+      const won = attempts.get(u);
+      if (won === undefined || state.kind !== 'connecting') { u.destroy(); return; }
+      attempts.delete(u);
+      won.cancel();
+      stopDialling();
+      up = u;
+      state = { kind: 'open' };
+      u.setTimeout(idleMs);
+      u.on('timeout', () => u.destroy());
+      sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      for (const d of early) forward(sock, u, d, countUp);
+      dropEarly();
+      u.on('data', (d: Buffer) => { if (relaying()) forward(u, sock, d, countDown); });
+      u.on('end', () => {
+        upEnded = true;
+        if (!relaying()) return;
+        state = state.kind === 'open' ? { kind: 'half-closed-upstream' } : state;
+        sock.end();
+      });
+      u.on('finish', () => { if (relaying()) { toUpDone = true; maybeDone(); } });
+    };
+
+    const dialAll = (list: string[]): void => {
+      let next = 0;
+      const startNext = (): void => {
+        cancelStagger();
+        if (closed) { close(); return; }
+        if (state.kind !== 'connecting' || next >= list.length) return;
+        const address = list[next]!;
+        next += 1;
+        const u = dial(address, port);
+        // TLS peers send after the other side's end: the proxy ends a direction itself, after draining.
+        u.allowHalfOpen = true;
+        upstreams.add(u);
+        own(u);
+        attempts.set(u, { address, cancel: timer(() => u.destroy(), attemptTimeoutMs) });
+        state = { kind: 'connecting', addresses: [...attempts.values()].map((a) => a.address) };
+        u.once('connect', () => open(u));
+        u.once('close', () => {
+          upstreams.delete(u);
+          if (u === up) { if (!(upEnded && toUpDone)) close(); return; }
+          const a = attempts.get(u);
+          if (a === undefined) return;
+          attempts.delete(u);
+          a.cancel();
+          if (state.kind !== 'connecting') return;
+          state = { kind: 'connecting', addresses: [...attempts.values()].map((x) => x.address) };
+          if (next < list.length) startNext();
+          else if (attempts.size === 0) refuseTunnel(502, 'upstream connection failed');
+        });
+        if (next < list.length) cancelStagger = timer(startNext, staggerMs);
+      };
+      startNext();
+    };
+
+    state = { kind: 'resolving' };
+    // One deadline for the whole connection, every address tried included.
+    cancelDeadline = timer(() => refuseTunnel(504, 'upstream did not answer in time'), connectTimeoutMs);
+    void resolve(host).then((addresses) => {
+      if (closed) { close(); return; }
+      if (state.kind !== 'resolving') return;
+      if (addresses.length === 0) { refuseTunnel(502, 'name did not resolve'); return; }
+      // Every answer must pass: a name with one special-purpose or local answer is refused whole, public answers included.
+      for (const a of addresses) { const p = check(a); if (p !== null) { refuseTunnel(403, `name resolves to a ${p} address`); return; } }
+      state = { kind: 'connecting', addresses: [] };
+      dialAll(interleave(addresses));
+    }, () => refuseTunnel(502, 'name did not resolve'));
+  };
 
   const onConnect = (req: IncomingMessage, sock: Duplex, head: Buffer): void => {
     const m = TARGET.exec(req.url ?? '');
@@ -139,79 +361,9 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     if (isIP(host) !== 0 || shown === '<ip literal>') { note(shown, recPort, 'refused', 'IP literal'); refuse(sock, 403, 'refused: IP literals are not allowed, only listed host names'); return; }
     if (!allowed(o.allow, host, port)) { note(shown, recPort, 'refused', 'not on the allow list'); refuse(sock, 403, `refused: ${host}:${port} is not on the allow list`); return; }
     if (tunnels >= maxTunnels) { note(shown, port, 'refused', 'too many tunnels'); refuse(sock, 503, 'refused: too many tunnels open'); return; }
-    // The slot is held from here until the client is closed (or answered with a refusal) and no upstream socket is left.
+    // The slot is held from here until the tunnel is closed or refused.
     tunnels += 1;
-    const entry = note(shown, port, 'allowed', 'tunnel');
-    let up: Socket | null = null;
-    let upOpen = false;
-    let clientGone = false;
-    let settled = false;
-    let released = false;
-    let deadline: NodeJS.Timeout | null = null;
-    const maybeRelease = (): void => {
-      if (released || upOpen || !(clientGone || (settled && entry.verdict === 'refused'))) return;
-      released = true;
-      tunnels -= 1;
-      clear(deadline);
-    };
-    const fail = (code: number, reason: string): void => {
-      if (settled) return;
-      settled = true;
-      clear(deadline);
-      entry.verdict = 'refused';
-      entry.reason = reason;
-      up?.destroy();
-      refuse(sock, code, `refused: ${reason}`);
-      maybeRelease();
-    };
-    // The client is read from the start, so a client that leaves while the upstream is pending is seen at once;
-    // what it sends before the tunnel is up waits in `early` and goes first.
-    const early: Buffer[] = head.length > 0 ? [head] : [];
-    let pipeUp: ((d: Buffer) => void) | null = null;
-    sock.on('data', (d: Buffer) => { if (pipeUp !== null) pipeUp(d); else early.push(d); });
-    sock.on('end', () => { if (pipeUp === null) sock.destroy(); else up?.end(); });
-    sock.once('close', () => { clientGone = true; settled = true; clear(deadline); up?.destroy(); maybeRelease(); });
-    // One deadline for the whole connection, every address tried included.
-    deadline = timer(() => fail(504, 'upstream did not answer in time'), connectTimeoutMs);
-
-    const attempt = (list: string[], i: number): void => {
-      if (settled || closed) { maybeRelease(); return; }
-      if (i >= list.length) { fail(502, 'upstream connection failed'); return; }
-      const u = dial(list[i]!, port);
-      up = u;
-      upOpen = true;
-      upstreams.add(u);
-      own(u);
-      let connected = false;
-      u.once('close', () => {
-        upstreams.delete(u);
-        upOpen = false;
-        if (!connected) attempt(list, i + 1);
-        else sock.destroy();
-        maybeRelease();
-      });
-      u.once('connect', () => {
-        connected = true;
-        if (settled || closed) { u.destroy(); return; }
-        settled = true;
-        clear(deadline);
-        u.setTimeout(idleMs);
-        u.on('timeout', () => u.destroy());
-        sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-        pipeUp = (d: Buffer) => { entry.bytes_up += d.length; if (!u.write(d)) { sock.pause(); u.once('drain', () => sock.resume()); } };
-        for (const d of early.splice(0)) pipeUp(d);
-        u.on('data', (d: Buffer) => { entry.bytes_down += d.length; });
-        u.pipe(sock);
-      });
-    };
-
-    void resolve(host).then((addresses) => {
-      if (settled || closed) { maybeRelease(); return; }
-      if (addresses.length === 0) { fail(502, 'name did not resolve'); return; }
-      // Every answer must pass: a name with one special-purpose or local answer is refused whole, public answers included.
-      for (const a of addresses) { const p = check(a); if (p !== null) { fail(403, `name resolves to a ${p} address`); return; } }
-      attempt(interleave(addresses), 0);
-    }, () => fail(502, 'name did not resolve'));
+    tunnel(sock as Socket, head, host, port, note(shown, port, 'allowed', 'tunnel'));
   };
 
   const make = (): Server => {
@@ -239,7 +391,7 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
   const closeNow = (): void => {
     if (closed) return;
     closed = true;
-    for (const t of timers) clearTimeout(t);
+    for (const h of timers.values()) clock.clear(h);
     timers.clear();
     const gone = new Promise<void>((ok) => { drained = ok; });
     done = Promise.all([...servers.map((sv) => new Promise<void>((ok) => sv.close(() => ok()))), gone]).then(() => undefined);
@@ -275,7 +427,7 @@ export async function startProxy(o: ProxyOptions): Promise<RunProxy> {
     url: `http://127.0.0.1:${port}`,
     ipv6: v6 !== null,
     log: () => entries.map((e) => ({ ...e })),
-    handles: () => ({ sockets: sockets.size, tunnels, upstreams: upstreams.size, timers: timers.size }),
+    handles: () => ({ sockets: sockets.size, tunnels, upstreams: upstreams.size, timers: timers.size, buffered, bufferedPeak }),
     close: async () => {
       closeNow();
       untrack();
