@@ -8,7 +8,7 @@ import { FakeDriver } from '../src/runner/fake.ts';
 import { runOne } from '../src/runner/run.ts';
 import { plainTranscriptName, writeRunTimeline } from '../src/runner/timeline.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
-import { deriveTimeline, MAX_DETAIL_CHARS, MAX_PREVIEW_BYTES, MAX_PREVIEW_TOTAL_BYTES, MAX_TIMELINE_BYTES, MAX_TIMELINE_EVENTS, MAX_TIMELINE_PREVIEWS, scrub, secretValues, spellings, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, validateTimeline, type Timeline, type ToolEvent } from '../src/timeline.ts';
+import { deriveTimeline, MAX_DETAIL_CHARS, MAX_PREVIEW_BYTES, MAX_PREVIEW_TOTAL_BYTES, MAX_TIMELINE_BYTES, MAX_TIMELINE_EVENTS, MAX_TIMELINE_PREVIEWS, redactKeyed, scrub, secretValues, spellings, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, validateTimeline, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { listTasks } from '../src/task.ts';
 import { tmp } from './runner/helpers.ts';
 
@@ -146,9 +146,9 @@ describe('scrubbing', () => {
 
   it('drops a string that holds a credential shape or a known secret value, whole', () => {
     // Built here from parts, so this file holds nothing shaped like a real credential.
-    const shaped = [`export X=${FAKE_KEY}`, `curl -H "Authorization: ${['Bea', 'rer'].join('')} ${'ab12'.repeat(8)}"`, `to${'ken'} = "${'ab12'.repeat(5)}"`, `x ${['gh', 'p_'].join('')}${'a1'.repeat(18)}`, `-----BEGIN OPENSSH ${'PRIVATE'} KEY-----`, `${['AK', 'IA'].join('')}${'ABCD'.repeat(4)}`];
+    const shaped = [`export X=${FAKE_KEY}`, `curl -H "X: ${['Bea', 'rer'].join('')} ${'ab12'.repeat(8)}"`, `x ${['gh', 'p_'].join('')}${'a1'.repeat(18)}`, `-----BEGIN OPENSSH ${'PRIVATE'} KEY-----`, `${['AK', 'IA'].join('')}${'ABCD'.repeat(4)}`];
     for (const bad of [...shaped, 'echo hunter2-hunter2']) {
-      expect(scrub(bad, roots), bad).toEqual({ text: null, changed: true });
+      expect(scrub(bad, roots), bad).toEqual({ text: null, changed: true, redacted: 0 });
     }
     expect(s('Tags:\n  - Tag: State.Debuff.Poisoned\nTokenCost: 12')).toBe('Tags:\n  - Tag: State.Debuff.Poisoned\nTokenCost: 12');
     expect(secretValues({ ANTHROPIC_API_KEY: 'abcdefgh12', CLAUDE_CODE_OAUTH_TOKEN: 'short', PATH: '/usr/bin:/bin', MY_PASSWORD: 'longenough' })).toEqual(['abcdefgh12', 'longenough']);
@@ -165,6 +165,70 @@ describe('scrubbing', () => {
     expect(tools(t).map((e) => [e.detail, e.preview, e.preview_cut])).toEqual([['[not shown: it looks like a credential]', null, false], [null, null, true]]);
     expect(t.cut).toEqual({ events: 0, previews: 1, redacted: 2 });
     expect(stableStringify(t)).not.toMatch(/hunter2|not-a-key/);
+  });
+});
+
+describe('a secret-named key keeps its name and loses its value', () => {
+  // Built at run time from parts: no credential-shaped literal sits in the repository.
+  const V = ['Qz', '8v', 'Rk', '3m'].join('').repeat(4);
+  const SPELLINGS: Array<[string, string]> = [
+    ['JSON, quoted key', `{"api_key":"${V}"}`],
+    ['JSON, spaced', `{ "client_secret" : "${V}" }`],
+    ['single quotes', `{'access_token': '${V}'}`],
+    ['YAML, bare', `service:\n  api_key: ${V}\n`],
+    ['YAML, quoted', `password: "${V}"\n`],
+    ['env', `ANTHROPIC_API_KEY=${V}\n`],
+    ['shell export', `export GITHUB_TOKEN="${V}" && run`],
+    ['HTTP header, bearer', `curl -H "Authorization: ${['Bea', 'rer'].join('')} ${V}" x`],
+    ['HTTP header, x-api-key', `curl -H 'x-api-key: ${V}' x`],
+    ['URL query', `curl "https://api.example.test/v1?user=a&token=${V}&page=2"`],
+    ['URL userinfo', `git clone https://someone:${V}@git.example.test/r.git`],
+    ['flag, spaced', `tool --api-key ${V} --verbose`],
+    ['flag, equals', `tool --token=${V}`],
+    ['flag, quoted', `tool --password '${V}'`],
+  ];
+  const noFragment = (json: string) => {
+    for (let i = 0; i + 6 <= V.length; i += 1) expect(json.includes(V.slice(i, i + 6)), `fragment at ${i}`).toBe(false);
+  };
+  for (const [what, line] of SPELLINGS) {
+    it(`redacts the value in ${what}, in a command and in a file preview, and counts both`, () => {
+      const [a, b] = [id(), id()];
+      const t = derive([init(), use(1, 'm', 'Bash', { command: line }, a), res(2, a), use(3, 'm', 'Write', { file_path: 'ugas/a.yaml', content: line }, b), res(4, b)]);
+      const json = stableStringify(t);
+      noFragment(json);
+      expect(t.cut.redacted).toBe(2);
+      expect(t.previews).toHaveLength(1);
+      expect(t.previews[0].text).toContain('[redacted]');
+      expect(tools(t)[0].detail).toContain('[redacted]');
+    });
+  }
+
+  it('keeps the key name and the text around the value', () => {
+    expect(redactKeyed(`{"api_key":"${V}","n":1}`)).toEqual({ text: '{"api_key":"[redacted]","n":1}', redacted: 1 });
+    expect(redactKeyed(`ANTHROPIC_API_KEY=${V} next`)).toEqual({ text: 'ANTHROPIC_API_KEY=[redacted] next', redacted: 1 });
+    expect(redactKeyed(`https://u:${V}@h/x`)).toEqual({ text: 'https://u:[redacted]@h/x', redacted: 1 });
+    // A second pass finds nothing more.
+    expect(redactKeyed(redactKeyed(`token: "${V}" --api-key ${V}`).text).redacted).toBe(0);
+  });
+
+  it('leaves short values, variable references and gameplay words alone', () => {
+    const keep = [
+      'token: none', 'password: ""', "secret: ''", 'api_key: changeme', 'password: $DB_PASSWORD', 'token: ${TOKEN}', '--token "$GITHUB_TOKEN"',
+      'Tokens:\n  gold: 5\n  silver_coins_bag: 1200\n', 'Key: DungeonKeyOfTheNorthTower', 'Cost: ManaCostReductionModifier', 'Secret: true',
+      'name: Secret\nid: SecretPassageEntrance\n', 'keys: [KeyOfTheNorthTowerGate]', 'TokenCost: 12', 'tags: [State.Debuff.Poisoned]',
+      'max_tokens: 4096', 'context_tokens: 123456789012', 'https://example.test/a/b@c',
+    ];
+    for (const k of keep) expect(redactKeyed(k), k).toEqual({ text: k, redacted: 0 });
+  });
+
+  it('stays linear on pathological input: every pattern returns on a bounded worst case', () => {
+    const n = 200_000;
+    for (const bad of [
+      'a_'.repeat(n), '-'.repeat(n), `${'x_'.repeat(30)}token`.repeat(n / 64), 'token:'.repeat(n / 6), `"api_key":"`.repeat(n / 11),
+      'a://b:'.repeat(n / 6), `a://${'b'.repeat(255)}:`.repeat(n / 260), '--token '.repeat(n / 8), `password=${'x'.repeat(n)}`,
+    ]) {
+      expect(typeof redactKeyed(bad).text).toBe('string');
+    }
   });
 });
 

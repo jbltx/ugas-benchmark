@@ -126,7 +126,51 @@ function cutChars(s: string, max: number): string {
 const UNSAFE_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\ue000]/g;
 
 /** Shapes that are almost always a credential. A string holding one is dropped whole, never cut around it. */
-const CREDENTIAL = /sk-ant-[\w-]{8,}|\bsk-[A-Za-z0-9]{20,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY|\bxox[abprs]-[A-Za-z0-9-]{10,}|\beyJ[\w-]{16,}\.[\w-]{16,}\.[\w-]{8,}|\bBearer\s+[\w.~+/-]{20,}|\b(?:api[_-]?key|token|secret|password|passwd|authorization)\b\s*[=:]\s*["']?[\w+/.-]{16,}/i;
+const CREDENTIAL = /sk-ant-[\w-]{8,}|\bsk-[A-Za-z0-9]{20,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY|\bxox[abprs]-[A-Za-z0-9-]{10,}|\beyJ[\w-]{16,}\.[\w-]{16,}\.[\w-]{8,}|\bBearer\s+[\w.~+/-]{20,}/i;
+
+/**
+ * Key names whose value is a credential, case-insensitive, as a whole identifier: a bare `secret`, `token`,
+ * `password`, or a compound such as `api_key`, `x-api-key`, `ANTHROPIC_API_KEY`, `refresh-token`. A bare
+ * `key`, `keys`, `tokens` or `cost` is not one, so gameplay data keeps its words. The optional prefix is
+ * bounded (40 characters) and the name starts after a non-word character, so a match is tried at most 40
+ * ways from each word start: linear in the input.
+ */
+const SECRET_KEY = String.raw`(?:[\w-]{0,40}[_-])?(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?(?:access[_-]?)?key|private[_-]?key|client[_-]?secret|(?:auth|access|refresh|bearer|session|id)?[_-]?token|secret|password|passwd|credentials?|authorization)(?![\w-])`;
+/**
+ * A value: 8 or more characters with no white space or quote; a bare value (no quote before it) also stops at
+ * a delimiter. It does not start with `$` (a variable reference) or `[` (so a redaction mark is never matched again).
+ */
+const VALUE = String.raw`(?![$\[])(?:(?<=["'])[^\s"'\x60]{8,}|[^\s"'\x60,;&<>{}\[\]()]{8,})`;
+/**
+ * "A secret-named key, then its value", in the spellings found in files and commands. Each pattern has a
+ * kept `head`, an optional opening quote `q` and the `value`; the value is replaced, the head kept. No
+ * pattern nests a quantifier. A quoted value needs 8 characters, a bare one 12, so `token: none`,
+ * `password: ""` and short game values stay. A value starting with `$` is a variable reference and stays.
+ */
+const KEYED: Array<{ re: RegExp; bare: number }> = [
+  // URL userinfo: scheme://user:password@host. Any password up to 512 characters counts.
+  { re: new RegExp(String.raw`(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/:@"'\x60]{1,256}:)(?<value>(?!\[)[^\s/@"'\x60]{1,512})(?=@)`, 'g'), bare: 1 },
+  // Command-line flag: --api-key value, --token=value, --password "value".
+  { re: new RegExp(String.raw`(?<head>(?<![\w-])--${SECRET_KEY}(?:=|[ \t]+)(?<q>["']?))(?<value>${VALUE})`, 'gi'), bare: 12 },
+  // JSON, YAML, env, shell, HTTP header, URL query: key, optional closing quote, `=` or `:`, optional quote and auth scheme.
+  { re: new RegExp(String.raw`(?<head>(?<![\w-])${SECRET_KEY}["']?[ \t]*[:=][ \t]*(?<q>["']?)(?:(?:Bearer|Basic|Token)[ \t]+)?)(?<value>${VALUE})`, 'gi'), bare: 12 },
+];
+const REDACTED = '[redacted]';
+
+/** `s` with the value of each secret-named key replaced by `[redacted]`, and how many were replaced. */
+export function redactKeyed(s: string): { text: string; redacted: number } {
+  let redacted = 0;
+  let text = s;
+  for (const { re, bare } of KEYED) {
+    text = text.replace(re, (...args: unknown[]) => {
+      const g = args[args.length - 1] as { head: string; q?: string; value: string };
+      if (!g.q && g.value.length < bare) return args[0] as string;
+      redacted += 1;
+      return `${g.head}${REDACTED}`;
+    });
+  }
+  return { text, redacted };
+}
 
 /** What `scrub` needs to know of the machine: the work directory's spellings, other paths to hide, and exact values to drop. */
 export interface ScrubRoots { workdir: string[]; forbidden: string[]; secrets: string[] }
@@ -167,26 +211,27 @@ const UNKNOWN_PATH = new RegExp([
 
 /**
  * `s` with nothing of the machine in it. In order: characters that could hide or reorder text are removed;
- * a string holding a secret value or a credential shape gives null; each spelling of the work directory
+ * the value of each secret-named key becomes `[redacted]` (counted in `redacted`); a string holding a secret value or a credential shape gives null; each spelling of the work directory
  * becomes `<workdir>`; each forbidden path, with the rest of its word, becomes `<path>`; then, unless
  * `byShape` is false (a path already made relative to the work directory), any other absolute path found
  * by shape becomes `<path>`.
  */
-export function scrub(s: string, roots: ScrubRoots, byShape = true): { text: string | null; changed: boolean } {
-  let text = s.replace(UNSAFE_CHARS, '');
-  if (holdsSecret(text, roots)) return { text: null, changed: true };
-  const before = text;
+export function scrub(s: string, roots: ScrubRoots, byShape = true): { text: string | null; changed: boolean; redacted: number } {
+  const keyed = redactKeyed(s.replace(UNSAFE_CHARS, ''));
+  let text = keyed.text;
+  if (holdsSecret(text, roots)) return { text: null, changed: true, redacted: keyed.redacted };
+  const before = s.replace(UNSAFE_CHARS, '');
   for (const w of roots.workdir) text = text.replace(new RegExp(`${escapeRe(w)}(?![^\\s/"'\`<>|;:,()])`, 'g'), WORKDIR_MARK);
   for (const f of roots.forbidden) text = text.replace(new RegExp(`${escapeRe(f)}${REST}`, 'g'), '<path>');
   if (byShape) text = text.replace(UNKNOWN_PATH, (m, kept: string | undefined) => (kept === undefined ? '<path>' : m));
   text = text.replaceAll(WORKDIR_MARK, '<workdir>');
-  return { text, changed: text !== before };
+  return { text, changed: text !== before, redacted: keyed.redacted };
 }
 
 /** True when `s`, with hiding characters removed, holds a credential shape or one of the secret values. Check a value whole, before any cut. */
 function holdsSecret(s: string, roots: ScrubRoots): boolean {
   const text = s.replace(UNSAFE_CHARS, '');
-  return CREDENTIAL.test(text) || roots.secrets.some((v) => v.length >= 8 && text.includes(v));
+  return CREDENTIAL.test(text) || redactKeyed(text).redacted > 0 || roots.secrets.some((v) => v.length >= 8 && text.includes(v));
 }
 
 /** Where a tool's path points: `rel` inside the work directory (with `/`, `.` for the directory itself), or outside. */
@@ -288,7 +333,11 @@ export function deriveTimeline(text: string, options: DeriveOptions): Derived {
   const clean = (v: unknown, max: number, byShape = true): string | null => {
     if (typeof v !== 'string') return null;
     if (v.length > MAX_SCAN_CHARS) { cut.redacted += 1; return '[not shown: too long to check]'; }
-    const s = holdsSecret(v, roots) ? { text: null } : scrub(v.replace(/\s+/g, ' ').trim(), roots, byShape);
+    // Keyed values are redacted on the whole value first, then the rest is checked; only then is it made one line and cut.
+    const keyed = redactKeyed(v.replace(UNSAFE_CHARS, ''));
+    cut.redacted += keyed.redacted;
+    const s = holdsSecret(keyed.text, roots) ? { text: null, redacted: 0 } : scrub(keyed.text.replace(/\s+/g, ' ').trim(), roots, byShape);
+    cut.redacted += s.redacted;
     if (s.text === null) { cut.redacted += 1; return '[not shown: it looks like a credential]'; }
     return cutChars(s.text, max);
   };
@@ -335,6 +384,7 @@ export function deriveTimeline(text: string, options: DeriveOptions): Derived {
     if (after.length > MAX_SCAN_CHARS) { ev.preview_cut = true; cut.previews += 1; return; }
     const path = clean(call.rel, MAX_PATH_CHARS, false);
     const s = scrub(after, roots);
+    cut.redacted += s.redacted;
     if (path === null || s.text === null) { if (s.text === null) cut.redacted += 1; ev.preview_cut = true; cut.previews += 1; return; }
     const body = cutBytes(s.text, Math.min(MAX_PREVIEW_BYTES, MAX_PREVIEW_TOTAL_BYTES - previewBytes));
     previewBytes += Buffer.byteLength(body.text);
