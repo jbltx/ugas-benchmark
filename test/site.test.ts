@@ -1092,6 +1092,18 @@ describe('identities never collide and never split', () => {
     expect(new Set(data.leaderboard.map((r) => r.config_id)).size).toBe(2);
   });
 
+  it('keeps runs with different cost caps apart and shows the cap in the label', () => {
+    const a = good('x'); a.run.max_cost_usd = 1;
+    const b = good('x'); b.run.max_cost_usd = 2.5;
+    const c = good('x'); c.run.max_cost_usd = null;
+    expect(new Set([configId(a), configId(b), configId(c)]).size).toBe(3);
+    expect(configKey(b)).toContain('cap 2.5 USD');
+    expect(configKey(c)).not.toContain('cap');
+    const data = siteData([sum(a, 'b/t/1'), sum(b, 'b/t/2'), sum(c, 'b/t/3')], true);
+    expect(data.leaderboard).toHaveLength(3);
+    expect(new Set(data.configs).size).toBe(3);
+  });
+
   it('keeps final configuration labels distinct when a label equals a generated one (the reviewer case and a chain)', () => {
     const a = good('x (effort high)'); a.run.effort = null;
     const b = good('x'); b.run.effort = 'high';

@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { agentEnv, claudeArgs, ClaudeCodeDriver, ENV_PASS, ENV_SET, initContext } from '../../src/runner/claude-code.ts';
+import { parseCostCap } from '../../src/runner/guard.ts';
 import { stubExecutable, tmp } from './helpers.ts';
 
 const init = { type: 'system', subtype: 'init', model: 'claude-test-1', cwd: '.', session_id: 's' };
@@ -100,6 +101,25 @@ describe('ClaudeCodeDriver against a stub executable', () => {
     expect(info.exit).toBe('error');
     expect(info.error).toMatch(/^exit code 3/);
     expect(info.tokens).toEqual({ input: 100, output: 50, cache_read: 7, cache_write: 3 });
+  });
+
+  it('passes the cost cap as --max-budget-usd and records a stop at the cap as budget, not an error', async () => {
+    const d = dirs();
+    const cap = parseCostCap('0.5');
+    if (typeof cap === 'string') throw new Error(cap);
+    // The documented subtype of a stop at --max-budget-usd, with a non-zero exit code.
+    const info = await new ClaudeCodeDriver({ bin: stub([init, { ...result, subtype: 'error_max_budget_usd', is_error: true }], { code: 1 }), maxCost: cap }).run(req(d));
+    const argv = JSON.parse(readFileSync(join(d.workdir, 'stub-call.json'), 'utf8')).argv as string[];
+    expect(argv[argv.indexOf('--max-budget-usd') + 1]).toBe('0.5');
+    expect(info.exit).toBe('budget');
+    expect(info.error).toBe('stopped at the cost cap of 0.5 USD (result error_max_budget_usd)');
+    expect(info.tokens).toEqual({ input: 100, output: 50, cache_read: 7, cache_write: 3 });
+    expect(info.unverifiedAccess).toEqual([]);
+    // Without a cap the flag is not passed; another error subtype stays an error.
+    const e = dirs();
+    const other = await new ClaudeCodeDriver({ bin: stub([init, { ...result, subtype: 'error_max_turns', is_error: true }], { code: 1 }) }).run(req(e));
+    expect(JSON.parse(readFileSync(join(e.workdir, 'stub-call.json'), 'utf8')).argv).not.toContain('--max-budget-usd');
+    expect(other.exit).toBe('error');
   });
 
   it('reports an error result with exit code 0 as an error', async () => {

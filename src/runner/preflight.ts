@@ -1,4 +1,4 @@
-// Checks what a real run needs. Makes no model call: `claude --version` only.
+// Checks what a real run needs. Makes no model call: `claude --version` and `claude --help` only.
 // Every process runs with an environment from `agentEnv`: the runner's own (no agent-writable
 // directory on PATH) for the agent binary, the agent's (the verified Python environment's bin first)
 // for its python3, so a dependency reachable only through a variable the agent does not get (such as
@@ -11,6 +11,7 @@ import { checkpoint } from './interrupt.ts';
 import { VERSION } from '@ugas/spec';
 import { PINNED_VERSION } from './protocol.ts';
 import { checkPythonEnv, envBin, envPython, pythonEnvDir, type EnvCheck } from './python-env.ts';
+import { authVarsPresent, AUTH_VARS } from './guard.ts';
 import { listSkills } from './skills.ts';
 import { checkSkillsDir, loadSkillsLock } from './skills-lock.ts';
 import { ancestorContext, defaultRunsRoot, makeOwnedDir, realish, removeOwnedDir, REPO_ROOT } from './workdir.ts';
@@ -27,8 +28,8 @@ export const VERSIONS_URL = 'https://ugas.jbltx.com/versions.json';
  * Starts `cmd` by absolute path only, tracked (see `runTracked`): a signal stops its process group.
  * `envDir`: the agent's environment (its bin first on PATH), only once that environment is verified; null for the runner's own.
  */
-async function runIn(cmd: string, args: string[], envDir: string | null, forbidden: string[], cwd?: string): Promise<{ ok: boolean; out: string }> {
-  const r = await runTracked(cmd, args, agentEnv(process.env, envDir, forbidden).env, 30_000, cwd);
+async function runIn(cmd: string, args: string[], envDir: string | null, forbidden: string[], cwd?: string, keep?: number): Promise<{ ok: boolean; out: string }> {
+  const r = await runTracked(cmd, args, agentEnv(process.env, envDir, forbidden).env, 30_000, cwd, keep);
   if (r.error !== null) return { ok: false, out: r.error };
   return { ok: r.code === 0, out: `${r.stdout}${r.stderr}`.trim() };
 }
@@ -63,6 +64,13 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
   let agentBin: string | null = null;
   try { agentBin = resolveAgentBin(options.claudeBin ?? 'claude', process.env.PATH, forbidden); claude = await runIn(agentBin, ['--version'], null, forbidden); } catch (e) { claude = { ok: false, out: (e as Error).message }; }
   items.push({ name: 'claude binary', ok: claude.ok, detail: claude.ok ? claude.out.split('\n')[0]! : `not usable: ${claude.out.split('\n').pop()}` });
+  // The cost cap is passed as --max-budget-usd: a binary that does not list it cannot enforce one. `--help` calls no model.
+  const help = agentBin === null || !claude.ok ? null : await runIn(agentBin, ['--help'], null, forbidden, undefined, 256 * 1024);
+  const budget = help !== null && help.ok && /(^|\s)--max-budget-usd\b/.test(help.out);
+  items.push({ name: 'claude cost cap', ok: budget, detail: budget ? '--help lists --max-budget-usd' : `the cost cap cannot be enforced: ${help === null ? 'no usable claude binary' : help.ok ? '--help does not list --max-budget-usd' : `--help failed: ${help.out.split('\n').pop()}`}` });
+  // Information only, by name: a real run refuses without one of them; preflight and --dry-run do not need them.
+  const auth = authVarsPresent(process.env);
+  items.push({ name: 'authentication variable', ok: true, detail: auth.length > 0 ? `set: ${auth.join(', ')}` : `none of ${AUTH_VARS.join(', ')} is set; a real run refuses without one` });
 
   if (!env.ok) {
     const skipped = 'not run: the Python environment does not match the lock';
