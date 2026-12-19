@@ -390,7 +390,13 @@ pre.clip { max-height: 14rem; overflow: auto; }
 .step-mark { fill: var(--ink); }
 .trace .step-label { fill: var(--ink); }
 .actor { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
-.actor-b { fill: var(--cat-run); }
+.actor-t1 { fill: var(--cat-run); }
+.actor-t2 { fill: var(--hold); }
+.actor-t3 { fill: var(--unsup); }
+.actor-none { fill: none; stroke: var(--ink); stroke-width: 1.75; }
+.actor-other { fill: none; stroke: var(--ink); stroke-width: 2; }
+.map-legend { margin: 0.4rem 0; gap: 0.2rem 0.9rem; font-size: var(--text-xs); }
+.map-legend .key { width: 14px; height: 14px; }
 .placement .actor-name { fill: var(--ink); font-size: var(--chart-text-small); }
 .rail { stroke: var(--line); stroke-width: 1; }
 .hit { fill: transparent; }

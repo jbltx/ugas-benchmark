@@ -8,6 +8,8 @@ import type { ScenarioResult } from '../result.ts';
 
 /** Most controllers charted in one scenario. */
 export const MAX_CHART_CONTROLLERS = 6;
+/** Most teams the placement map gives a mark of their own; the controllers of any other team share one mark, and a note says so. */
+export const MAX_MAP_TEAMS = 4;
 /** Most attribute lanes for one controller. */
 export const MAX_CHART_ATTRIBUTES = 6;
 /** Most effect, ability and tag lanes for one controller. */
@@ -271,6 +273,8 @@ export function scenarioView(s: ScenarioResult): ScenarioView {
     if (placed.length < MAX_CHART_CONTROLLERS) placed.push({ id: c.id, x, y, team: typeof c.team === 'string' ? c.team : null });
   }
   if (placed.length >= 2 && placeable > placed.length) notes.push(`the map places ${placed.length} of ${placeable} controllers (limit MAX_CHART_CONTROLLERS)`);
+  const mapTeams = new Set(placed.flatMap((p) => (p.team === null ? [] : [p.team]))).size;
+  if (placed.length >= 2 && mapTeams > MAX_MAP_TEAMS) notes.push(`the map gives its own mark to the first ${MAX_MAP_TEAMS} of ${mapTeams} teams; the others share the mark "other team" (limit MAX_MAP_TEAMS)`);
 
   // The values table: each frame where a charted value differs from the frame before.
   const columns = controllers.flatMap((c) => c.attributes.map((a) => (c.id === '' ? a.name : `${c.id}: ${a.name}`)));

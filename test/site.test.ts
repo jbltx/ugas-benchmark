@@ -14,7 +14,7 @@ import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
 import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
-import { chartLegend, esc, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
+import { chartLegend, esc, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
 import { bound, briefExcerpt, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, STYLE, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
@@ -1576,6 +1576,31 @@ describe('behaviour chart', () => {
     const map = placementMap(view)!;
     expect(map).toContain('role="img" aria-label="Controllers seen from above: &lt;img src=x onerror=alert(1)&gt; (team red) at 0, 0; b at 3, 4"');
     expect(chartLegend([])).toBe('');
+  });
+
+  it('gives each team on the map its own mark, and a controller with no team a mark of its own, in step with the legend', () => {
+    // The shape of area-blast/G07-no-team-is-no-enemy: teams red, none, blue.
+    const placed = (teams: Array<string | null>) => scenarioView({ scenario: 'x', status: 'graded', pass: true, checks: [], events: [], states: [], replay: { scenario: { pack: { controllers: teams.map((team, i) => ({ id: `c${i}`, position: [i, 0], ...(team === null ? {} : { team }) })) } } } } as never);
+    const marks = (svg: string) => [...svg.matchAll(/class="actor (actor-[\w-]+)"/g)].map((m) => m[1]);
+    const view = placed(['red', null, 'blue']);
+    const drawn = marks(placementMap(view)!);
+    expect(drawn).toHaveLength(3);
+    expect(new Set(drawn).size).toBe(3);
+    expect(drawn[1]).toBe('actor-none');
+    const legend = placementLegend(view);
+    expect(marks(legend)).toEqual(drawn);
+    expect(legend).toContain('</svg>team red</li>');
+    expect(legend).toContain('</svg>no team</li>');
+    expect(legend).toContain('</svg>team blue</li>');
+    expect(view.notes.join(';')).not.toContain('MAX_MAP_TEAMS');
+    // More teams than marks: the extra ones share a mark that says so, and the page has a note.
+    const many = placed(['a', 'b', 'c', 'd', 'e', null]);
+    const more = marks(placementMap(many)!);
+    expect(new Set(more.slice(0, 4)).size).toBe(4);
+    expect(more.slice(4)).toEqual(['actor-other', 'actor-none']);
+    expect(placementLegend(many)).toContain('other team');
+    expect(many.notes.join(';')).toContain('the first 4 of 5 teams');
+    expect(placementLegend(placed([BAD, 'b']))).toContain('team &lt;img');
   });
 
   it('stops a line cut by MAX_CHART_POINTS where it was cut, with no end value', () => {

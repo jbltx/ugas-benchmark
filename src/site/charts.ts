@@ -4,7 +4,7 @@
 // script only adds a playhead on top. Every name drawn is untrusted and goes through `esc`; colours and
 // sizes come from classes in the style sheet, never from a value in a record.
 import type { Timeline, ToolCategory, ToolEvent, TurnEvent } from '../timeline.ts';
-import { fmtValue, shortName, type ScenarioView } from './behaviour.ts';
+import { fmtValue, MAX_MAP_TEAMS, shortName, type ScenarioView } from './behaviour.ts';
 
 /**
  * The characters that change the direction text is laid out in without showing themselves: the
@@ -179,15 +179,55 @@ export function placementMap(view: ScenarioView): string | null {
   const k = (S - 2 * pad) / extent;
   const px = (v: number) => pad + (v - minX) * k + ((S - 2 * pad) - (maxX - minX) * k) / 2;
   const py = (v: number) => S - pad - (v - minY) * k - ((S - 2 * pad) - (maxY - minY) * k) / 2;
-  const teams = [...new Set(ps.map((p) => p.team))];
+  const kinds = markKinds(view);
   const dots = ps.map((p) => {
-    const shape = teams.indexOf(p.team) % 2 === 0
-      ? `<circle class="actor actor-a" cx="${n(px(p.x))}" cy="${n(py(p.y))}" r="5"/>`
-      : `<rect class="actor actor-b" x="${n(px(p.x) - 4.5)}" y="${n(py(p.y) - 4.5)}" width="9" height="9"/>`;
+    const shape = mark(kinds.get(p.team)!, px(p.x), py(p.y));
     return `${shape}<text class="actor-name" x="${n(px(p.x))}" y="${n(py(p.y) - 9)}" text-anchor="middle">${esc(shortName(p.id))}</text>`;
   }).join('');
   const unit = ticks(extent)[1] ?? extent;
   return `<svg class="placement" dir="ltr" viewBox="0 0 ${S} ${S}" role="img" aria-label="${esc(`Controllers seen from above: ${placementWords(view)}`)}"><rect class="lane-bg" x="1" y="1" width="${S - 2}" height="${S - 2}" rx="4"/>${dots}<line class="axis" x1="10" x2="${n(10 + unit * k)}" y1="${S - 8}" y2="${S - 8}"/><text class="tick" x="${n(14 + unit * k)}" y="${S - 5}">${esc(fmtValue(unit))}</text></svg>`;
+}
+
+/** The marks of the placement map: one shape a team, in the order teams first appear, then one for no team and one shared by teams past MAX_MAP_TEAMS. */
+type MarkKind = 0 | 1 | 2 | 3 | 'none' | 'other';
+const TEAM_KINDS: MarkKind[] = [0, 1, 2, 3];
+if (TEAM_KINDS.length !== MAX_MAP_TEAMS) throw new Error('one team mark a team up to MAX_MAP_TEAMS');
+
+/** The mark each team of the map gets (null: no team). */
+function markKinds(view: ScenarioView): Map<string | null, MarkKind> {
+  const out = new Map<string | null, MarkKind>();
+  let next = 0;
+  for (const p of view.placed) {
+    if (out.has(p.team)) continue;
+    out.set(p.team, p.team === null ? 'none' : next < TEAM_KINDS.length ? TEAM_KINDS[next++] : 'other');
+  }
+  return out;
+}
+
+/** One mark centred on (x, y): a circle, a square, a triangle, a diamond; a hollow ring for no team; a cross for other teams. Shapes tell them apart without colour. */
+function mark(kind: MarkKind, x: number, y: number): string {
+  switch (kind) {
+    case 0: return `<circle class="actor actor-t0" cx="${n(x)}" cy="${n(y)}" r="5"/>`;
+    case 1: return `<rect class="actor actor-t1" x="${n(x - 4.5)}" y="${n(y - 4.5)}" width="9" height="9"/>`;
+    case 2: return `<path class="actor actor-t2" d="M${n(x)} ${n(y - 6)}L${n(x + 6)} ${n(y + 4.5)}H${n(x - 6)}Z"/>`;
+    case 3: return `<path class="actor actor-t3" d="M${n(x)} ${n(y - 6)}L${n(x + 6)} ${n(y)}L${n(x)} ${n(y + 6)}L${n(x - 6)} ${n(y)}Z"/>`;
+    case 'none': return `<circle class="actor actor-none" cx="${n(x)}" cy="${n(y)}" r="4"/>`;
+    case 'other': return `<path class="actor actor-other" d="M${n(x - 4)} ${n(y - 4)}l8 8M${n(x + 4)} ${n(y - 4)}l-8 8"/>`;
+  }
+}
+
+/** The map's legend: each mark it draws, with the team it stands for. Team names are untrusted and escaped here. */
+export function placementLegend(view: ScenarioView): string {
+  const kinds = markKinds(view);
+  if (view.placed.length < 2 || kinds.size === 0) return '';
+  const items: string[] = [];
+  let other = false;
+  for (const [team, kind] of kinds) {
+    if (kind === 'other') { other = true; continue; }
+    items.push(`<li><svg class="key" dir="ltr" viewBox="0 0 14 14" aria-hidden="true">${mark(kind, 7, 7)}</svg>${team === null ? 'no team' : `team ${esc(shortName(team))}`}</li>`);
+  }
+  if (other) items.push(`<li><svg class="key" dir="ltr" viewBox="0 0 14 14" aria-hidden="true">${mark('other', 7, 7)}</svg>other team (not told apart; see the note)</li>`);
+  return `<ul class="legend map-legend" aria-label="Marks of the map">${items.join('')}</ul>`;
 }
 
 /** Where each placed controller stands, in words: the map's text alternative. Names are untrusted: the caller escapes. */
