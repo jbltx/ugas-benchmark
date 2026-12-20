@@ -122,11 +122,14 @@ function checkInfo(raw: unknown, wall: number, notes: string[]): AgentRunInfo {
   const touched = i.touchedPaths === null || isStrings(i.touchedPaths) ? i.touchedPaths : null;
   if (touched !== i.touchedPaths) notes.push('driver returned malformed touched paths');
   const unverified = isStrings(i.unverifiedAccess) ? [...i.unverifiedAccess] : ['driver returned malformed unverified accesses'];
+  // One kind per entry, as the driver set it; without a matching list, each driver entry is `other`.
+  const kinds = !isStrings(i.unverifiedAccess) ? ['driver returned malformed unverified accesses']
+    : isStrings(i.unverifiedKinds) && i.unverifiedKinds.length === unverified.length ? [...i.unverifiedKinds] : unverified.map(() => 'other');
   // Malformed: nothing is covered, and the verdict is unknown.
   const coverable = i.coverableAccess === undefined ? [] : isCoverable(i.coverableAccess) ? i.coverableAccess : null;
-  if (coverable === null) unverified.push('driver returned malformed coverable accesses');
+  if (coverable === null) { unverified.push('driver returned malformed coverable accesses'); kinds.push('driver returned malformed coverable accesses'); }
   const guessed = i.guessedPaths === undefined ? [] : isStrings(i.guessedPaths) ? i.guessedPaths : null;
-  if (guessed === null) unverified.push('driver returned malformed guessed paths');
+  if (guessed === null) { unverified.push('driver returned malformed guessed paths'); kinds.push('driver returned malformed guessed paths'); }
   const source = i.tokens_source === 'modelUsage' || i.tokens_source === 'usage' ? i.tokens_source : null;
   if (i.tokens_source !== undefined && i.tokens_source !== null && source === null) notes.push('driver returned a malformed token source');
   return {
@@ -135,7 +138,7 @@ function checkInfo(raw: unknown, wall: number, notes: string[]): AgentRunInfo {
     cost_usd: checked(i.cost_usd, numOrNull, 'cost', notes),
     wall_time_s: checked(i.wall_time_s, numOrNull, 'wall time', notes) ?? wall,
     turns: checked(i.turns, countOrNull, 'turn count', notes),
-    exit, error: strOrNull(i.error), transcript: strOrNull(i.transcript), touchedPaths: touched, unverifiedAccess: unverified,
+    exit, error: strOrNull(i.error), transcript: strOrNull(i.transcript), touchedPaths: touched, unverifiedAccess: unverified, unverifiedKinds: kinds,
     coverableAccess: coverable ?? [], guessedPaths: guessed ?? [], tokens_source: source,
     tokens_by_model: i.tokens_by_model !== null && typeof i.tokens_by_model === 'object' ? (i.tokens_by_model as AgentRunInfo['tokens_by_model']) : null,
     context: i.context !== null && typeof i.context === 'object' ? (i.context as AgentRunInfo['context']) : null,
@@ -146,7 +149,7 @@ function checkInfo(raw: unknown, wall: number, notes: string[]): AgentRunInfo {
 function failedInfo(wall: number, error: string | null = null): AgentRunInfo {
   return {
     model: null, effort: null, tokens: null, cost_usd: null, wall_time_s: wall, turns: null, exit: 'error', error,
-    transcript: null, touchedPaths: null, unverifiedAccess: ['driver gave no transcript information'],
+    transcript: null, touchedPaths: null, unverifiedAccess: ['driver gave no transcript information'], unverifiedKinds: ['driver gave no transcript information'],
   };
 }
 
@@ -221,6 +224,12 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
   // From here on the work directory is read once, into a snapshot only the runner writes to.
   // Grading, schema versions, the `.claude` hash and the archive read the snapshot.
   const unverified = [...info.unverifiedAccess, ...checked.problems, ...(unsandboxed ? [] : movedHidden)];
+  // The fixed kind of each `unverified` entry, pushed with it: never read back from the entry's text.
+  const unverifiedKinds = [
+    ...info.unverifiedAccess.map((_, i) => info.unverifiedKinds?.[i] ?? 'other'),
+    ...checked.problems.map(() => 'run directory replaced'), ...(unsandboxed ? [] : movedHidden.map(() => 'hidden root moved')),
+  ];
+  const miss = (kind: string, ...texts: string[]) => { unverified.push(...texts); unverifiedKinds.push(...texts.map(() => kind)); };
   const coverable = [...(info.coverableAccess ?? [])];
   // The runner's own probe results and set-up, never the transcript: the driver's permissions took the same predicate.
   const sandboxed = sandboxProven(driver.sandboxSetup, driver.sandbox);
@@ -245,14 +254,14 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
     contamination = access === null ? null : [...access.leaks, ...(unsandboxed ? movedHidden : [])];
     // A hidden root moved is a fact the runner saw, never a guess.
     sureLeaks = access === null ? undefined : [...access.sureLeaks, ...(unsandboxed ? movedHidden : [])];
-    if (access === null) unverified.push('leak check failed');
+    if (access === null) miss('leak check failed', 'leak check failed');
     else {
-      unverified.push(...uncountedOutside(access.outside, unverified, checked.roots).map((p) => `${ACCESS_OUTSIDE}${p}`));
+      miss(ACCESS_OUTSIDE.slice(0, -2), ...uncountedOutside(access.outside, unverified, checked.roots).map((p) => `${ACCESS_OUTSIDE}${p}`));
       coverable.push(...access.guessedOutside.map((p) => ({ kind: 'path/outside', unrecognised: false, detail: `${ACCESS_OUTSIDE}${p}` })));
     }
     if (snap === null) {
       record = runnerFailed(task, input.solution, 'the work directory could not be read safely');
-      unverified.push('work directory could not be read safely');
+      miss('work directory could not be read safely', 'work directory could not be read safely');
     } else {
       notes.push(...snap.notes);
       const solutionRoot = join(snap.root, 'ugas');
@@ -260,7 +269,7 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
       const refused = countedRefusals(packRefusals(snap, task.task.pack), task.task.pack);
       if (refused.length > 0) record.grade = refusedGrade(refused, solutionRoot, task.task.pack);
       const after = snap.claudeIncomplete ? null : step('.claude hash', () => hashTree(join(snap.root, '.claude')), null);
-      if (after !== installed) unverified.push(after === null ? '.claude could not be read whole after the run' : '.claude changed during the run');
+      if (after !== installed) { const why = after === null ? '.claude could not be read whole after the run' : '.claude changed during the run'; miss(why, why); }
       versions = schemaVersions(solutionRoot, notes);
       const copy = copyOutput(solutionRoot, join(input.runDir, ARCHIVE_DIR));
       notes.push(...copy.notes, ...copy.failed);
@@ -288,7 +297,7 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
   // The interruption belongs to the batch, which starts no other run and exits with the signal's status.
   // A leak the proven sandbox bounded: an attempt when a checked path reached a protected root, clean when only guessed text did; decided from the runner's facts only (see `leakOutcome`); otherwise as before.
   const leaks = contamination ?? (unsandboxed ? movedHidden : []);
-  const outcomeInput: LeakOutcomeInput = { leaks, sure: sureLeaks, touched: info.touchedPaths, unverified, coverable, sandboxed, unbounded: contamination === null ? leaks : unboundedLeaks(contamination, checked.roots, driver.sandbox), moved: movedHidden };
+  const outcomeInput: LeakOutcomeInput = { leaks, sure: sureLeaks, touched: info.touchedPaths, unverified, unverifiedKinds, coverable, sandboxed, unbounded: contamination === null ? leaks : unboundedLeaks(contamination, checked.roots, driver.sandbox), moved: movedHidden };
   const verdict = leakOutcome(outcomeInput);
   // Only here, as the record is written: each leak by its role, never its absolute local path. The verdict above used the real paths.
   const named = input.named;
