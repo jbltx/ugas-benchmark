@@ -630,7 +630,7 @@ export function runPage(ctx: PageContext, run: RunEntry, taskSlug: string, files
   const noScenario = `<p class="empty-state">No scenario was played.${stopped !== null && stopped !== 'behaviour' ? ` The ${stopped} stage did not pass, and a stage after a failing one is not run.` : ''}</p>`;
   const replayHtml = replays.length === 0 || replays.every((x) => x.href === null)
     ? '<p>Replay: not available yet</p>'
-    : `<ul>${replays.map((x) => `<li>${bdi(x.scenario, 200)}: ${x.href === null ? 'not available yet' : `<a href="${esc(x.href)}">replay</a>`}</li>`).join('')}</ul>`;
+    : `<ul>${replays.map((x) => `<li>${bdi(x.scenario, 200)}: ${x.href === null ? 'not available yet' : `<a href="${esc(x.href)}">Replay this scenario</a>`}</li>`).join('')}</ul>`;
   const fileHtml = files.map((f) => `<details class="file"${files.length <= 3 ? ' open' : ''}><summary><code>${t(f.rel, 300)}</code></summary>${f.note ? `<p class="note">${esc(f.note)}</p>` : ''}${f.text === null ? '' : codeBlock(f.rel, f.text)}</details>`).join('\n');
   const flags = run.flags.length === 0 ? '<p>None.</p>' : `<ul class="tight">${run.flags.map((f) => `<li>${t(f)}</li>`).join('')}</ul>`;
   const unexpected = r.run.context?.unexpected ?? [];

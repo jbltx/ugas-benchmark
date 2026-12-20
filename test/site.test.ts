@@ -115,7 +115,7 @@ describe('publishable build', () => {
     const pages = files(out).filter((f) => f.startsWith('runs/'));
     expect(pages).toHaveLength(5);
     const all = allText(out);
-    for (const s of ['Runner failure', 'Unsupported', 'refused hosts: example.org:443', 'interrupted', 'network: proxied', 'Replay: not available yet', '<span class="k">name</span>: A']) expect(all).toContain(s);
+    for (const s of ['Runner failure', 'Unsupported', 'refused hosts: example.org:443', 'interrupted', 'network: proxied', 'Replay this scenario', '<span class="k">name</span>: A']) expect(all).toContain(s);
   });
 });
 
@@ -139,7 +139,7 @@ describe('publishing gate', () => {
 
   it('builds a marked preview with --preview: title, banner and every table caption', () => {
     const out = build(results([base, failed(clone(base))]), { preview: true });
-    for (const f of files(out).filter((x) => x.endsWith('.html'))) {
+    for (const f of files(out).filter((x) => x.endsWith('.html') && x !== 'ugas-replay.html')) {
       const html = readFileSync(join(out, f), 'utf8');
       expect(html).toMatch(/<title>Preview\./);
       expect(html).toContain(`<strong>${PREVIEW_BANNER}</strong>`);
@@ -425,8 +425,8 @@ describe('untrusted content', () => {
     const res = results([r], { 'fireball/entities/x.yaml': `<script>alert(1)</script>\n${'z'.repeat(MAX_EMBED_FILE + 10)}`, '../escape.yaml': 'no' });
     const out = build(res);
     for (const f of files(out)) {
-      expect(f).toMatch(/^(\.ugas-benchmark-site|style\.css|site\.js|data\.json|index\.html|(runs|tasks)\/_?[a-z0-9-]+\.html)$/);
-      if (!f.endsWith('.html')) continue;
+      expect(f).toMatch(/^(\.ugas-benchmark-site|style\.css|site\.js|data\.json|index\.html|ugas-replay\.html|(runs|tasks)\/_?[a-z0-9-]+\.html|replays\/_?[a-z0-9-]+\/[a-z0-9-]+\.json)$/);
+      if (!f.endsWith('.html') || f === 'ugas-replay.html') continue;
       // The one script tag a page holds is the site's own file, written by the builder.
       const html = readFileSync(join(out, f), 'utf8').replace(/<script src="(\.\.\/)?site\.js"><\/script>\n/, '');
       expect(html).not.toMatch(/<script|<img|onerror=alert\(1\)>/);
@@ -488,11 +488,11 @@ describe('replay link', () => {
     expect(parseViewerPath('viewer')).toBe('viewer/');
     expect(parseViewerPath('a/b/')).toBe('a/b/');
     for (const bad of ['', '/viewer', 'https://x.org/v', '../v', 'a/../b', 'a/./b', 'v?x=1', '//host/v']) expect(() => parseViewerPath(bad)).toThrow();
-    expect(replayLink(null, 'replays/a.json', 1)).toBeNull();
+    expect(replayLink(null, 'replays/a b.json', 1)).toBe('../ugas-replay.html?result=replays%2Fa%20b.json');
     expect(replayLink('v/w/', 'replays/a b.json', 1)).toBe('../v/w/index.html?replay=1&result=..%2F..%2Freplays%2Fa%20b.json');
   });
 
-  it('writes each whole scenario result and links to it only with --viewer', () => {
+  it('with --viewer, writes each whole scenario result, links to the viewer and copies no page', () => {
     const out = build(results([good()]), { viewer: 'viewer' });
     const json = files(out).filter((f) => f.startsWith('replays/'));
     expect(json.length).toBe(base.grade.scenarios.length);
@@ -501,6 +501,37 @@ describe('replay link', () => {
     const page = readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
     expect(page).toContain(`href="../viewer/index.html?replay=1&amp;result=${encodeURIComponent(`../${json[0]}`)}"`);
     expect(page).not.toMatch(/https?:\/\//);
+    expect(existsSync(join(out, 'ugas-replay.html'))).toBe(false);
+    expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8')).replay_page).toBeNull();
+  });
+
+  it('by default, copies the runtime replay page unchanged, records its hash and links every graded scenario to a written result', () => {
+    const out = build(results([good()]));
+    const shipped = readFileSync(fileURLToPath(import.meta.resolve('@ugas/runtime/replay.html')));
+    const copied = readFileSync(join(out, 'ugas-replay.html'));
+    expect(copied.equals(shipped)).toBe(true);
+    const version = (JSON.parse(readFileSync(fileURLToPath(import.meta.resolve('@ugas/runtime/package.json')), 'utf8')) as { version: string }).version;
+    expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8')).replay_page).toEqual({ path: 'ugas-replay.html', sha256: createHash('sha256').update(shipped).digest('hex'), runtime_version: version });
+    expect(files(out)).toContain('ugas-replay.html');
+    const page = readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8');
+    const hrefs = [...page.matchAll(/href="\.\.\/ugas-replay\.html\?result=([^"]+)">Replay this scenario<\/a>/g)].map((m) => decodeURIComponent(m[1]));
+    expect(hrefs.length).toBe(base.grade.scenarios.length);
+    for (const h of hrefs) {
+      // The page fetches `result` relative to itself, at the site root; it reads these keys (see its loader).
+      const r = JSON.parse(readFileSync(join(out, ...h.split('/')), 'utf8'));
+      for (const k of ['scenario', 'status', 'pass', 'checks', 'replay', 'runtime']) expect(r).toHaveProperty(k);
+      expect(Array.isArray(r.checks)).toBe(true);
+    }
+  });
+
+  it('copies no page when no scenario is replayable', () => {
+    const r = good();
+    for (const s of r.grade.scenarios) delete (s as Record<string, unknown>).runtime;
+    const out = build(results([r]), { preview: true });
+    expect(existsSync(join(out, 'ugas-replay.html'))).toBe(false);
+    expect(files(out).some((f) => f.startsWith('replays/'))).toBe(false);
+    expect(JSON.parse(readFileSync(join(out, 'data.json'), 'utf8')).replay_page).toBeNull();
+    expect(readFileSync(join(out, files(out).find((f) => f.startsWith('runs/'))!), 'utf8')).not.toContain('ugas-replay.html');
   });
 });
 
@@ -1494,7 +1525,8 @@ describe('identities never collide and never split', () => {
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 const BAD = '<img src=x onerror=alert(1)>';
-const htmlPages = (out: string) => files(out).filter((f) => f.endsWith('.html')).map((f) => [f, readFileSync(join(out, f), 'utf8')] as const);
+// The site's own pages: the copied runtime replay page is the package's bytes, checked by its hash instead.
+const htmlPages = (out: string) => files(out).filter((f) => f.endsWith('.html') && f !== 'ugas-replay.html').map((f) => [f, readFileSync(join(out, f), 'utf8')] as const);
 /** A page without the one script tag the builder writes, to look for any other. */
 const noOwnScript = (html: string) => html.replace(/<script src="(\.\.\/)?site\.js"><\/script>\n/, '');
 

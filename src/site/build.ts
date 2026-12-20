@@ -2,8 +2,9 @@
 // once into a fresh sibling directory of --out, which is moved into place by rename. A refusal removes
 // that directory and leaves --out as it was. Only a bounded summary of each run stays in memory.
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmdirSync, rmSync, writeFileSync, type Stats } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, writeFileSync, type Stats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { MAX_DEPTH, readDirBounded, type EntryKind, type TreeEntry } from '../grader/tree.ts';
 import { compareStrings } from '../grader/util.ts';
 import { canonical } from '../outputs.ts';
@@ -14,7 +15,7 @@ import { REPO_ROOT } from '../runner/workdir.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, timelineProblem, type Timeline } from '../timeline.ts';
 import { behaviourChecks, configKey, flagsOf, gateReasons, groupBy, outcomeOf, siteData, summarise, type RunEntry, type RunSummary } from './model.ts';
 import { briefExcerpt, emptyPage, exampleOf, indexPage, MAX_MATRIX_CELLS, MAX_PAGE_CHECKS, MAX_PAGE_SCENARIOS, MAX_STAGE_FAILURES, runPage, SCRIPT, STYLE, taskPage, type AgentFile, type IndexExample, type PageCaps, type ReplayRef, type TimelineView } from './render.ts';
-import { parseViewerPath, replayable, replayLink } from './viewer.ts';
+import { parseViewerPath, REPLAY_PAGE, replayable, replayLink } from './viewer.ts';
 
 export const MARKER = '.ugas-benchmark-site';
 export const MARKER_TEXT = 'Written by pnpm bench:site. This directory is rebuilt as a whole.\n';
@@ -205,12 +206,12 @@ export class SiteFiles {
     if (had !== undefined) throw new Error(`internal error: ${source} and ${had.source} would both write ${had.path === path ? path : `${had.path} and ${path} (one file on a case-insensitive file system)`}`);
     this.owner.set(k, { path, source });
   }
-  set(path: string, text: string, source: string): void {
+  set(path: string, text: string | Buffer, source: string): void {
     this.claim(path, source);
     this.write(path, text);
   }
   /** Write a file whose path is unique by construction (a replay under its run's own directory) without claiming it. */
-  write(path: string, text: string): void {
+  write(path: string, text: string | Buffer): void {
     if (path.split('/').some((c) => !nameFits(c))) throw new Error(`internal error: ${JSON.stringify(path)} has a name longer than MAX_NAME_BYTES`);
     const at = join(this.root, ...path.split('/'));
     try {
@@ -488,7 +489,7 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
     let tooBig: string | null = null;
     r.grade.scenarios.forEach((s, i) => {
       const name = String(s.scenario);
-      if (opts.viewer === null || !replayable(s)) { refs.push({ scenario: name, href: null }); return; }
+      if (!replayable(s)) { refs.push({ scenario: name, href: null }); return; }
       const jsonPath = replayPath(runSlug, i, name);
       const size = Buffer.byteLength(stableStringify(s));
       if (size > lim.replayBytes && tooBig === null) tooBig = `${recordRel}: scenario ${i} replay JSON is ${size} bytes, more than ${lim.replayBytes} (limit MAX_REPLAY_BYTES)`;
@@ -627,11 +628,23 @@ export function taskSlug(id: string): string {
   return boundedName(PLAIN_TASK.test(id) ? id : null, '.html', () => `_${slug(id, SLUG_DIGEST_FULL)}`);
 }
 
-/** The index, data and task pages, written to `files`; run pages are already there. */
-export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles; matrixCells?: number; example?: IndexExample | null }): void {
+/** What `data.json` says of the copied replay page, so a reader can check its bytes against the pinned package. */
+export interface ReplayPageInfo { path: string; sha256: string; runtime_version: string }
+
+/** The replay page `@ugas/runtime` ships, read from the installed package, byte for byte. */
+export function runtimeReplayPage(): { bytes: Buffer; info: ReplayPageInfo } {
+  const pkg = JSON.parse(readFileSync(fileURLToPath(import.meta.resolve('@ugas/runtime/package.json')), 'utf8')) as { version: string };
+  const bytes = readFileSync(fileURLToPath(import.meta.resolve('@ugas/runtime/replay.html')));
+  return { bytes, info: { path: REPLAY_PAGE, sha256: sha256(bytes), runtime_version: pkg.version } };
+}
+
+/** The index, data and task pages, written to `files`; run pages are already there. With `replayPage`, the page is copied too. */
+export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir: string; files: SiteFiles; matrixCells?: number; example?: IndexExample | null; replayPage?: { bytes: Buffer; info: ReplayPageInfo } | null }): void {
   const files = opts.files;
   const runs = loaded.map((l) => l.run);
-  const data = siteData(runs, opts.preview);
+  const page = opts.replayPage ?? null;
+  if (page !== null) files.set(REPLAY_PAGE, page.bytes, 'the replay page');
+  const data = { ...siteData(runs, opts.preview), replay_page: page === null ? null : page.info };
   const taskSlugs = new Map(data.tasks.map((t) => [t, taskSlug(t)]));
   const bySlug = new Map(runs.map((r) => [r.slug, r]));
   files.set(MARKER, MARKER_TEXT, 'the marker');
@@ -860,7 +873,9 @@ function build(opts: BuildOptions): string[] {
   const staged = stage(out, (files) => {
     const example: ExamplePick = { best: null };
     const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped, allowEmpty: opts.allowEmpty, example });
-    renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells, example: example.best });
+    // The runtime's replay page is copied only when a run page links to it: not with --viewer, not when no scenario is replayable.
+    const replayPage = viewer === null && loaded.some((l) => l.record.replays > 0) ? runtimeReplayPage() : null;
+    renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells, example: example.best, replayPage });
     writeReplays(files, loaded.map((l) => l.record), lim);
     runs = loaded.length;
   });

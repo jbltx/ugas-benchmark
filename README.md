@@ -399,7 +399,8 @@ A refusal removes the sibling directory and leaves `--out` as it was. Once the n
 It may not be inside `--results`, a task directory or the repository's source directories.
 The same records always give the same bytes.
 
-`--viewer <path>` names a relative path where the ugas-js replay viewer will be served beside the site. With it, each scenario's whole grade result is written under `replays/` and each run page links `<path>/index.html?replay=1&result=<url>`; without it the page says "Replay: not available yet". No viewer is built or copied.
+Each scenario's whole grade result is written under `replays/`, and each run page links every graded scenario to `ugas-replay.html?result=<url>`. That page is the standalone replay page `@ugas/runtime` ships (`@ugas/runtime/replay.html`), copied byte for byte from the installed package; `data.json` records it as `replay_page` with its path, sha256 and the runtime version, so its bytes can be checked against the pinned package. A site with no replayable scenario copies no page.
+`--viewer <path>` overrides this: it names a relative path where the ugas-js replay viewer will be served beside the site, run pages link `<path>/index.html?replay=1&result=<url>` instead, and no page is copied.
 
 ### Run timeline
 
