@@ -35,14 +35,6 @@
           2,
           7
         ]
-      },
-      {
-        "scenario": "G13-clear-keeps-other-tiers",
-        "checks": [
-          0,
-          2,
-          3
-        ]
       }
     ]
   }
