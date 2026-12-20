@@ -33,6 +33,13 @@
           9,
           11
         ]
+      },
+      {
+        "scenario": "F14-hit-under-remedy-stops-life-flask",
+        "checks": [
+          2,
+          4
+        ]
       }
     ]
   }
