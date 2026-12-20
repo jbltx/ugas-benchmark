@@ -22,6 +22,11 @@ export interface EntityRequirement {
 export interface StaticTarget {
   pack: string;
   entities: EntityRequirement[];
+  /**
+   * The calculation classes the task provides (`task.json` `calculations`). When set, the
+   * `references` stage fails on any other `CalculatorClass` a gameplay effect names.
+   */
+  calculations?: readonly string[];
 }
 
 export interface StaticGrade {
