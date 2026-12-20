@@ -350,3 +350,66 @@ export function yamlHtml(text: string): string {
     return `${head}${v === null ? esc(body) : `${esc(v[1])}<span class="v">${esc(v[2])}</span>${esc(v[3])}`}${comment}`;
   }).join('\n');
 }
+
+/** A linear map from the domain `[d0, d1]` to the range `[r0, r1]`; a flat domain maps to `r0`. */
+export function scaleLinear(d0: number, d1: number, r0: number, r1: number): (v: number) => number {
+  const span = d1 - d0;
+  return (v) => (span === 0 ? r0 : r0 + ((v - d0) / span) * (r1 - r0));
+}
+
+/** One configuration on the cost chart: its label, median cost per run, pass rate by task and its 95% interval. */
+export interface CostPoint { config: string; median_cost_usd: number | null; task_pass_rate: number | null; pass_interval: [number, number] | null }
+
+/** The cost chart's frame, in user units. */
+export const COST_CHART = { width: W, height: 300, left: 48, right: W - 16, top: 16, bottom: 260 } as const;
+
+const fmtUsd = (v: number): string => `$${Number(v.toPrecision(6))}`;
+
+/**
+ * Pass rate by task against median cost per run, one point per configuration with a thin whisker for the 95%
+ * interval, each labelled with its number, 1..n in row order; points at nearly the same spot share one label.
+ * `key` lists the plotted configurations in that order, for an ordered list under the chart. Configurations
+ * with no cost or no pass rate are left off and get no number; `left_off` counts them. `svg` is null when
+ * nothing can be drawn.
+ */
+export function costChart(rows: CostPoint[]): { svg: string | null; left_off: number; key: string[] } {
+  const pts = rows.flatMap((r) => (r.median_cost_usd === null || r.task_pass_rate === null || r.pass_interval === null || !Number.isFinite(r.median_cost_usd)
+    ? [] : [{ label: r.config, cost: Math.max(0, r.median_cost_usd), rate: r.task_pass_rate, lo: r.pass_interval[0], hi: r.pass_interval[1] }]));
+  const left_off = rows.length - pts.length;
+  if (pts.length === 0) return { svg: null, left_off, key: [] };
+  const { width, height, left, right, top, bottom } = COST_CHART;
+  const xTicks = ticks(Math.max(...pts.map((p) => p.cost)) || 1).filter((_, i, a) => a.length <= 6 || i % 2 === 0);
+  const xMax = Math.max(xTicks[xTicks.length - 1], ...pts.map((p) => p.cost)) || 1;
+  const x = scaleLinear(0, xMax, left, right);
+  const y = scaleLinear(0, 1, bottom, top);
+  const parts: string[] = [];
+  for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+    parts.push(`<line class="guide" x1="${left}" x2="${right}" y1="${n(y(t))}" y2="${n(y(t))}"/><text class="tick" x="${left - 6}" y="${n(y(t) + 4)}" text-anchor="end">${t * 100}%</text>`);
+  }
+  parts.push(`<line class="axis" x1="${left}" x2="${right}" y1="${bottom}" y2="${bottom}"/>`);
+  xTicks.forEach((t, i) => parts.push(`<line class="axis" x1="${n(x(t))}" x2="${n(x(t))}" y1="${bottom}" y2="${bottom + 4}"/><text class="tick" x="${n(x(t))}" y="${bottom + 16}" text-anchor="${i === 0 ? 'start' : x(t) > right - 20 ? 'end' : 'middle'}">${esc(fmtUsd(t))}</text>`));
+  parts.push(`<text class="tick" x="${right}" y="${height - 4}" text-anchor="end">median cost per run (USD)</text>`);
+  // Each plotted point gets its number, 1..n in row order; points drawn at nearly the same spot share one label.
+  const marks: string[] = [];
+  const groups: Array<{ px: number; py: number; nums: number[] }> = [];
+  pts.forEach((p, i) => {
+    const px = x(p.cost); const py = y(p.rate);
+    marks.push(`<g class="cost-point"><title>${esc(`${i + 1}. ${p.label}: ${Math.round(p.rate * 100)}% by task (${Math.round(p.lo * 100)} to ${Math.round(p.hi * 100)}), median ${fmtUsd(p.cost)} per run`)}</title><line class="line-quiet" x1="${n(px)}" x2="${n(px)}" y1="${n(y(p.lo))}" y2="${n(y(p.hi))}"/><line class="line-quiet" x1="${n(px - 4)}" x2="${n(px + 4)}" y1="${n(y(p.lo))}" y2="${n(y(p.lo))}"/><line class="line-quiet" x1="${n(px - 4)}" x2="${n(px + 4)}" y1="${n(y(p.hi))}" y2="${n(y(p.hi))}"/><circle class="line-end" cx="${n(px)}" cy="${n(py)}" r="5"/></g>`);
+    const g = groups.find((o) => Math.abs(o.px - px) < 12 && Math.abs(o.py - py) < 12);
+    if (g === undefined) groups.push({ px, py, nums: [i + 1] }); else g.nums.push(i + 1);
+  });
+  const labels = groups.map(({ px, py, nums }) => {
+    const text = nums.join(', ');
+    const w = textWidth(text);
+    const toLeft = px + 9 + w > right;
+    const lx = toLeft ? Math.min(Math.max(px - 9, w + 2), width - 2) : Math.max(Math.min(px + 9, width - 2 - w), 2);
+    const ly = Math.min(Math.max(py + 4, top + 10), bottom - 4);
+    return `<text class="lane-value" x="${n(lx)}" y="${n(ly)}" text-anchor="${toLeft ? 'end' : 'start'}">${esc(text)}</text>`;
+  });
+  const desc = `${pts.length} ${pts.length === 1 ? 'configuration' : 'configurations'}: pass rate by task from 0 to 100% against median cost per run from $0 to ${fmtUsd(xMax)}, each with its 95% interval. The leaderboard table above lists the same numbers.`;
+  return {
+    svg: `<svg class="trace cost-chart" dir="ltr" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="cost-chart-title cost-chart-desc"><title id="cost-chart-title">Pass rate against cost</title><desc id="cost-chart-desc">${esc(desc)}</desc>${parts.join('')}${marks.join('')}${labels.join('')}</svg>`,
+    left_off,
+    key: pts.map((p) => p.label),
+  };
+}
