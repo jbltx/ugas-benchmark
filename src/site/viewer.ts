@@ -1,10 +1,15 @@
-// The one place that knows the ugas-js replay viewer's link contract. The viewer page takes the whole
-// object `gradeScenarioDir(dir, scenario, { trace: true })` returns, as JSON fetched same-origin, at
-// `<viewer>/index.html?replay=1&result=<url of that JSON, relative to the viewer page>`.
-// No viewer is built or copied here: `--viewer` names where one will be served beside the site.
+// The one place that knows the replay pages' link contracts. Both take one scenario's whole grade result
+// (the object `gradeScenarioDir(dir, scenario, { trace: true })` returns) as JSON fetched same-origin:
+// - by default, the standalone page `@ugas/runtime` ships, copied to the site root as REPLAY_PAGE and
+//   opened at `ugas-replay.html?result=<url of that JSON, relative to the page>`;
+// - with `--viewer <path>`, the ugas-js viewer served there, at
+//   `<viewer>/index.html?replay=1&result=<url of that JSON, relative to the viewer page>`. Nothing is copied.
 import type { ScenarioResult } from '../result.ts';
 
-/** Fields the viewer refuses an object without. */
+/** Where the build copies the runtime's replay page, relative to the site root. */
+export const REPLAY_PAGE = 'ugas-replay.html';
+
+/** Fields both pages refuse an object without. */
 export const REPLAY_FIELDS = ['scenario', 'status', 'pass', 'checks', 'replay', 'runtime'] as const;
 
 /** Throws unless `input` is a relative URL path of plain segments: no scheme, no leading slash, no `.` or `..`. Returns it with one trailing `/`. */
@@ -24,10 +29,10 @@ export function replayable(s: ScenarioResult): boolean {
 
 /**
  * The replay link for a scenario result written at `jsonPath` (relative to the site root), as an href
- * from a page `pageDepth` directories below the root; null when no viewer path was given.
+ * from a page `pageDepth` directories below the root: to the copied replay page, or to `viewer` when given.
  */
-export function replayLink(viewer: string | null, jsonPath: string, pageDepth: number): string | null {
-  if (viewer === null) return null;
+export function replayLink(viewer: string | null, jsonPath: string, pageDepth: number): string {
+  if (viewer === null) return `${'../'.repeat(pageDepth)}${REPLAY_PAGE}?result=${encodeURIComponent(jsonPath)}`;
   const viewerDepth = viewer.split('/').filter((s) => s !== '').length;
   const fromViewer = `${'../'.repeat(viewerDepth)}${jsonPath}`;
   return `${'../'.repeat(pageDepth)}${viewer}index.html?replay=1&result=${encodeURIComponent(fromViewer)}`;
