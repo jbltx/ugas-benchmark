@@ -11,6 +11,13 @@
           3,
           7
         ]
+      },
+      {
+        "scenario": "G13-clear-keeps-other-tiers",
+        "checks": [
+          2,
+          3
+        ]
       }
     ]
   }

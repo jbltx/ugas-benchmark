@@ -9,14 +9,14 @@
         "scenario": "G09-win-in-combo",
         "checks": [
           3,
-          9
+          7
         ]
       },
       {
         "scenario": "G10-win-scores-20",
         "checks": [
-          3,
-          4
+          2,
+          7
         ]
       }
     ]

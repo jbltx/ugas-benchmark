@@ -38,14 +38,6 @@
         "checks": [
           5
         ]
-      },
-      {
-        "scenario": "G10-win-scores-20",
-        "checks": [
-          2,
-          3,
-          4
-        ]
       }
     ]
   }
