@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { contains } from '../paths.ts';
 import { isEvidence, ownRoots, untrustedRoots, within, type HiddenKind, type Root, type RunRoots } from './roots.ts';
 import { realish } from './workdir.ts';
-import { GUESSED_ROOT_KIND, type ContaminationState, type SandboxRecord, type UnverifiedAccesses } from '../result.ts';
+import { GUESSED_ROOT_KIND, type ContaminationState, type SandboxRecord, type UnverifiedAccesses, type VerdictInputs } from '../result.ts';
 
 /**
  * The path the kernel would reach: each existing symlink is followed before the next segment,
@@ -217,7 +217,7 @@ export function unboundedLeaks(leaks: string[], roots: RunRoots, rec: SandboxRec
  * such leak is counted in `unverified_accesses` as `path/guessed-root`.
  * Nothing here reads the transcript's tool results: only which paths were asked for, and the runner's own facts.
  */
-export function leakOutcome(o: { leaks: string[]; sure?: string[]; touched: string[] | null; unverified: string[]; coverable: CoverableAccess[]; sandboxed: boolean; unbounded: string[]; moved: string[] }): ReturnType<typeof leakVerdict> & { state: ContaminationState } {
+export function leakOutcome(o: LeakOutcomeInput): ReturnType<typeof leakVerdict> & { state: ContaminationState } {
   const today = leakVerdict(o.leaks, o.touched, o.unverified, o.coverable, o.sandboxed);
   if (o.sandboxed && o.leaks.length > 0 && o.unbounded.length === 0 && o.moved.length === 0) {
     const sure = o.sure === undefined ? o.leaks : o.leaks.filter((p) => o.sure?.includes(p));
@@ -226,4 +226,38 @@ export function leakOutcome(o: { leaks: string[]; sure?: string[]; touched: stri
     if (rest.contaminated === false) return { ...rest, basis: 'sandbox', state: sure.length > 0 ? 'attempted' : 'clean' };
   }
   return { ...today, state: today.contaminated === true ? 'contaminated' : today.contaminated === false ? 'clean' : 'unknown' };
+}
+
+/** The inputs of `leakOutcome`. */
+export interface LeakOutcomeInput { leaks: string[]; sure?: string[]; touched: string[] | null; unverified: string[]; coverable: CoverableAccess[]; sandboxed: boolean; unbounded: string[]; moved: string[] }
+
+/** The version of the rule `leakOutcome` applies; change it with the rule. */
+export const VERDICT_RULE = 'leak-outcome/2';
+
+/** What `leakOutcome` reads of its inputs, with no path: stored in the record beside `contamination` (the leaks). */
+export function verdictInputs(o: LeakOutcomeInput): VerdictInputs {
+  return {
+    rule: VERDICT_RULE,
+    sure: o.sure === undefined ? null : o.leaks.map((p) => o.sure!.includes(p)),
+    unbounded: o.leaks.map((p) => o.unbounded.includes(p)),
+    moved: [...o.moved],
+    unverified: o.unverified.length,
+    coverable: o.coverable.map((c) => ({ kind: c.kind, unrecognised: c.unrecognised })),
+    transcript: o.touched !== null,
+    sandboxed: o.sandboxed,
+  };
+}
+
+/** `leakOutcome` again, from a record's `contamination` and `verdict_inputs`: the same verdict for the same rule. */
+export function verdictFromInputs(leaks: string[], v: VerdictInputs): ReturnType<typeof leakOutcome> {
+  return leakOutcome({
+    leaks,
+    sure: v.sure === null ? undefined : leaks.filter((_, i) => v.sure![i]),
+    touched: v.transcript ? [] : null,
+    unverified: Array.from({ length: v.unverified }, () => 'unverified access'),
+    coverable: v.coverable.map((c) => ({ ...c, detail: c.kind })),
+    sandboxed: v.sandboxed,
+    unbounded: leaks.filter((_, i) => v.unbounded[i]),
+    moved: [...v.moved],
+  });
 }

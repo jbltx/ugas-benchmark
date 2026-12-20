@@ -165,6 +165,8 @@ export interface RunInfo {
    * through `contaminationState`, never directly.
    */
   contamination_state?: ContaminationState;
+  /** See `VerdictInputs`: what the verdict was computed from, so a later rule can recompute it. Absent in older records. */
+  verdict_inputs?: VerdictInputs;
   /** See `TokensSource`; null when no tokens were reported. Absent in older records. */
   tokens_source?: TokensSource | null;
   /** See `TokensByModel`; null with one model or none. Absent in older records. */
@@ -216,6 +218,24 @@ export interface RunInfo {
  * `unknown`: not checkable (`contaminated: null`).
  */
 export type ContaminationState = 'clean' | 'attempted' | 'contaminated' | 'unknown';
+
+/**
+ * Every input of the leak verdict that `contamination` does not already hold, with no path: with
+ * `contamination` (the leaks) it is enough to recompute the verdict under a later rule. `sure` and
+ * `unbounded` run along `contamination`; `sure` is null when every leak counted as sure. `moved` holds
+ * hidden-root notes by role. `unverified` counts the accesses no sandbox covers; `coverable` lists the
+ * others by kind. `transcript` is false when the run had no checked transcript. `rule` names the rule used.
+ */
+export interface VerdictInputs {
+  rule: string;
+  sure: boolean[] | null;
+  unbounded: boolean[];
+  moved: string[];
+  unverified: number;
+  coverable: Array<{ kind: string; unrecognised: boolean }>;
+  transcript: boolean;
+  sandboxed: boolean;
+}
 
 /**
  * A run's `ContaminationState`, the one reading the summary and the site use. `contaminated` stays the
