@@ -14,7 +14,7 @@ function yamlFiles(dir: string): string[] {
     .sort();
 }
 
-// Scenario files are JSON, which has no comments, so they carry no canary.
+// Scenario files are JSON, which has no comments, so they carry the canary at the end of their `comment` field.
 describe('canary', () => {
   for (const t of listTasks(tasksDir)) {
     const roots = [t.reference, ...t.breaks.map((b) => b.root)];
@@ -22,6 +22,14 @@ describe('canary', () => {
       const files = roots.flatMap(yamlFiles);
       expect(files.length).toBeGreaterThan(0);
       const missing = files.filter((f) => !readFileSync(f, 'utf8').startsWith(`# ${CANARY}\n`));
+      expect(missing).toEqual([]);
+    });
+    it(`${t.task.id}: every scenario's comment ends with the canary`, () => {
+      expect(t.scenarios.length).toBeGreaterThan(0);
+      const missing = t.scenarios.filter((s) => {
+        const c = (s.scenario as { comment?: unknown }).comment;
+        return typeof c !== 'string' || !c.endsWith(CANARY);
+      }).map((s) => s.file);
       expect(missing).toEqual([]);
     });
     it(`${t.task.id}: the brief does not carry the canary`, () => {
