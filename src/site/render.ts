@@ -35,6 +35,14 @@ export const MAX_LIST_ITEMS = 40;
  */
 export const MAX_MATRIX_CELLS = 2_500;
 
+const pct = (x: number) => Math.round(x * 100);
+/** The pass rate by task with its interval, and the tasks that passed every repeat; empty with no counted run. */
+export function passByTask(r: { task_pass_rate: number | null; pass_interval: [number, number] | null; tasks_all_repeats_passed: number; tasks_with_runs: number }): string {
+  if (r.task_pass_rate === null || r.pass_interval === null) return '';
+  return `<span class="sub">by task: ${pct(r.task_pass_rate)}% (${pct(r.pass_interval[0])} to ${pct(r.pass_interval[1])})</span>`
+    + `<span class="sub">${r.tasks_all_repeats_passed} of ${r.tasks_with_runs} ${r.tasks_with_runs === 1 ? 'task' : 'tasks'} passed every repeat</span>`;
+}
+
 /** How much of a record one run page lists; tests pass small ones. */
 export interface PageCaps { scenarios: number; checks: number; failures: number }
 export const PAGE_CAPS: PageCaps = { scenarios: MAX_PAGE_SCENARIOS, checks: MAX_PAGE_CHECKS, failures: MAX_STAGE_FAILURES };
@@ -336,7 +344,7 @@ export function indexPage(ctx: PageContext, data: SiteData, runsBySlug: Map<stri
     const sourcesNote = tokenSourcesNote(r.token_sources);
     return `<tr><th scope="row">${configHtml(r.config)}</th>`
       + `<td data-label="Runs"><span class="big">${r.runs}</span><span class="pips">${pips}${more}</span>${r.attempted > 0 ? `<span class="sub">${r.attempted} ${ATTEMPTED_WORDS}</span>` : ''}</td>`
-      + `<td data-label="Pass rate"><span class="big">${r.pass_rate.rate === null ? 'n/a' : `${Math.round(r.pass_rate.rate * 100)}%`}</span><span class="sub">${r.pass_rate.numerator} / ${r.pass_rate.denominator} passed</span></td>`
+      + `<td data-label="Pass rate"><span class="big">${r.pass_rate.rate === null ? 'n/a' : `${Math.round(r.pass_rate.rate * 100)}%`}</span><span class="sub">${r.pass_rate.numerator} / ${r.pass_rate.denominator} passed</span>${passByTask(r)}</td>`
       + `<td data-label="Unsupported">${r.unsupported}</td>`
       + `<td data-label="Runner failures">${r.runner_failure}${r.runner_failure > 0 ? `<span class="sub">grader found: ${held}</span>` : ''}</td>`
       + `<td data-label="Behaviour checks passed">${r.behaviour_checks.passed} / ${r.behaviour_checks.total}</td>`
@@ -405,6 +413,7 @@ ${lb}
 ${LEGEND}
 <ul class="rules">
 <li class="rule">${esc(PASS_RATE_RULE)}</li>
+<li class="rule">${esc(data.pass_interval_rule)}</li>
 <li class="rule">${esc(NOT_COUNTED_RULE)}</li>
 <li class="rule">${esc(TOKEN_TOTAL_RULE)} Each kind's median is over the runs that recorded it, because the kinds cost differently.</li>
 </ul>
