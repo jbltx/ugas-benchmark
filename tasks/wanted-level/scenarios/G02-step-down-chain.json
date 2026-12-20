@@ -118,6 +118,16 @@
       }
     },
     {
+      "check": "active_cues",
+      "controller": "me",
+      "cues": [
+        {
+          "cue": "GameplayCue.Heat.Wanted"
+        }
+      ],
+      "at": 7.9
+    },
+    {
       "check": "state",
       "controller": "me",
       "at": 8.1,
