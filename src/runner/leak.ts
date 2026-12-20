@@ -136,16 +136,18 @@ export function inScratch(path: string, roots: RunRoots): boolean {
  * For a run whose sandbox is proven: removes from `unverified` (and its `kinds`) each write a driver noted with
  * `WRITES_OUTSIDE` whose path lies in scratch space (`inScratch`) and in no hidden root, and returns them as
  * coverable `write/scratch` accesses. The record still lists each one; only the verdict no longer turns unknown.
- * A path in `touched` more often than it was written was also read: it stays unverified as an access outside.
+ * A path outside the run's own roots, checked (not only guessed, see `checkRunAccess`) in `touched` more often
+ * than it was written, was also read: it stays unverified as an access outside.
  */
-export function takeScratchWrites(unverified: string[], kinds: string[], roots: RunRoots, touched: string[] = []): CoverableAccess[] {
+export function takeScratchWrites(unverified: string[], kinds: string[], roots: RunRoots, touched: string[] = [], guessed: string[] = []): CoverableAccess[] {
   const taken: CoverableAccess[] = [];
   const writes = new Map<string, number>();
   for (const u of unverified) {
     const at = u.indexOf(`: ${WRITES_OUTSIDE}`);
     if (at >= 0) { const p = u.slice(at + 2 + WRITES_OUTSIDE.length); writes.set(p, (writes.get(p) ?? 0) + 1); }
   }
-  const read = new Set([...writes].filter(([p, w]) => touched.filter((t) => t === p).length > w).map(([p]) => p));
+  const sure = withoutEach(touched, guessed) ?? touched;
+  const read = new Set([...writes].filter(([p, w]) => sure.filter((t) => t === p).length > w && checkAccess([p], roots).outside.length > 0).map(([p]) => p));
   for (let i = unverified.length - 1; i >= 0; i--) {
     const at = unverified[i]!.indexOf(`: ${WRITES_OUTSIDE}`);
     if (at < 0) continue;
