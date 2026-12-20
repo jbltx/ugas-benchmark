@@ -8,10 +8,10 @@
       {
         "scenario": "G05-chilled-target-does-not-ignite",
         "checks": [
-          0,
           1,
           2,
-          3
+          3,
+          4
         ]
       }
     ]

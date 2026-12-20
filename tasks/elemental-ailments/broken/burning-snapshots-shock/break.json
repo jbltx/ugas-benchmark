@@ -8,7 +8,8 @@
       {
         "scenario": "G04-shock-amplifies-every-damage",
         "checks": [
-          7
+          7,
+          8
         ]
       }
     ]
