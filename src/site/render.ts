@@ -4,12 +4,12 @@
 // markup, a link target, a style or code. Each page also carries a content security policy that lets it
 // load only the site's own style sheet and script.
 import { readFileSync } from 'node:fs';
-import { contaminationState, type ResultRecord, type ScenarioResult } from '../result.ts';
+import { contaminationState, GUESSED_ROOT_KIND, type ResultRecord, type ScenarioResult } from '../result.ts';
 import type { Timeline, TimelineEvent, ToolEvent } from '../timeline.ts';
 import { scenarioView, shortName, fmtValue, type ScenarioView } from './behaviour.ts';
 import { CATEGORY_LABEL, chartLegend, esc, fmtMs, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from './charts.ts';
 import { compareStrings } from '../grader/util.ts';
-import { allowedTools, ATTEMPTED_WORDS, capText, cutPoint, failedStage, fmtCap, GRADED, GRADED_LABEL, gradedOf, groupBy, NOT_COUNTED_RULE, notCountedReasons, RUNNER_FAILURE_MEANS, UNSUPPORTED_MEANS, OUTCOME_LABEL, OUTCOMES, pairKey, PASS_RATE_RULE, shellWords, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, tokenSourcesNote, type Counts, type Graded, type MatrixCell, type TokenBreakdown, type Outcome, type RunEntry, type RunSummary, type SiteData } from './model.ts';
+import { allowedTools, ATTEMPTED_WORDS, GUESSED_ROOT_WORDS, capText, cutPoint, failedStage, fmtCap, GRADED, GRADED_LABEL, gradedOf, groupBy, NOT_COUNTED_RULE, notCountedReasons, RUNNER_FAILURE_MEANS, UNSUPPORTED_MEANS, OUTCOME_LABEL, OUTCOMES, pairKey, PASS_RATE_RULE, shellWords, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, tokenSourcesNote, type Counts, type Graded, type MatrixCell, type TokenBreakdown, type Outcome, type RunEntry, type RunSummary, type SiteData } from './model.ts';
 
 export { esc };
 export const PREVIEW_BANNER = 'Preview. Not a benchmark result.';
@@ -87,6 +87,7 @@ export function leakCell(r: ResultRecord): string {
   const state = contaminationState(r.run);
   const verdict = state === 'contaminated' ? 'a protected path was read' : state === 'attempted' ? ATTEMPTED_WORDS : state === 'clean' ? 'clean' : 'unknown';
   const basis = state === 'attempted' ? `<br>${fmtInt(r.run.contamination.length)} protected ${r.run.contamination.length === 1 ? 'path' : 'paths'} asked for; the proven sandbox denied reading them`
+    : state === 'clean' && (r.run.unverified_accesses?.kinds ?? []).some((k) => k.kind === GUESSED_ROOT_KIND) ? `: ${GUESSED_ROOT_WORDS}`
     : r.run.contamination_basis === 'transcript' ? ': every access in the transcript was checked'
     : r.run.contamination_basis === 'sandbox' ? ': some accesses could not be checked, and the proven sandbox bounded them' : '';
   const u = r.run.unverified_accesses;
