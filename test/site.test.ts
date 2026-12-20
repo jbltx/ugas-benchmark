@@ -13,10 +13,10 @@ import { runnerFailureReasons, runOne } from '../src/runner/run.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
-import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_RATE_RULE, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
+import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_INTERVAL_RULE, PASS_RATE_RULE, taskPassStats, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
 import { chartLegend, esc, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
-import { bound, briefExcerpt, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, SCRIPT, STYLE, tokenSourceCell } from '../src/site/render.ts';
+import { bound, briefExcerpt, passByTask, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, SCRIPT, STYLE, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -106,7 +106,7 @@ describe('publishable build', () => {
     const index = readFileSync(join(out, 'index.html'), 'utf8');
     expect(index).not.toContain('Preview');
     expect(index).toContain(PASS_RATE_RULE);
-    expect(index).toContain('<td data-label="Pass rate"><span class="big">50%</span><span class="sub">1 / 2 passed</span></td><td data-label="Unsupported">1</td><td data-label="Runner failures">1<span class="sub">grader found: 1 pass</span></td>');
+    expect(index).toContain('<td data-label="Pass rate"><span class="big">50%</span><span class="sub">1 / 2 passed</span><span class="sub">by task: 50% (5 to 95)</span><span class="sub">0 of 1 task passed every repeat</span></td><td data-label="Unsupported">1</td><td data-label="Runner failures">1<span class="sub">grader found: 1 pass</span></td>');
     expect(index).toContain('<strong>mixed</strong>');
     expect(index).toContain('$0.1250');
     const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'));
@@ -255,6 +255,52 @@ describe('determinism', () => {
     const paths = [homedir(), tmpdir(), process.cwd(), REPO_ROOT, resA, a].flatMap((p) => [p, real(p)]);
     const name = userInfo().username;
     for (const s of new Set([...paths, `/Users/${name}/`, `/home/${name}/`])) expect(text).not.toContain(s);
+  });
+});
+
+describe('pass rate by task', () => {
+  const runs = (spec: Record<string, string>) => Object.entries(spec).flatMap(([task, os]) => [...os].map((o) => ({ task, outcome: ({ p: 'pass', f: 'fail', u: 'unsupported', r: 'runner_failure' } as const)[o as 'p' | 'f' | 'u' | 'r'] })));
+  const wilson = (p: number, n: number) => { const z = 1.96, d = 1 + (z * z) / n, c = (p + (z * z) / (2 * n)) / d, h = (z / d) * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n)); return [Math.max(0, c - h), Math.min(1, c + h)]; };
+  const close = (got: [number, number] | null, want: number[]) => { expect(got).not.toBeNull(); expect(got![0]).toBeCloseTo(want[0], 10); expect(got![1]).toBeCloseTo(want[1], 10); };
+
+  it('gives nulls with no counted run', () => {
+    expect(taskPassStats([])).toEqual({ rate: null, interval: null, all_repeats: 0, tasks: 0 });
+    expect(taskPassStats(runs({ a: 'ur' }))).toEqual({ rate: null, interval: null, all_repeats: 0, tasks: 0 });
+  });
+  it('keeps width when every task passes every repeat', () => {
+    const s = taskPassStats(runs({ a: 'ppp', b: 'ppp', c: 'ppp' }));
+    expect(s.rate).toBe(1); expect(s.all_repeats).toBe(3); expect(s.tasks).toBe(3);
+    close(s.interval, wilson(1, 3)); expect(s.interval![1]).toBe(1); expect(s.interval![0]).toBeLessThan(1);
+    expect(s.interval![0]).toBeCloseTo(0.4385, 3);
+  });
+  it('keeps width when nothing passes', () => {
+    const s = taskPassStats(runs({ a: 'ff', b: 'f' }));
+    expect(s.rate).toBe(0); expect(s.all_repeats).toBe(0);
+    expect(s.interval![0]).toBe(0); expect(s.interval![1]).toBeGreaterThan(0); close(s.interval, wilson(0, 2));
+  });
+  it('averages per-task rates over uneven, mixed repeats and leaves out uncounted runs', () => {
+    const s = taskPassStats(runs({ a: 'pf', b: 'pppf', c: 'pu', d: 'r' }));
+    expect(s.tasks).toBe(3); expect(s.rate).toBeCloseTo((0.5 + 0.75 + 1) / 3, 12); expect(s.all_repeats).toBe(1);
+    close(s.interval, wilson(0.75, 3));
+  });
+  it('uses one task as a sample of one', () => {
+    const s = taskPassStats(runs({ a: 'ppf' }));
+    expect(s.tasks).toBe(1); expect(s.all_repeats).toBe(0); close(s.interval, wilson(2 / 3, 1));
+  });
+  it('writes the rule and the numbers into data.json and the leaderboard', () => {
+    const out = build(results([good('model-a'), failed(good('model-a'))]), { preview: true });
+    const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8')) as ReturnType<typeof siteData>;
+    expect(data.pass_interval_rule).toBe(PASS_INTERVAL_RULE);
+    const row = data.leaderboard[0];
+    expect(row.tasks_with_runs).toBe(1); expect(row.task_pass_rate).toBe(0.5); expect(row.tasks_all_repeats_passed).toBe(0);
+    const index = readFileSync(join(out, 'index.html'), 'utf8');
+    expect(index).toContain(esc(PASS_INTERVAL_RULE));
+    expect(index).toContain('0 of 1 task passed every repeat');
+  });
+  it('renders the interval and the every-repeat count as text', () => {
+    expect(passByTask({ task_pass_rate: 0.94, pass_interval: [0.6, 0.99], tasks_all_repeats_passed: 7, tasks_with_runs: 8 }))
+      .toBe('<span class="sub">by task: 94% (60 to 99)</span><span class="sub">7 of 8 tasks passed every repeat</span>');
+    expect(passByTask({ task_pass_rate: null, pass_interval: null, tasks_all_repeats_passed: 0, tasks_with_runs: 0 })).toBe('');
   });
 });
 
