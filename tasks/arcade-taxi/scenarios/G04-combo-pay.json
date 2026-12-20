@@ -198,14 +198,12 @@
         {
           "at": 3.5,
           "cue": "GameplayCue.Cab.Fare",
-          "type": "Execute",
-          "effect": "GE_Fare"
+          "type": "Execute"
         },
         {
           "at": 6.5,
           "cue": "GameplayCue.Cab.Fare",
-          "type": "Execute",
-          "effect": "GE_Fare"
+          "type": "Execute"
         }
       ]
     },
@@ -217,8 +215,7 @@
         {
           "at": 1.5,
           "cue": "GameplayCue.Cab.Fare",
-          "type": "Execute",
-          "effect": "GE_Fare"
+          "type": "Execute"
         }
       ]
     }

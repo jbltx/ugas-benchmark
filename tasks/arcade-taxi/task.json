@@ -42,14 +42,6 @@
       "Name": "GA_Refuel"
     },
     {
-      "kind": "gameplay_effect",
-      "Name": "GE_Fare"
-    },
-    {
-      "kind": "gameplay_effect",
-      "Name": "GE_Boost"
-    },
-    {
       "kind": "gameplay_controller",
       "Name": "GC_Cab"
     }

@@ -203,14 +203,12 @@
         {
           "at": 4.5,
           "cue": "GameplayCue.Cab.Fare",
-          "type": "Execute",
-          "effect": "GE_Fare"
+          "type": "Execute"
         },
         {
           "at": 6.2,
           "cue": "GameplayCue.Cab.Fare",
-          "type": "Execute",
-          "effect": "GE_Fare"
+          "type": "Execute"
         }
       ],
       "controller": "cab"

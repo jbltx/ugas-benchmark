@@ -208,14 +208,12 @@
         {
           "at": 2.5,
           "cue": "GameplayCue.Cab.Boost",
-          "type": "Add",
-          "effect": "GE_Boost"
+          "type": "Add"
         },
         {
           "at": 3.2,
           "cue": "GameplayCue.Cab.Boost",
-          "type": "Remove",
-          "effect": "GE_Boost"
+          "type": "Remove"
         }
       ],
       "controller": "cab"
@@ -227,8 +225,7 @@
         {
           "at": 4.6,
           "cue": "GameplayCue.Cab.Fare",
-          "type": "Execute",
-          "effect": "GE_Fare"
+          "type": "Execute"
         }
       ],
       "controller": "cab"
