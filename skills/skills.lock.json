@@ -2,8 +2,8 @@
   "format": "ugas-benchmark/skills-lock@1",
   "source": {
     "repository": "jbltx/ugas",
-    "tag": "1.0.0-draft.25",
-    "commit": "3d387d540a0fcafabc869b9967db9f3c222f3eb8",
+    "tag": "1.0.0-draft.26",
+    "commit": "63dc8220aba49b6bce9ef307443d8effe316875d",
     "path": ".claude/skills"
   },
   "skills": [
@@ -17,7 +17,7 @@
     },
     {
       "name": "ugas-schema-author",
-      "sha256": "79015755130aa78758e9d9f51626634c247ebcc2e66e4ffd3cccefb6cd4bd449"
+      "sha256": "ede4d7a109e7dd2ea015148fee5aee20d180955f7aaec959a7d5453b57fd1ff6"
     }
   ]
 }
