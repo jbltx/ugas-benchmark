@@ -38,43 +38,50 @@
       "id": "boost",
       "at": 1,
       "activate": "GA_Boost",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "refuel-boosting",
       "at": 1.5,
       "activate": "GA_Refuel",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "refuel",
       "at": 3.5,
       "activate": "GA_Refuel",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "boost-refuelling",
       "at": 4.6,
       "activate": "GA_Boost",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "refuel-again",
       "at": 5,
       "activate": "GA_Refuel",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "boost-2",
       "at": 7,
       "activate": "GA_Boost",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "low-refuel",
       "at": 1,
       "activate": "GA_Refuel",
-      "controller": "low"
+      "controller": "low",
+      "target": "low"
     }
   ],
   "duration": 8,

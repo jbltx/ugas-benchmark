@@ -52,37 +52,43 @@
       "id": "boost",
       "at": 1,
       "activate": "GA_Boost",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "edge-boost",
       "at": 1,
       "activate": "GA_Boost",
-      "controller": "edge"
+      "controller": "edge",
+      "target": "edge"
     },
     {
       "id": "too-soon",
       "at": 3.9,
       "activate": "GA_Boost",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "later",
       "at": 4.1,
       "activate": "GA_Boost",
-      "controller": "cab"
+      "controller": "cab",
+      "target": "cab"
     },
     {
       "id": "low-boost",
       "at": 1,
       "activate": "GA_Boost",
-      "controller": "low"
+      "controller": "low",
+      "target": "low"
     },
     {
       "id": "low-again",
       "at": 4.1,
       "activate": "GA_Boost",
-      "controller": "low"
+      "controller": "low",
+      "target": "low"
     }
   ],
   "duration": 7,

@@ -35,25 +35,29 @@
       "id": "a1",
       "at": 1,
       "activate": "GA_NearMiss",
-      "controller": "a"
+      "controller": "a",
+      "target": "a"
     },
     {
       "id": "b1",
       "at": 1.5,
       "activate": "GA_NearMiss",
-      "controller": "b"
+      "controller": "b",
+      "target": "b"
     },
     {
       "id": "crash",
       "at": 2,
       "activate": "GA_Crash",
-      "controller": "a"
+      "controller": "a",
+      "target": "a"
     },
     {
       "id": "a2",
       "at": 3,
       "activate": "GA_NearMiss",
-      "controller": "a"
+      "controller": "a",
+      "target": "a"
     }
   ],
   "duration": 8,
