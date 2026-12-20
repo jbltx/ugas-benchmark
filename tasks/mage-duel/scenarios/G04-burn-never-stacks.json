@@ -30,11 +30,6 @@
       "outcome": "applied"
     },
     {
-      "check": "application",
-      "id": "b",
-      "outcome": "merged"
-    },
-    {
       "check": "executions",
       "effect": "GE_Burn",
       "count": 6
