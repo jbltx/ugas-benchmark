@@ -115,7 +115,7 @@ describe('runOne with a replaced private directory', () => {
     unlinkSync(priv);
     rmSync(`${priv}-moved`, { recursive: true });
     expect(record.run.contaminated).toBe(true);
-    expect(record.run.contamination).toEqual([join(ck, 'secret.yaml')]);
+    expect(record.run.contamination).toEqual(['<protect:1>/secret.yaml']);
     expect(isRunnerFailure(record)).toBe(true);
     expect(record.run.error).toContain('private directory');
   });
