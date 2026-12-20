@@ -204,11 +204,21 @@ export function agentEnv(from: NodeJS.ProcessEnv, pythonEnvDir: string | null = 
   return { env, names: Object.keys(env).sort() };
 }
 
-/** `path` without its entries inside `home`, except those in `keep`. */
+/**
+ * `path` without its entries inside `home`, except those in `keep`; each `keep` directory, resolved, is appended
+ * when no entry resolves to it (node reached through a shim under home, which this drops).
+ */
 export function homeFreePath(path: string, home: string, keep: string[]): string {
   const h = realish(home);
   const kept = keep.map((k) => realish(k));
-  return path.split(delimiter).filter((d) => d !== '' && (kept.includes(realish(d)) || !(inside(realish(d), h) || inside(resolve(d), resolve(home))))).join(delimiter);
+  const out = path.split(delimiter).filter((d) => d !== '' && (kept.includes(realish(d)) || !(inside(realish(d), h) || inside(resolve(d), resolve(home)))));
+  for (const k of kept) if (!out.some((d) => realish(d) === k)) out.push(k);
+  return out.join(delimiter);
+}
+
+/** The directories `homeFreePath` keeps for an agent run: the agent binary's (as given and resolved) and node's, resolved. */
+export function agentKeepPath(bin: string): string[] {
+  return [dirname(bin), dirname(realish(bin)), dirname(realish(process.execPath))];
 }
 
 const nameOf = (v: unknown): string | null => (typeof v === 'string' ? v : isObject(v) && typeof v.name === 'string' ? v.name : null);
@@ -789,7 +799,7 @@ export class ClaudeCodeDriver implements AgentDriver {
   }
 
   private async runWith(req: AgentRunRequest, p: ClaudePermissions, privateDir: string | null, refused: string | null, proxy: RunProxy | null): Promise<AgentRunInfo> {
-    const { env, names } = agentEnv(process.env, this.pythonEnvDir, [...this.forbidden, req.workdir], privateDir, proxy?.url ?? null, [dirname(this.bin), dirname(process.execPath)]);
+    const { env, names } = agentEnv(process.env, this.pythonEnvDir, [...this.forbidden, req.workdir], privateDir, proxy?.url ?? null, agentKeepPath(this.bin));
     let installed: string[] = [];
     try { installed = readdirSync(join(req.workdir, '.claude', 'skills')).sort(); } catch { /* none installed */ }
     const transcriptPath = join(req.runDir, TRANSCRIPT);

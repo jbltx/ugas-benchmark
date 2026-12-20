@@ -1,9 +1,9 @@
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { emptyRunInfo, validateResult } from '../../src/result.ts';
 import { homedir, tmpdir } from 'node:os';
-import { agentEnv, ClaudeCodeDriver, ENV_PASS, parseStream, privateDirVars } from '../../src/runner/claude-code.ts';
+import { agentEnv, agentKeepPath, ClaudeCodeDriver, ENV_PASS, parseStream, privateDirVars } from '../../src/runner/claude-code.ts';
 import { checkAccess } from '../../src/runner/leak.ts';
 import { deniedTarget, runRoots, type RunRoots } from '../../src/runner/roots.ts';
 import { defaultEnvDir } from '../../src/runner/python-env.ts';
@@ -201,6 +201,23 @@ describe('the agent environment with a private directory', () => {
     expect(env.PATH!.split(':').filter((d) => d.startsWith(`${home}/`) && !['/h/user/.local/bin', '/h/user/.nvm/node/bin'].includes(d))).toEqual([]);
     // Without a private directory (the runner's own processes) the PATH is unchanged.
     expect(agentEnv(from).env.PATH).toBe(from.PATH);
+  });
+
+  it('adds the real node directory when PATH reaches node only through a shim under home', () => {
+    const root = tmp();
+    const home = join(root, 'home');
+    const shims = join(home, '.shims');
+    const real = join(root, 'node', 'bin');
+    mkdirSync(shims, { recursive: true });
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, 'node'), '');
+    symlinkSync(join(real, 'node'), join(shims, 'node'));
+    const from = { HOME: home, PATH: [shims, '/usr/bin', '/bin'].join(':') };
+    // As `agentKeepPath` gives it: node's directory resolved from the executable the shim leads to.
+    const { env } = agentEnv(from, null, [], makePrivateDir(tmp()), null, [dirname(realpathSync(join(shims, 'node')))]);
+    expect(env.PATH!.split(':')).toContain(real);
+    expect(env.PATH!.split(':')).not.toContain(shims);
+    expect(agentKeepPath(join(shims, 'node'))).toContain(real);
   });
 });
 
