@@ -1,10 +1,11 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { CANARY } from '../src/canary.ts';
 import { listTasks } from '../src/task.ts';
 
-const tasksDir = new URL('../tasks/', import.meta.url).pathname;
+const tasksDir = fileURLToPath(new URL('../tasks/', import.meta.url));
 
 function yamlFiles(dir: string): string[] {
   return readdirSync(dir, { recursive: true, withFileTypes: true })
