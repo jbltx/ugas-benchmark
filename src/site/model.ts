@@ -179,7 +179,7 @@ export interface RunSummary {
   config: string;
   /** The configuration's identity, `configId`: what runs are grouped and compared by. */
   config_id: string;
-  /** What the label leaves out, in words: the shell permission. Added to a label only where it tells two configurations apart. */
+  /** What the label leaves out, in words: the shell permission, protocol, spec and runtime. Each added to a label only where it tells two configurations apart. */
   config_words: string[];
   /** Where the run's token counts came from (`run.tokens_source`); null when the record has none or the field is absent. Not part of the configuration. */
   tokens_source: string | null;
@@ -217,11 +217,15 @@ export function summarise(rel: string, slug: string, r: ResultRecord): RunSummar
  * The permissions are `permissionsText`: two runs that allowed the agent different tools are never one
  * configuration. Where the token counts came from is not part of it: that is a fact about one run's
  * record (a run that crashed has none), so it must not move a run to another row. A row whose runs do
- * not share one source says so (`tokenSourcesNote`).
+ * not share one source says so (`tokenSourcesNote`). The prompt protocol id (`run.protocol`), the
+ * `@ugas/spec` version graded against (`spec`) and the runtime that played the scenarios (`runtime` name
+ * and version) are part of it too: a change to any of them changes what a pass means, so runs from before
+ * and after are never pooled. A record without one (older records, the fake driver) has null for it.
  */
 export function configId(r: ResultRecord): string {
   const d = r.run.driver;
-  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r)]));
+  const rt = r.runtime;
+  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version]));
 }
 
 /**
@@ -284,8 +288,27 @@ export function tokenSourcesNote(sources: TokenSources): string | null {
   return `Token counts in this row ${named > 1 ? `come from ${named} sources` : 'do not all name a source'}: ${parts.join(', ')}.`;
 }
 
-/** What the configuration label leaves out, in words: see `RunSummary.config_words`. */
-export const configWords = (r: ResultRecord): string[] => [shellWords(r)];
+/** The prompt protocol in words: `protocol 2` for `ugas-benchmark/protocol@2`, any other id whole. */
+export function protocolWords(r: ResultRecord): string {
+  const p = r.run.protocol ?? null;
+  if (p === null) return 'protocol: not recorded';
+  const m = /^ugas-benchmark\/protocol@(.+)$/s.exec(p);
+  return `protocol ${m === null ? p : m[1]}`;
+}
+
+/** The runtime in words: `runtime 0.5.0` for `@ugas/runtime`, another name in front of its version. */
+export function runtimeWords(r: ResultRecord): string {
+  const rt = r.runtime;
+  if (rt === null || rt === undefined) return 'runtime: not recorded';
+  return rt.name === '@ugas/runtime' ? `runtime ${rt.version}` : `runtime ${rt.name} ${rt.version}`;
+}
+
+/**
+ * What the configuration label leaves out, in words, one fixed slot each: the shell permission, the prompt
+ * protocol, the spec version and the runtime. See `RunSummary.config_words`: a slot is added to a label only
+ * where it tells two configurations apart.
+ */
+export const configWords = (r: ResultRecord): string[] => [shellWords(r), protocolWords(r), r.spec === undefined || r.spec === null ? 'spec: not recorded' : `spec ${r.spec}`, runtimeWords(r)];
 
 /** The record's cost cap as text (`String` of the number, one value per number); null when the run had none. */
 export function costCapText(r: ResultRecord): string | null {

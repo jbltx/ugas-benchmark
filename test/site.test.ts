@@ -1286,6 +1286,49 @@ describe('identities never collide and never split', () => {
     expect(new Set(data.configs).size).toBe(3);
   });
 
+  describe('protocol, spec and runtime', () => {
+    const rowsOf = (a: ReturnType<typeof good>, b: ReturnType<typeof good>) => siteData([sum(a, 'b/t/1'), sum(b, 'b/t/2')], true).leaderboard.map((r) => r.config);
+
+    it('keeps runs that differ only by the protocol apart, naming it', () => {
+      const a = good('x'); a.run.protocol = 'ugas-benchmark/protocol@1';
+      const b = good('x'); b.run.protocol = 'ugas-benchmark/protocol@2';
+      const labels = rowsOf(a, b);
+      expect(labels).toHaveLength(2);
+      expect(labels.some((l) => l.endsWith(', protocol 1'))).toBe(true);
+      expect(labels.some((l) => l.endsWith(', protocol 2'))).toBe(true);
+    });
+
+    it('keeps runs that differ only by the spec version apart, naming it', () => {
+      const a = good('x'); a.spec = '1.0.0-draft.24';
+      const b = good('x'); b.spec = '1.0.0-draft.25';
+      const labels = rowsOf(a, b);
+      expect(labels).toHaveLength(2);
+      expect(labels.some((l) => l.endsWith(', spec 1.0.0-draft.25'))).toBe(true);
+      expect(new Set(labels).size).toBe(2);
+    });
+
+    it('keeps runs that differ only by the runtime version apart, naming it', () => {
+      const a = good('x'); a.runtime = { name: '@ugas/runtime', version: '0.3.0', commit: null, dirty: null };
+      const b = good('x'); b.runtime = { name: '@ugas/runtime', version: '0.5.0', commit: null, dirty: null };
+      const labels = rowsOf(a, b);
+      expect(labels).toHaveLength(2);
+      expect(labels.some((l) => l.endsWith(', runtime 0.5.0'))).toBe(true);
+      expect(labels.some((l) => l.endsWith(', runtime 0.3.0'))).toBe(true);
+    });
+
+    it('groups runs with all three equal, and old records without them, into one row each', () => {
+      const a = good('x'); a.run.protocol = 'ugas-benchmark/protocol@2';
+      const b = good('x'); b.run.protocol = 'ugas-benchmark/protocol@2';
+      expect(configId(a)).toBe(configId(b));
+      const labels = rowsOf(a, b);
+      expect(labels).toEqual([configKey(a)]);
+      const c = good('x'); c.run.protocol = null; c.runtime = null;
+      const d = good('x'); d.run.protocol = null; d.runtime = null;
+      expect(configId(c)).toBe(configId(d));
+      expect(rowsOf(c, d)).toHaveLength(1);
+    });
+  });
+
   describe('permissions and token source', () => {
     const W = '//<workdir>/**';
     const perms = (bash: string): Record<string, unknown> => ({ mode: 'dontAsk', allowedTools: [`Read(${W})`, 'Skill', bash], settingSources: 'project', strictMcpConfig: true });
