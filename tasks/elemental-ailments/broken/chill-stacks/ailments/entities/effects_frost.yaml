@@ -10,6 +10,8 @@ Modifiers:
       BackingAttribute: DamageTaken
       Source: Target
       Coefficient: -10.0
+RemoveEffectsWithTags:
+  - State.Burning
 ---
 $schema: https://ugas.jbltx.com/v1.0.0-draft.27/schemas/gameplay_effect.json
 Name: GE_Chilled

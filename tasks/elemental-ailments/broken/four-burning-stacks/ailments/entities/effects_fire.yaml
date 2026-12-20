@@ -24,6 +24,7 @@ Period:
   ExecuteOnApplication: false
 ExecutionPolicy: RunInParallel
 MaxInstances: 4
+OverflowPolicy: RefreshDuration
 Modifiers:
   - Attribute: Health
     Operation: Add
