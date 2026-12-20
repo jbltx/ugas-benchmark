@@ -243,4 +243,16 @@ describe('runOne: what a verdict rests on', () => {
     const bad = await run({ coverableAccess: [{ kind: 'tool/Bash' }] as unknown as CoverableAccess[] }, proven);
     expect(bad.record.run.contaminated).toBe(null);
   });
+
+  it('drops verdict_inputs that do not fit the schema and keeps the grade', async () => {
+    const normal = await run({ coverableAccess: [bash] }, proven);
+    expect(normal.record.run.verdict_inputs).toBeDefined();
+    for (const kind of ['', 'k'.repeat(81)]) {
+      const { record } = await run({ coverableAccess: [{ kind, unrecognised: false, detail: 'x' }] }, proven);
+      expect(record.run.verdict_inputs, kind).toBeUndefined();
+      expect('verdict_inputs' in record.run).toBe(false);
+      expect(record.run.error).toContain('run.verdict_inputs did not fit the result schema and was dropped');
+      expect(record.grade).toEqual(normal.record.grade);
+    }
+  });
 });
