@@ -13,11 +13,11 @@ catalogs:
       specifier: 24.4.0
       version: 24.4.0
     '@ugas/runtime':
-      specifier: 0.5.0
-      version: 0.5.0
+      specifier: 0.6.0
+      version: 0.6.0
     '@ugas/spec':
-      specifier: 1.0.0-draft.25
-      version: 1.0.0-draft.25
+      specifier: 1.0.0-draft.26
+      version: 1.0.0-draft.26
     ajv:
       specifier: 8.20.0
       version: 8.20.0
@@ -37,10 +37,10 @@ importers:
     dependencies:
       '@ugas/runtime':
         specifier: 'catalog:'
-        version: 0.5.0
+        version: 0.6.0
       '@ugas/spec':
         specifier: 'catalog:'
-        version: 1.0.0-draft.25
+        version: 1.0.0-draft.26
       ajv:
         specifier: 'catalog:'
         version: 8.20.0
@@ -401,13 +401,13 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@ugas/runtime@0.5.0':
-    resolution: {integrity: sha512-73tDvAQfU1QlLOgAPjo3PV3Qs/SlVX0NTNAeXrQ/gh935L8a+K7nBaKVNbZJdkZViH9zJRUK3PHvKILcdVlOaw==}
+  '@ugas/runtime@0.6.0':
+    resolution: {integrity: sha512-4rL7F34J49Hk26cykFHk/IiEATkT/xtw2RUZGvwgH8Aq3eZFkmpnJQ7vPJiCnIEQo2KI0hk0Hg3Yrcmcgs69Ew==}
     engines: {node: '>=24'}
     hasBin: true
 
-  '@ugas/spec@1.0.0-draft.25':
-    resolution: {integrity: sha512-nVlnt1jkOcyYYcp1wDvoSvEHxe81KNPccyTRTRbsVIMOd9gGySmSwBBZikXUvqtIdfo8I237eTKhw/CdfYs7Ag==}
+  '@ugas/spec@1.0.0-draft.26':
+    resolution: {integrity: sha512-wV2AqcLCpvYAAyK+i0XDcsuYKZknD5pf0PHyB83N/agLkgmEdJ+0LlG7eZkwlrC5U+EtIpPLuyANv7QUUnD4wg==}
     engines: {node: '>=20.10'}
 
   '@vitest/mocker@5.1.2':
@@ -1304,13 +1304,13 @@ snapshots:
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
 
-  '@ugas/runtime@0.5.0':
+  '@ugas/runtime@0.6.0':
     dependencies:
-      '@ugas/spec': 1.0.0-draft.25
+      '@ugas/spec': 1.0.0-draft.26
       ajv: 8.20.0
       yaml: 2.9.1
 
-  '@ugas/spec@1.0.0-draft.25': {}
+  '@ugas/spec@1.0.0-draft.26': {}
 
   '@vitest/mocker@5.1.2(vite@8.4.4(@types/node@24.4.0)(yaml@2.9.1))':
     dependencies:

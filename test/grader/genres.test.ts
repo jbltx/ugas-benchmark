@@ -1,5 +1,5 @@
 // The plan's first risk: Ajv over the npm `bundle` validates documents whose `$schema`
-// carries `v1.0.0-draft.25`. The genre packs shipped in @ugas/spec are the widest
+// carries `v1.0.0-draft.26`. The genre packs shipped in @ugas/spec are the widest
 // valid corpus at hand, so each pack must be clean under the schema and references stages.
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
