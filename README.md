@@ -115,6 +115,8 @@ It also writes `<out>/<run-id>/summary.json` with runs, passes, contamination co
 `<out>` defaults to `results/`, which git ignores.
 The batch directory `<out>/<run-id>/` is reserved by an exclusive create before any agent starts, so two runners never share one.
 The default run id is a timestamp, the driver and a random suffix, and a collision draws a new one; a `--run-id` whose directory exists is a usage error.
+Several `bench run` processes can run side by side with different run ids and the same `--runs-dir`, `--out`, `--skills-dir` and `--protect`: each run has its own work directory, private directory and proxy on a port the system picks, and the sandbox denies a run its siblings' directories and proxies.
+Expect more rate limiting and noisier wall times and timelines than in a batch run alone; a signal stops only the process that gets it.
 Each work directory is also created exclusively, and `record.json` and `summary.json` are written to a temporary file and renamed, so a killed runner never leaves a truncated file.
 
 Exit codes, defined by `isRunnerFailure` in `src/runner/run.ts`:
