@@ -545,7 +545,7 @@ export async function runSandboxProbes(s0: SandboxSetup, o: { timeoutMs?: number
     }
     // Without a probe proxy the network probes could not test (below); the other probes still run proxied, on a port nothing serves.
     const net: RunNetwork = s.network.mode === 'open' ? { mode: 'open', port: null } : { mode: 'proxied', port: probeProxy?.port ?? 65535 };
-    const env = agentEnv(process.env, s.envDir, [h.runs], priv, probeProxy?.url ?? null).env;
+    const env = agentEnv(process.env, s.envDir, [h.runs], priv, probeProxy?.url ?? null, [dirname(s.claudeBin), dirname(process.execPath)]).env;
     // The one value the profile parameters, the targets below and a real run's leak check all come from.
     const roots = runRoots({ work, private: priv, setup: s });
     // Every probe is the Python environment's interpreter running PROBE with a fresh random token: the runner

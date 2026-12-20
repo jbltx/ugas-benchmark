@@ -185,6 +185,23 @@ describe('the agent environment with a private directory', () => {
     expect(names.join(' ')).not.toContain('secret');
     for (const sub of ['home', 'tmp', 'config']) expect(existsSync(join(priv, sub))).toBe(true);
   });
+
+  it('sets TMPPREFIX inside the private temp directory, so zsh heredocs work', () => {
+    const priv = makePrivateDir(tmp());
+    const { env } = agentEnv({ PATH: '/usr/bin' }, null, [], priv);
+    expect(env.TMPPREFIX).toBe(join(priv, 'tmp', 'zsh'));
+  });
+
+  it('drops PATH entries under the host home except the kept ones', () => {
+    const priv = makePrivateDir(tmp());
+    const home = '/h/user';
+    const from = { HOME: home, PATH: ['/h/user/.claude/bin', '/h/user/.local/bin', '/h/user/.nvm/node/bin', '/usr/bin', '/bin'].join(':') };
+    const { env } = agentEnv(from, null, [], priv, null, ['/h/user/.local/bin', '/h/user/.nvm/node/bin']);
+    expect(env.PATH).toBe('/h/user/.local/bin:/h/user/.nvm/node/bin:/usr/bin:/bin');
+    expect(env.PATH!.split(':').filter((d) => d.startsWith(`${home}/`) && !['/h/user/.local/bin', '/h/user/.nvm/node/bin'].includes(d))).toEqual([]);
+    // Without a private directory (the runner's own processes) the PATH is unchanged.
+    expect(agentEnv(from).env.PATH).toBe(from.PATH);
+  });
 });
 
 describe('the leak check with a private HOME', () => {
@@ -309,6 +326,17 @@ describe.skipIf(process.platform !== 'darwin')('sandbox-exec with the profile (m
     const allowed = await cat(inner + outer);
     expect(allowed.code, allowed.stderr).toBe(0);
     expect(allowed.stdout).toBe('x\n');
+  }, 60_000);
+
+  it('gives the agent working scratch space: a zsh heredoc, and a file created and removed in the private temp directory', async () => {
+    const s = stubSetup(PROFILE_FILE, stubHidden());
+    const priv = makePrivateDir(tmp());
+    const env = agentEnv({ PATH: '/usr/bin:/bin' }, null, [], priv).env;
+    const script = 'cat <<EOF > "$TMPDIR/gen.py"\nprint(1)\nEOF\ntest -f "$TMPDIR/gen.py" && rm "$TMPDIR/gen.py" && test ! -e "$TMPDIR/gen.py" && echo ok';
+    const c = sandboxCommand(s, runRoots({ work: tmp(), private: priv, setup: s }), { mode: 'open', port: null }, ['/bin/zsh', '-f', '-c', script]);
+    const r = await runTracked(c.bin, c.args, env, 30_000);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stdout).toBe('ok\n');
   }, 60_000);
 
   it('denies a hidden root that lies under a system root the profile reads (a runs directory under /usr)', async () => {
