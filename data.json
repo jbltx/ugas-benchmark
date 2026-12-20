@@ -1,4 +1,5 @@
 {
+  "config_order_rule": "Ordered by median cost per run, cheapest first; a configuration with no recorded cost comes last.",
   "configs": [],
   "format": "ugas-benchmark/site@1",
   "leaderboard": [],
