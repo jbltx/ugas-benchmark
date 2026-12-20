@@ -315,29 +315,55 @@ describe('cost chart', () => {
     expect(y(0)).toBe(260); expect(y(1)).toBe(16); expect(y(0.5)).toBe(138);
     expect(scaleLinear(3, 3, 10, 20)(3)).toBe(10);
   });
-  it('draws a point, a whisker and a label per configuration, inside the viewBox, labels apart', () => {
-    const { svg, left_off } = costChart([pt('model-a high', 0.1, 0.5), pt('model-b low', 0.12, 0.52), pt('model-c', 0.9, 0.9)]);
+  const labels = (svg: string) => [...svg.matchAll(/<text class="lane-value" x="([0-9.]+)" y="([0-9.]+)" text-anchor="(start|end)">([^<]*)<\/text>/g)]
+    .map((m) => ({ x: Number(m[1]), y: Number(m[2]), anchor: m[3], text: m[4] }));
+  it('draws a point, a whisker and a number per configuration, inside the viewBox', () => {
+    const { svg, left_off, key } = costChart([pt('model-a high', 0.1, 0.2), pt('model-b low', 0.5, 0.5), pt('model-c', 0.9, 0.9)]);
     expect(left_off).toBe(0);
-    expect(svg).not.toBeNull();
+    expect(key).toEqual(['model-a high', 'model-b low', 'model-c']);
     expect(svg!.match(/<circle /g)).toHaveLength(3);
     expect(svg!.match(/<g class="cost-point">/g)).toHaveLength(3);
-    for (const l of ['model-a high', 'model-b low', 'model-c']) expect(svg).toContain(`>${l}</text>`);
+    expect(labels(svg!).map((l) => l.text)).toEqual(['1', '2', '3']);
+    expect(svg).toContain('<title>1. model-a high: 20% by task');
     expect(svg).toContain('<title id="cost-chart-title">');
     for (const v of [...nums(svg!, 'cx'), ...nums(svg!, 'x1'), ...nums(svg!, 'x2')]) { expect(v).toBeGreaterThanOrEqual(0); expect(v).toBeLessThanOrEqual(COST_CHART.width); }
     for (const v of [...nums(svg!, 'cy'), ...nums(svg!, 'y1'), ...nums(svg!, 'y2')]) { expect(v).toBeGreaterThanOrEqual(0); expect(v).toBeLessThanOrEqual(COST_CHART.height); }
-    const labelYs = [...svg!.matchAll(/<text class="lane-value" x="[0-9.]+" y="([0-9.]+)"/g)].map((m) => Number(m[1])).sort((a, b) => a - b);
-    expect(labelYs).toHaveLength(3);
-    for (let i = 1; i < labelYs.length; i += 1) expect(labelYs[i] - labelYs[i - 1]).toBeGreaterThanOrEqual(13);
+  });
+  it('keeps a very long label out of the chart text: only in the key and the point title', () => {
+    const long = 'claude-some-very-long-model-name effort=high driver=claude-code cap=$5 extra=something-else-long';
+    const html = costFigure({ leaderboard: [pt(long, 0.5, 0.5)] as never });
+    const svg = html.slice(html.indexOf('<svg'), html.indexOf('</svg>'));
+    expect(labels(svg).map((l) => l.text)).toEqual(['1']);
+    expect(svg).not.toContain(`>${long}</text>`);
+    expect(svg).toContain(`<title>1. ${long}:`);
+    expect(html).toContain(`<ol class="cost-key"><li>${long}</li></ol>`);
+  });
+  it('joins configurations at one spot into one number label, with a key entry each', () => {
+    const { svg, key } = costChart(['a', 'b', 'c', 'd', 'e', 'f'].map((c) => pt(c, 0.3, 1)));
+    expect(labels(svg!).map((l) => l.text)).toEqual(['1, 2, 3, 4, 5, 6']);
+    expect(key).toHaveLength(6);
+    const html = costFigure({ leaderboard: ['a', 'b', 'c', 'd', 'e', 'f'].map((c) => pt(c, 0.3, 1)) as never });
+    expect(html.match(/<li>/g)).toHaveLength(6);
+  });
+  it('keeps a number label near the right edge inside the viewBox', () => {
+    const rows = Array.from({ length: 12 }, (_, i) => pt(`m${i}`, 1, 0.5));
+    const { svg } = costChart([pt('cheap', 0.01, 0.1), ...rows]);
+    const right = labels(svg!).find((l) => l.text.startsWith('2'))!;
+    expect(right.anchor).toBe('end');
+    expect(right.x).toBeLessThanOrEqual(COST_CHART.width);
+    expect(right.x - (right.text.length * 6.6 + 6)).toBeGreaterThanOrEqual(0);
   });
   it('leaves off configurations with no cost or no pass rate and says so', () => {
     const html = costFigure({ leaderboard: [pt('a', 0.1, 0.5), pt('b', null, 0.5), pt('c', 0.2, null)] as never });
     expect(html.match(/<circle /g)).toHaveLength(1);
+    expect(html.match(/<li>/g)).toHaveLength(1);
+    expect(html).toContain('<li>a</li>');
     expect(html).toContain('2 configurations are left off the chart because they have no recorded cost or no pass rate by task.');
     expect(html).toContain('Lines show the 95% interval.');
     expect(costFigure({ leaderboard: [pt('a', 0.1, 0.5)] as never })).not.toContain('left off');
   });
   it('shows nothing when no configuration can be drawn', () => {
-    expect(costChart([pt('b', null, 0.5)])).toEqual({ svg: null, left_off: 1 });
+    expect(costChart([pt('b', null, 0.5)])).toEqual({ svg: null, left_off: 1, key: [] });
     expect(costFigure({ leaderboard: [] })).toBe('');
   });
   it('appears under the leaderboard on the built index', () => {

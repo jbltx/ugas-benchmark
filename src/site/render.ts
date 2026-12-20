@@ -39,10 +39,10 @@ const pct = (x: number) => Math.round(x * 100);
 /** The pass rate by task with its interval, and the tasks that passed every repeat; empty with no counted run. */
 /** The chart of pass rate against cost under the leaderboard, or nothing when no configuration can be drawn. */
 export function costFigure(data: Pick<SiteData, 'leaderboard'>): string {
-  const { svg, left_off } = costChart(data.leaderboard);
+  const { svg, left_off, key } = costChart(data.leaderboard);
   if (svg === null) return '';
   const off = left_off === 0 ? '' : `<p class="note">${left_off === 1 ? '1 configuration is' : `${left_off} configurations are`} left off the chart because ${left_off === 1 ? 'it has' : 'they have'} no recorded cost or no pass rate by task.</p>\n`;
-  return `<figure class="cost">${scrollBox('Chart of pass rate against cost', svg)}<figcaption>Pass rate by task against median cost per run. Lines show the 95% interval. The numbers are in the leaderboard table above.</figcaption></figure>\n${off}`;
+  return `<figure class="cost">${scrollBox('Chart of pass rate against cost', svg)}<ol class="cost-key">${key.map((k) => `<li>${esc(k)}</li>`).join('')}</ol><figcaption>Pass rate by task against median cost per run. Lines show the 95% interval. The numbers are in the leaderboard table above.</figcaption></figure>\n${off}`;
 }
 
 export function passByTask(r: { task_pass_rate: number | null; pass_interval: [number, number] | null; tasks_all_repeats_passed: number; tasks_with_runs: number }): string {
