@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { contaminationState, GUESSED_ROOT_KIND, type ResultRecord, type ScenarioResult } from '../result.ts';
 import type { Timeline, TimelineEvent, ToolEvent } from '../timeline.ts';
 import { scenarioView, shortName, fmtValue, type ScenarioView } from './behaviour.ts';
-import { CATEGORY_LABEL, chartLegend, esc, fmtMs, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from './charts.ts';
+import { CATEGORY_LABEL, chartLegend, costChart, esc, fmtMs, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from './charts.ts';
 import { compareStrings } from '../grader/util.ts';
 import { allowedTools, ATTEMPTED_WORDS, GUESSED_ROOT_WORDS, capText, cutPoint, failedStage, fmtCap, GRADED, GRADED_LABEL, gradedOf, groupBy, NOT_COUNTED_RULE, notCountedReasons, RUNNER_FAILURE_MEANS, UNSUPPORTED_MEANS, OUTCOME_LABEL, OUTCOMES, pairKey, PASS_RATE_RULE, shellWords, STAGES, TOKEN_TOTAL_RULE, totalTokens, tokenBreakdown, tokenSourcesNote, type Counts, type Graded, type MatrixCell, type TokenBreakdown, type Outcome, type RunEntry, type RunSummary, type SiteData } from './model.ts';
 
@@ -37,6 +37,14 @@ export const MAX_MATRIX_CELLS = 2_500;
 
 const pct = (x: number) => Math.round(x * 100);
 /** The pass rate by task with its interval, and the tasks that passed every repeat; empty with no counted run. */
+/** The chart of pass rate against cost under the leaderboard, or nothing when no configuration can be drawn. */
+export function costFigure(data: Pick<SiteData, 'leaderboard'>): string {
+  const { svg, left_off } = costChart(data.leaderboard);
+  if (svg === null) return '';
+  const off = left_off === 0 ? '' : `<p class="note">${left_off === 1 ? '1 configuration is' : `${left_off} configurations are`} left off the chart because ${left_off === 1 ? 'it has' : 'they have'} no recorded cost or no pass rate by task.</p>\n`;
+  return `<figure class="cost">${scrollBox('Chart of pass rate against cost', svg)}<figcaption>Pass rate by task against median cost per run. Lines show the 95% interval. The numbers are in the leaderboard table above.</figcaption></figure>\n${off}`;
+}
+
 export function passByTask(r: { task_pass_rate: number | null; pass_interval: [number, number] | null; tasks_all_repeats_passed: number; tasks_with_runs: number }): string {
   if (r.task_pass_rate === null || r.pass_interval === null) return '';
   return `<span class="sub">by task: ${pct(r.task_pass_rate)}% (${pct(r.pass_interval[0])} to ${pct(r.pass_interval[1])})</span>`
@@ -417,7 +425,7 @@ ${LEGEND}
 <li class="rule">${esc(NOT_COUNTED_RULE)}</li>
 <li class="rule">${esc(TOKEN_TOTAL_RULE)} Each kind's median is over the runs that recorded it, because the kinds cost differently.</li>
 </ul>
-</section>
+${costFigure(data)}</section>
 <section>
 <h2 id="matrix">Tasks by model</h2>
 ${matrix}

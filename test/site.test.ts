@@ -15,8 +15,8 @@ import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
 import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_INTERVAL_RULE, PASS_RATE_RULE, taskPassStats, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
-import { chartLegend, esc, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
-import { bound, briefExcerpt, passByTask, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, SCRIPT, STYLE, tokenSourceCell } from '../src/site/render.ts';
+import { chartLegend, COST_CHART, costChart, esc, scaleLinear, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
+import { bound, briefExcerpt, costFigure, passByTask, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, SCRIPT, STYLE, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -301,6 +301,51 @@ describe('pass rate by task', () => {
     expect(passByTask({ task_pass_rate: 0.94, pass_interval: [0.6, 0.99], tasks_all_repeats_passed: 7, tasks_with_runs: 8 }))
       .toBe('<span class="sub">by task: 94% (60 to 99)</span><span class="sub">7 of 8 tasks passed every repeat</span>');
     expect(passByTask({ task_pass_rate: null, pass_interval: null, tasks_all_repeats_passed: 0, tasks_with_runs: 0 })).toBe('');
+  });
+});
+
+describe('cost chart', () => {
+  const pt = (config: string, cost: number | null, rate: number | null) => ({ config, median_cost_usd: cost, task_pass_rate: rate, pass_interval: rate === null ? null : [Math.max(0, rate - 0.2), Math.min(1, rate + 0.1)] as [number, number] });
+  const nums = (svg: string, attr: string) => [...svg.matchAll(new RegExp(` ${attr}="(-?[0-9.]+)"`, 'g'))].map((m) => Number(m[1]));
+
+  it('maps values to coordinates linearly', () => {
+    const x = scaleLinear(0, 2, 48, 248);
+    expect(x(0)).toBe(48); expect(x(1)).toBe(148); expect(x(2)).toBe(248);
+    const y = scaleLinear(0, 1, 260, 16);
+    expect(y(0)).toBe(260); expect(y(1)).toBe(16); expect(y(0.5)).toBe(138);
+    expect(scaleLinear(3, 3, 10, 20)(3)).toBe(10);
+  });
+  it('draws a point, a whisker and a label per configuration, inside the viewBox, labels apart', () => {
+    const { svg, left_off } = costChart([pt('model-a high', 0.1, 0.5), pt('model-b low', 0.12, 0.52), pt('model-c', 0.9, 0.9)]);
+    expect(left_off).toBe(0);
+    expect(svg).not.toBeNull();
+    expect(svg!.match(/<circle /g)).toHaveLength(3);
+    expect(svg!.match(/<g class="cost-point">/g)).toHaveLength(3);
+    for (const l of ['model-a high', 'model-b low', 'model-c']) expect(svg).toContain(`>${l}</text>`);
+    expect(svg).toContain('<title id="cost-chart-title">');
+    for (const v of [...nums(svg!, 'cx'), ...nums(svg!, 'x1'), ...nums(svg!, 'x2')]) { expect(v).toBeGreaterThanOrEqual(0); expect(v).toBeLessThanOrEqual(COST_CHART.width); }
+    for (const v of [...nums(svg!, 'cy'), ...nums(svg!, 'y1'), ...nums(svg!, 'y2')]) { expect(v).toBeGreaterThanOrEqual(0); expect(v).toBeLessThanOrEqual(COST_CHART.height); }
+    const labelYs = [...svg!.matchAll(/<text class="lane-value" x="[0-9.]+" y="([0-9.]+)"/g)].map((m) => Number(m[1])).sort((a, b) => a - b);
+    expect(labelYs).toHaveLength(3);
+    for (let i = 1; i < labelYs.length; i += 1) expect(labelYs[i] - labelYs[i - 1]).toBeGreaterThanOrEqual(13);
+  });
+  it('leaves off configurations with no cost or no pass rate and says so', () => {
+    const html = costFigure({ leaderboard: [pt('a', 0.1, 0.5), pt('b', null, 0.5), pt('c', 0.2, null)] as never });
+    expect(html.match(/<circle /g)).toHaveLength(1);
+    expect(html).toContain('2 configurations are left off the chart because they have no recorded cost or no pass rate by task.');
+    expect(html).toContain('Lines show the 95% interval.');
+    expect(costFigure({ leaderboard: [pt('a', 0.1, 0.5)] as never })).not.toContain('left off');
+  });
+  it('shows nothing when no configuration can be drawn', () => {
+    expect(costChart([pt('b', null, 0.5)])).toEqual({ svg: null, left_off: 1 });
+    expect(costFigure({ leaderboard: [] })).toBe('');
+  });
+  it('appears under the leaderboard on the built index', () => {
+    const r = good('model-a'); r.run.cost_usd = 0.3;
+    const index = readFileSync(join(build(results([r]), { preview: true }), 'index.html'), 'utf8');
+    const at = index.indexOf('class="trace cost-chart"');
+    expect(at).toBeGreaterThan(index.indexOf('id="leaderboard"'));
+    expect(at).toBeLessThan(index.indexOf('id="matrix"'));
   });
 });
 
