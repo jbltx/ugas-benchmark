@@ -106,6 +106,21 @@ export function findLeaks(paths: string[], workdir: string, protectedRoots: stri
   return checkAccess(paths, { work: realish(workdir), private: null, trusted: { work: true, private: false }, read: [], hidden: protectedRoots.map((path) => ({ kind: 'other' as const, path: realish(path) })) }).leaks;
 }
 
+/** A driver's description of a write outside the work directory, before its path. */
+export const WRITES_OUTSIDE = 'writes outside the work directory: ';
+
+/**
+ * The outside accesses not yet counted as unverified: a write a driver already noted with `WRITES_OUTSIDE` and its
+ * path is counted once, by the driver's more specific description.
+ */
+export function uncountedOutside(outside: string[], unverified: string[], roots: RunRoots): string[] {
+  const noted = new Set(unverified.flatMap((u) => {
+    const i = u.indexOf(`: ${WRITES_OUTSIDE}`);
+    return i < 0 ? [] : checkAccess([u.slice(i + 2 + WRITES_OUTSIDE.length)], roots).outside;
+  }));
+  return outside.filter((p) => !noted.has(p));
+}
+
 /**
  * The `contaminated` verdict. A known leak wins: `true`, with its evidence, even if the
  * transcript is incomplete. Otherwise any access that could not be checked, any access outside
@@ -215,6 +230,10 @@ export function unboundedLeaks(leaks: string[], roots: RunRoots, rec: SandboxRec
  * When every leak comes only from text guessed from a command that could not be parsed (an awk range or a sed
  * expression gives `/`), nothing shows the agent asked for a protected root: the state is `clean`, and each
  * such leak is counted in `unverified_accesses` as `path/guessed-root`.
+ * A guessed leak alone never makes a run contaminated (rule `leak-outcome/3`): when there are leaks and none is sure,
+ * and the case above does not give clean, the verdict is the rest of the run's own, without those leaks, each
+ * counted as a coverable `path/guessed-root`; a rest that would be clean while the sandbox does not bound the
+ * leaks, or a hidden root moved, is unknown. A run with a sure leak keeps the verdict above.
  * Nothing here reads the transcript's tool results: only which paths were asked for, and the runner's own facts.
  */
 export function leakOutcome(o: LeakOutcomeInput): ReturnType<typeof leakVerdict> & { state: ContaminationState } {
@@ -225,6 +244,12 @@ export function leakOutcome(o: LeakOutcomeInput): ReturnType<typeof leakVerdict>
     const rest = leakVerdict([], o.touched, o.unverified, [...o.coverable, ...guessed], true);
     if (rest.contaminated === false) return { ...rest, basis: 'sandbox', state: sure.length > 0 ? 'attempted' : 'clean' };
   }
+  if (o.sure !== undefined && o.leaks.length > 0 && !o.leaks.some((p) => o.sure!.includes(p))) {
+    const guessed = o.leaks.map((p): CoverableAccess => ({ kind: GUESSED_ROOT_KIND, unrecognised: false, detail: `guessed path reaching a protected root: ${p}` }));
+    const rest = leakVerdict([], o.touched, o.unverified, [...o.coverable, ...guessed], o.sandboxed);
+    // Clean was handled above; here the rest is unknown, or clean only because the bounding conditions were not checked.
+    return { ...rest, contaminated: null, basis: null, state: 'unknown' };
+  }
   return { ...today, state: today.contaminated === true ? 'contaminated' : today.contaminated === false ? 'clean' : 'unknown' };
 }
 
@@ -232,7 +257,7 @@ export function leakOutcome(o: LeakOutcomeInput): ReturnType<typeof leakVerdict>
 export interface LeakOutcomeInput { leaks: string[]; sure?: string[]; touched: string[] | null; unverified: string[]; coverable: CoverableAccess[]; sandboxed: boolean; unbounded: string[]; moved: string[] }
 
 /** The version of the rule `leakOutcome` applies; change it with the rule. */
-export const VERDICT_RULE = 'leak-outcome/2';
+export const VERDICT_RULE = 'leak-outcome/3';
 
 /** What `leakOutcome` reads of its inputs, with no path: stored in the record beside `contamination` (the leaks). */
 export function verdictInputs(o: LeakOutcomeInput): VerdictInputs {
@@ -242,10 +267,21 @@ export function verdictInputs(o: LeakOutcomeInput): VerdictInputs {
     unbounded: o.leaks.map((p) => o.unbounded.includes(p)),
     moved: [...o.moved],
     unverified: o.unverified.length,
+    unverified_kinds: o.unverified.map(unverifiedKind),
     coverable: o.coverable.map((c) => ({ kind: c.kind, unrecognised: c.unrecognised })),
     transcript: o.touched !== null,
     sandboxed: o.sandboxed,
   };
+}
+
+/** The kind of an unverified access, for the record: its description up to the first part that holds a path. */
+export function unverifiedKind(detail: string): string {
+  const kept: string[] = [];
+  for (const part of detail.split(': ')) {
+    if (/[/\\~]/.test(part)) break;
+    kept.push(part);
+  }
+  return (kept.join(': ') || 'unverified access').slice(0, 80);
 }
 
 /** `leakOutcome` again, from a record's `contamination` and `verdict_inputs`: the same verdict for the same rule. */

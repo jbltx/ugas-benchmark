@@ -232,6 +232,8 @@ export interface VerdictInputs {
   unbounded: boolean[];
   moved: string[];
   unverified: number;
+  /** One short kind per counted unverified access, no path. Absent in older records. */
+  unverified_kinds?: string[];
   coverable: Array<{ kind: string; unrecognised: boolean }>;
   transcript: boolean;
   sandboxed: boolean;
