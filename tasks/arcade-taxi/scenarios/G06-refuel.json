@@ -221,20 +221,17 @@
         {
           "at": 1,
           "cue": "GameplayCue.Cab.Boost",
-          "type": "Add",
-          "effect": "GE_Boost"
+          "type": "Add"
         },
         {
           "at": 3,
           "cue": "GameplayCue.Cab.Boost",
-          "type": "Remove",
-          "effect": "GE_Boost"
+          "type": "Remove"
         },
         {
           "at": 7,
           "cue": "GameplayCue.Cab.Boost",
-          "type": "Add",
-          "effect": "GE_Boost"
+          "type": "Add"
         }
       ]
     }
