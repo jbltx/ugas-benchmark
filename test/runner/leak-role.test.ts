@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { leakOutcome, leakRole, leakRoles, recordedLeaks, verdictFromInputs, verdictInputs, type LeakOutcomeInput, type LeakRole } from '../../src/runner/leak.ts';
-import type { RunRoots } from '../../src/runner/roots.ts';
 
 const roles: LeakRole[] = [
   { role: '<checkout>', path: '/home/someone/src/bench' },
@@ -28,57 +27,56 @@ describe('leakRole', () => {
     ['/Users/other/file.txt', '<other>/file.txt'],
     ['hidden root moved, replaced or turned into a link during the run: checkout', 'hidden root moved, replaced or turned into a link during the run: checkout'],
   ])('maps %s to %s', (path, want) => {
-    expect(leakRole(path, roles, home)).toBe(want);
+    expect(leakRole(path, roles, home, true)).toBe(want);
   });
 
-  it('gives the same string for both readings of a macOS alias', () => {
-    expect(leakRole('/var/folders/ab/T/bench-runs/r/x', roles, home)).toBe('<runs-root>/r/x');
-    expect(leakRole('/private/var/folders/ab/T/bench-runs/r/x', roles, home)).toBe('<runs-root>/r/x');
+  it('gives the same string for both readings of a macOS alias on macOS only', () => {
+    expect(leakRole('/var/folders/ab/T/bench-runs/r/x', roles, home, true)).toBe('<runs-root>/r/x');
+    expect(leakRole('/private/var/folders/ab/T/bench-runs/r/x', roles, home, true)).toBe('<runs-root>/r/x');
     const tmpRoles = [{ role: '<protect:1>', path: '/tmp/p' }];
-    expect(leakRole('/private/tmp/p/a', tmpRoles, null)).toBe('<protect:1>/a');
-    expect(leakRole('/var/folders/zz', roles, home)).toBe('<other>/zz');
+    expect(leakRole('/private/tmp/p/a', tmpRoles, null, true)).toBe('<protect:1>/a');
+    expect(leakRole('/var/folders/zz', roles, home, true)).toBe('<other>/zz');
+    expect(leakRole('/var/folders/ab/T/bench-runs/r/x', roles, home, false)).toBe('<other>/x');
+    expect(leakRole('/private/tmp/p/a', tmpRoles, null, false)).toBe('<other>/a');
+    expect(leakRole('/tmp/p/a', tmpRoles, null, false)).toBe('<protect:1>/a');
   });
 
   it('normalises `..` before mapping', () => {
-    expect(leakRole('/home/someone/secret/a/../b', roles, home)).toBe('<protect:1>/b');
+    expect(leakRole('/home/someone/secret/a/../b', roles, home, true)).toBe('<protect:1>/b');
   });
 });
 
 describe('recordedLeaks', () => {
-  const input: LeakOutcomeInput = {
-    leaks: ['/private/var/folders/ab/T/bench-runs/r/x', '/var/folders/ab/T/bench-runs/r/x', '/home/someone/secret/a'],
-    sure: ['/var/folders/ab/T/bench-runs/r/x'], touched: [], unverified: [], coverable: [], sandboxed: true,
-    unbounded: ['/home/someone/secret/a'], moved: [],
-  };
-  it('dedupes after mapping, in first-seen order, merging the flags', () => {
-    const r = recordedLeaks(input.leaks, verdictInputs(input), roles, home);
-    expect(r.contamination).toEqual(['<runs-root>/r/x', '<protect:1>/a']);
-    expect(r.verdict_inputs.sure).toEqual([true, false]);
-    expect(r.verdict_inputs.unbounded).toEqual([false, true]);
+  it('keeps one string per leak, in order, even when two leaks map to the same string', () => {
+    const input: LeakOutcomeInput = {
+      leaks: ['/private/var/folders/ab/T/bench-runs/r/x', '/var/folders/ab/T/bench-runs/r/x', '/home/someone/secret/a'],
+      sure: ['/var/folders/ab/T/bench-runs/r/x'], touched: [], unverified: [], coverable: [], sandboxed: true, unbounded: ['/home/someone/secret/a'], moved: [],
+    };
+    expect(recordedLeaks(input.leaks, roles, home, true)).toEqual(['<runs-root>/r/x', '<runs-root>/r/x', '<protect:1>/a']);
   });
-  it('keeps the verdict that verdictFromInputs recomputes', () => {
-    for (const i of [input, { ...input, unbounded: [] }, { ...input, sure: [], unbounded: [] }, { ...input, sure: undefined }]) {
-      const r = recordedLeaks(i.leaks, verdictInputs(i), roles, home);
-      const want = leakOutcome(i);
-      const got = verdictFromInputs(r.contamination, r.verdict_inputs);
-      expect([got.contaminated, got.basis, got.state]).toEqual([want.contaminated, want.basis, want.state]);
+  it('lets verdictFromInputs reproduce the run, guessed-root count included', () => {
+    const input: LeakOutcomeInput = { leaks: ['/home/someone/secret/a', '/home/someone/secret/b/../a'], sure: [], touched: [], unverified: [], coverable: [], sandboxed: true, unbounded: [], moved: [] };
+    const want = leakOutcome(input);
+    expect(want.accesses?.count).toBe(2);
+    const stored = recordedLeaks(input.leaks, roles, home, true);
+    expect(stored).toEqual(['<protect:1>/a', '<protect:1>/a']);
+    for (const i of [input, { ...input, sure: ['/home/someone/secret/a'] }, { ...input, unbounded: ['/home/someone/secret/a'] }, { ...input, sure: undefined }]) {
+      const got = verdictFromInputs(recordedLeaks(i.leaks, roles, home, true), verdictInputs(i));
+      const w = leakOutcome(i);
+      expect([got.contaminated, got.basis, got.state, got.accesses]).toEqual([w.contaminated, w.basis, w.state, w.accesses]);
     }
   });
 });
 
 describe('leakRoles', () => {
-  it('names sandboxed roots by kind and skips home', () => {
-    const roots: RunRoots = { work: '/r/runs/1/t/1', private: null, trusted: { work: true, private: true }, read: [], hidden: [
-      { kind: 'checkout', path: '/c' }, { kind: 'protect', path: '/p1' }, { kind: 'protect', path: '/p2' }, { kind: 'runs', path: '/r/runs' }, { kind: 'out', path: '/r/out' }, { kind: 'home', path: '/h' },
-    ] };
-    expect(leakRoles(roots, { workdir: '/r/runs/1/t/1', runDir: '/r/out/1/t/1' }).map((r) => r.role)).toEqual(['<checkout>', '<protect:1>', '<protect:2>', '<runs-root>', '<results>']);
-  });
-  it('works out unsandboxed roots from where the run sits', () => {
-    const roots: RunRoots = { work: '/r/runs/1/t/2', private: null, trusted: { work: true, private: true }, read: [], hidden: [
-      { kind: 'checkout', path: '/c' }, { kind: 'other', path: '/r/runs' }, { kind: 'other', path: '/r/out' }, { kind: 'other', path: '/p' }, { kind: 'other', path: '/r/runs/1/t/1' },
-    ] };
-    expect(leakRoles(roots, { workdir: '/r/runs/1/t/2', runDir: '/r/out/1/t/2' })).toEqual([
-      { role: '<checkout>', path: '/c' }, { role: '<runs-root>', path: '/r/runs' }, { role: '<results>', path: '/r/out' }, { role: '<protect:1>', path: '/p' },
+  it('names the roots the run knows, protect roots numbered in option order', () => {
+    expect(leakRoles({ checkout: '/c', protect: ['/p1', '/c/nested', '/p3'], runsRoot: '/r/runs', results: '/c/results' })).toEqual([
+      { role: '<checkout>', path: '/c' }, { role: '<protect:1>', path: '/p1' }, { role: '<protect:2>', path: '/c/nested' }, { role: '<protect:3>', path: '/p3' },
+      { role: '<runs-root>', path: '/r/runs' }, { role: '<results>', path: '/c/results' },
     ]);
+  });
+  it('names results inside the checkout as <results>', () => {
+    const r = leakRoles({ checkout: '/c', protect: [], runsRoot: null, results: '/c/results' });
+    expect(leakRole('/c/results/r/t/1/record.json', r, null, false)).toBe('<results>/r/t/1/record.json');
   });
 });
