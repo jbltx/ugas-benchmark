@@ -136,15 +136,24 @@ export function inScratch(path: string, roots: RunRoots): boolean {
  * For a run whose sandbox is proven: removes from `unverified` (and its `kinds`) each write a driver noted with
  * `WRITES_OUTSIDE` whose path lies in scratch space (`inScratch`) and in no hidden root, and returns them as
  * coverable `write/scratch` accesses. The record still lists each one; only the verdict no longer turns unknown.
+ * A path in `touched` more often than it was written was also read: it stays unverified as an access outside.
  */
-export function takeScratchWrites(unverified: string[], kinds: string[], roots: RunRoots): CoverableAccess[] {
+export function takeScratchWrites(unverified: string[], kinds: string[], roots: RunRoots, touched: string[] = []): CoverableAccess[] {
   const taken: CoverableAccess[] = [];
+  const writes = new Map<string, number>();
+  for (const u of unverified) {
+    const at = u.indexOf(`: ${WRITES_OUTSIDE}`);
+    if (at >= 0) { const p = u.slice(at + 2 + WRITES_OUTSIDE.length); writes.set(p, (writes.get(p) ?? 0) + 1); }
+  }
+  const read = new Set([...writes].filter(([p, w]) => touched.filter((t) => t === p).length > w).map(([p]) => p));
   for (let i = unverified.length - 1; i >= 0; i--) {
     const at = unverified[i]!.indexOf(`: ${WRITES_OUTSIDE}`);
     if (at < 0) continue;
     const path = unverified[i]!.slice(at + 2 + WRITES_OUTSIDE.length);
     if (!inScratch(path, roots) || checkAccess([path], roots).leaks.length > 0) continue;
     taken.unshift({ kind: SCRATCH_WRITE_KIND, unrecognised: false, detail: unverified[i]! });
+    // Its read, hidden behind this write note by `uncountedOutside`, stays unverified: once per path.
+    if (read.delete(path)) { unverified[i] = `${ACCESS_OUTSIDE}${path}`; kinds[i] = ACCESS_OUTSIDE.slice(0, -2); continue; }
     unverified.splice(i, 1);
     kinds.splice(i, 1);
   }
