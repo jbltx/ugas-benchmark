@@ -40,6 +40,8 @@ export interface AgentRunInfo {
   coverableAccess?: CoverableAccess[];
   /** The paths in `touchedPaths` that were only guessed from a command that could not be parsed; absent: none. */
   guessedPaths?: string[];
+  /** Paths of tool calls whose result shows they were denied or failed; not in `touchedPaths`. Absent: none. */
+  deniedPaths?: string[];
   /** See `RunInfo.tokens_source` and `tokens_by_model`; absent from drivers that give none. */
   tokens_source?: TokensSource | null;
   tokens_by_model?: TokensByModel | null;
