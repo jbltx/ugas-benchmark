@@ -649,10 +649,12 @@ export function renderSite(loaded: Loaded[], opts: { preview: boolean; tasksDir:
   }
   files.set('index.html', runs.length === 0 ? emptyPage({ preview: opts.preview, depth: 0 }) : indexPage({ preview: opts.preview, depth: 0 }, data, bySlug, taskSlugs, opts.matrixCells ?? MAX_MATRIX_CELLS, example), 'the index page');
   const labels = new Map(data.leaderboard.map((c) => [c.config_id, c.config]));
+  // Task pages list runs in the leaderboard's configuration order.
+  const rank = new Map(data.leaderboard.map((c, i) => [c.config_id, i]));
   for (const task of data.tasks) {
     const shas = new Set(byTask.get(task)!.flatMap((r) => (r.brief_sha256 ? [r.brief_sha256] : [])));
     const info = taskInfo(opts.tasksDir, task, shas);
-    files.set(`tasks/${taskSlugs.get(task)}.html`, taskPage({ preview: opts.preview, depth: 1 }, task, info.title, info.brief, info.note, [...byTask.get(task)!].sort((a, b) => compareStrings(labels.get(a.config_id) ?? a.config, labels.get(b.config_id) ?? b.config) || compareStrings(a.rel, b.rel)), labels), `task ${task}`);
+    files.set(`tasks/${taskSlugs.get(task)}.html`, taskPage({ preview: opts.preview, depth: 1 }, task, info.title, info.brief, info.note, [...byTask.get(task)!].sort((a, b) => rank.get(a.config_id)! - rank.get(b.config_id)! || compareStrings(a.rel, b.rel)), labels), `task ${task}`);
   }
 }
 

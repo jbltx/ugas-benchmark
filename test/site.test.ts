@@ -258,6 +258,49 @@ describe('determinism', () => {
   });
 });
 
+describe('configuration order', () => {
+  const priced = (model: string, cost: number | null) => { const r = good(model); r.run.cost_usd = cost; return r; };
+  const sum = (r: ResultRecord, rel: string) => summarise(rel, rel.replaceAll('/', '-'), r);
+  const models = (labels: string[]) => labels.map((l) => (['model-a', 'model-b', 'model-c', 'model-d'].find((m) => l.includes(m)) ?? l));
+
+  it('orders by median cost per run, cheapest first, on the leaderboard, matrix, task page and data.json', () => {
+    const recs = [priced('model-a', 0.2), priced('model-b', 0.3), priced('model-c', 0.1)];
+    const res = results(recs);
+    const out = build(res, { preview: true });
+    const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8')) as ReturnType<typeof siteData>;
+    const want = ['model-c', 'model-a', 'model-b'];
+    expect(models(data.leaderboard.map((r) => r.config))).toEqual(want);
+    expect(data.leaderboard.map((r) => r.median_cost_usd)).toEqual([0.1, 0.2, 0.3]);
+    expect(models(data.configs)).toEqual(want);
+    expect(models(data.matrix.map((m) => m.config))).toEqual(want);
+    expect(data.config_order_rule).toMatch(/^Ordered by median cost per run, cheapest first/);
+    const index = readFileSync(join(out, 'index.html'), 'utf8');
+    expect(index).toContain('Ordered by median cost per run, cheapest first');
+    const at = (text: string) => want.map((m) => text.indexOf(m));
+    const board = index.slice(index.indexOf('id="leaderboard"'), index.indexOf('id="matrix"'));
+    const matrix = index.slice(index.indexOf('id="matrix"'));
+    for (const text of [board, matrix]) { const p = at(text); expect(p.every((x) => x >= 0) && p[0] < p[1] && p[1] < p[2], p.join()).toBe(true); }
+    const task = readFileSync(join(out, 'tasks', `${taskSlug(recs[0].task)}.html`), 'utf8');
+    const p = at(task.slice(task.indexOf('<h2>Runs</h2>')));
+    expect(p.every((x) => x >= 0) && p[0] < p[1] && p[1] < p[2], p.join()).toBe(true);
+  });
+
+  it('puts a configuration with no cost last and breaks equal costs by label', () => {
+    const runs = [sum(priced('model-a', null), 'b/t/1'), sum(priced('model-d', 0.5), 'b/t/2'), sum(priced('model-c', 0.5), 'b/t/3'), sum(priced('model-b', 0.9), 'b/t/4')];
+    const want = ['model-c', 'model-d', 'model-b', 'model-a'];
+    expect(models(siteData(runs, true).configs)).toEqual(want);
+    expect(models(siteData([...runs].reverse(), true).leaderboard.map((r) => r.config))).toEqual(want);
+  });
+
+  it('builds the same bytes twice from the same records', () => {
+    const recs = [priced('model-a', 0.2), priced('model-b', null), priced('model-c', 0.2)];
+    const a = build(results(recs), { preview: true });
+    const b = build(results(recs), { preview: true });
+    expect(files(a)).toEqual(files(b));
+    for (const f of files(a)) expect(readFileSync(join(b, f)).equals(readFileSync(join(a, f))), f).toBe(true);
+  });
+});
+
 describe('untrusted content', () => {
   it('escapes hostile values, maps names to safe slugs and bounds long text', () => {
     const r = good(HOSTILE);
