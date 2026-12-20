@@ -143,6 +143,13 @@ describe('permissions', () => {
     const args = claudeArgs({ workdir: '/w', prompt: 'x', model: null, effort: null }, null, p);
     expect(args[args.indexOf('--allowedTools') + 1]).toBe(p.allowedTools.join(','));
   });
+
+  it('lets the file tools write the private temp directory, and nothing else of the private directory', () => {
+    const t = claudePermissions('/w', true, '/priv').allowedTools;
+    for (const tool of ['Read', 'Edit', 'Write']) expect(t).toContain(`${tool}(//priv/tmp/**)`);
+    expect(t.filter((x) => x.includes('/priv') && !x.includes('/priv/tmp/'))).toEqual([]);
+    expect(claudePermissions('/w', true).allowedTools.join()).not.toContain('priv');
+  });
 });
 
 describe('the driver takes the same predicate for its permissions', () => {

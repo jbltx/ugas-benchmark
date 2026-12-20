@@ -26,7 +26,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { strictlyContains } from '../paths.ts';
 import { JSON_TOO_DEEP, jsonTooDeep } from '../grader/yaml.ts';
 import { ensureInterruptHandlers, interruption, trackGroup, untrackGroup } from './interrupt.ts';
@@ -107,11 +107,13 @@ export type ClaudePermissions = { mode: string; allowedTools: string[]; settingS
  * `sandboxed` (see `sandboxProven`): the operating system bounds every process, so any Bash command is allowed,
  * as a user of the skills would allow it; `Bash(python3 *)` matches only a bare command, not `cd <dir> && python3 ...`.
  */
-export function claudePermissions(workdir: string, sandboxed = false): ClaudePermissions {
+export function claudePermissions(workdir: string, sandboxed = false, privateDir: string | null = null): ClaudePermissions {
   const w = `/${workdir}/**`; // `//abs/path` anchors an absolute path.
+  // The run's private temp directory (TMPDIR) is scratch space the file tools may use too.
+  const t = privateDir === null ? [] : [`/${join(privateDir, 'tmp')}/**`];
   return {
     mode: 'dontAsk',
-    allowedTools: [`Read(${w})`, `Glob(${w})`, `Grep(${w})`, `Edit(${w})`, `Write(${w})`, 'Skill', sandboxed ? 'Bash' : 'Bash(python3 *)', 'WebFetch(domain:ugas.jbltx.com)'],
+    allowedTools: [...[w, ...t].flatMap((d) => [`Read(${d})`, `Glob(${d})`, `Grep(${d})`, `Edit(${d})`, `Write(${d})`]), 'Skill', sandboxed ? 'Bash' : 'Bash(python3 *)', 'WebFetch(domain:ugas.jbltx.com)'],
     settingSources: 'project',
     strictMcpConfig: true,
   };
@@ -159,7 +161,8 @@ export const ENV_PASS = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', '
  */
 export function privateDirVars(privateDir: string): Record<string, string> {
   const tmp = join(privateDir, 'tmp');
-  return { HOME: join(privateDir, 'home'), TMPDIR: tmp, TMP: tmp, TEMP: tmp, CLAUDE_CONFIG_DIR: join(privateDir, 'config'), CLAUDE_CODE_TMPDIR: tmp };
+  // zsh writes heredoc temp files at TMPPREFIX (default /tmp/zsh), not TMPDIR, and the sandbox refuses /tmp.
+  return { HOME: join(privateDir, 'home'), TMPDIR: tmp, TMP: tmp, TEMP: tmp, TMPPREFIX: join(tmp, 'zsh'), CLAUDE_CONFIG_DIR: join(privateDir, 'config'), CLAUDE_CODE_TMPDIR: tmp };
 }
 
 /** Variables the runner sets. No bytecode caches: a `__pycache__` written into the installed skills would change their hash. */
@@ -187,15 +190,35 @@ export function proxyVars(url: string): Record<string, string> {
  * itself; with one (only once that environment passed its check) its `bin` comes first on PATH,
  * `VIRTUAL_ENV` names it and the user site is off.
  */
-export function agentEnv(from: NodeJS.ProcessEnv, pythonEnvDir: string | null = null, forbidden: string[] = [], privateDir: string | null = null, proxyUrl: string | null = null): { env: Record<string, string>; names: string[] } {
+export function agentEnv(from: NodeJS.ProcessEnv, pythonEnvDir: string | null = null, forbidden: string[] = [], privateDir: string | null = null, proxyUrl: string | null = null, keepPath: string[] = []): { env: Record<string, string>; names: string[] } {
   const env: Record<string, string> = {};
   for (const k of ENV_PASS) if (typeof from[k] === 'string') env[k] = from[k];
   Object.assign(env, ENV_SET);
   if (privateDir !== null) Object.assign(env, privateDirVars(privateDir));
   if (typeof from.PATH === 'string') env.PATH = runnerPath(from.PATH, forbidden);
+  // An agent run (one with a private directory) gets no host PATH entry under the host home (user wrappers
+  // and tools) except `keepPath`: the agent binary's and node's directories.
+  if (privateDir !== null && env.PATH !== undefined) env.PATH = homeFreePath(env.PATH, from.HOME ?? homedir(), keepPath);
   if (pythonEnvDir !== null) Object.assign(env, pythonEnvVars(pythonEnvDir, env.PATH, forbidden));
   if (proxyUrl !== null) Object.assign(env, proxyVars(proxyUrl));
   return { env, names: Object.keys(env).sort() };
+}
+
+/**
+ * `path` without its entries inside `home`, except those in `keep`; each `keep` directory, resolved, is appended
+ * when no entry resolves to it (node reached through a shim under home, which this drops).
+ */
+export function homeFreePath(path: string, home: string, keep: string[]): string {
+  const h = realish(home);
+  const kept = keep.map((k) => realish(k));
+  const out = path.split(delimiter).filter((d) => d !== '' && (kept.includes(realish(d)) || !(inside(realish(d), h) || inside(resolve(d), resolve(home)))));
+  for (const k of kept) if (!out.some((d) => realish(d) === k)) out.push(k);
+  return out.join(delimiter);
+}
+
+/** The directories `homeFreePath` keeps for an agent run: the agent binary's (as given and resolved) and node's, resolved. */
+export function agentKeepPath(bin: string): string[] {
+  return [dirname(bin), dirname(realish(bin)), dirname(realish(process.execPath))];
 }
 
 const nameOf = (v: unknown): string | null => (typeof v === 'string' ? v : isObject(v) && typeof v.name === 'string' ? v.name : null);
@@ -752,10 +775,10 @@ export class ClaudeCodeDriver implements AgentDriver {
 
   async run(req: AgentRunRequest): Promise<AgentRunInfo> {
     // One value for the arguments and the record; the runner's verdict takes the same predicate (see `runOne`).
-    const p = claudePermissions(req.workdir, sandboxProven(this.sandboxSetup, this.sandbox));
-    // Record the paths relative to the work directory so records do not hold machine paths.
-    this.lastPermissions = { ...p, allowedTools: p.allowedTools.map((t) => t.replace(`/${req.workdir}`, '//<workdir>')) };
     const privateDir = req.privateDir ?? null;
+    const p = claudePermissions(req.workdir, sandboxProven(this.sandboxSetup, this.sandbox), privateDir);
+    // Record the paths relative to the work and private directories so records do not hold machine paths.
+    this.lastPermissions = { ...p, allowedTools: p.allowedTools.map((t) => t.replace(`/${req.workdir}`, '//<workdir>').replace(`/${privateDir}`, '//<private>')) };
     // Never a binary the agent could have written: none was found, or it lies in this work directory.
     const refused = this.binError ?? (inside(this.bin, realish(req.workdir)) ? `${this.bin} lies inside the work directory` : null)
       ?? (this.sandboxSetup !== null && privateDir === null ? 'a sandboxed run needs a private directory' : null);
@@ -776,7 +799,7 @@ export class ClaudeCodeDriver implements AgentDriver {
   }
 
   private async runWith(req: AgentRunRequest, p: ClaudePermissions, privateDir: string | null, refused: string | null, proxy: RunProxy | null): Promise<AgentRunInfo> {
-    const { env, names } = agentEnv(process.env, this.pythonEnvDir, [...this.forbidden, req.workdir], privateDir, proxy?.url ?? null);
+    const { env, names } = agentEnv(process.env, this.pythonEnvDir, [...this.forbidden, req.workdir], privateDir, proxy?.url ?? null, agentKeepPath(this.bin));
     let installed: string[] = [];
     try { installed = readdirSync(join(req.workdir, '.claude', 'skills')).sort(); } catch { /* none installed */ }
     const transcriptPath = join(req.runDir, TRANSCRIPT);
