@@ -31,6 +31,7 @@ export async function loadUgasJsPlayer(): Promise<ScenarioPlayer> {
   return {
     info: () => ({ ...info }),
     // Stored as given, never rewritten.
-    play: (dataDir, scenario) => gradeScenarioDir(dataDir, scenario, { trace: true }) as unknown as ScenarioResult,
+    play: (dataDir, scenario, calculations) =>
+      gradeScenarioDir(dataDir, scenario, calculations ? { trace: true, calculations } : { trace: true }) as unknown as ScenarioResult,
   };
 }
