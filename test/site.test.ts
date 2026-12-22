@@ -247,6 +247,16 @@ describe('input', () => {
     expect(existsSync(out)).toBe(false);
   });
 
+  it('renders a run without a timeline file, as a codex run has none', () => {
+    const r = good('codex-model'); r.run.driver = { name: 'codex', version: '1.0.0' };
+    const res = results([r]);
+    expect(existsSync(join(res, 'b', 'fireball', '1', TIMELINE_FILE))).toBe(false);
+    const out = build(res);
+    const pages = files(out).filter((f) => f.startsWith('runs/') && f.endsWith('.html'));
+    expect(pages).toHaveLength(1);
+    expect(readFileSync(join(out, pages[0]), 'utf8')).toContain('codex-model');
+  });
+
   it('never follows a symlink out of the results directory', () => {
     const res = results([good()]);
     const outside = tmp('ugas-site-outside-');

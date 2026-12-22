@@ -1,11 +1,13 @@
 // pnpm bench:timeline (--results <dir> | <run dir>...) [--force]
 // Derives `timeline.json` in run directories that have a transcript, for runs made before the runner wrote one.
-// Records are never read or changed. Exit status: 0 when every run named was handled (written, kept or
+// A run whose record names a driver that does not derive a timeline (codex) is skipped, as the runner
+// skips it. Records are read for that alone and never changed. Exit status: 0 when every run named was handled (written, kept or
 // without a transcript), 2 on a usage error, 1 when a timeline could not be derived or written.
-import { existsSync, lstatSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { TIMELINE_FILE } from '../timeline.ts';
 import { TRANSCRIPT } from './claude-code.ts';
+import { CODEX_DERIVES_TIMELINE } from './codex.ts';
 import { isRunNumber, RECORD_FILE } from './layout.ts';
 import { localForbidden, secretValues, writeRunTimeline } from './timeline.ts';
 
@@ -30,6 +32,17 @@ function runsUnder(root: string): string[] {
   return out;
 }
 
+/** Each driver's `derivesTimeline`, by the name its records carry; a driver not named here derives one. */
+const DERIVES_TIMELINE: Readonly<Record<string, boolean>> = { codex: CODEX_DERIVES_TIMELINE };
+
+/** The driver named by the run's record, or null when there is no readable record or it names none. */
+function recordDriver(dir: string): string | null {
+  try {
+    const name = (JSON.parse(readFileSync(join(dir, RECORD_FILE), 'utf8')) as { run?: { driver?: { name?: unknown } | null } }).run?.driver?.name;
+    return typeof name === 'string' ? name : null;
+  } catch { return null; }
+}
+
 let status = 0;
 try {
   const argv = process.argv.slice(2);
@@ -50,6 +63,8 @@ try {
   let written = 0;
   for (const dir of runs) {
     if (!isDir(dir)) { console.error(`${dir}: not a directory`); status = 1; continue; }
+    const driver = recordDriver(dir);
+    if (driver !== null && DERIVES_TIMELINE[driver] === false) { console.log(`${dir}: driver ${driver} derives no timeline, skipped`); continue; }
     if (!existsSync(join(dir, TRANSCRIPT))) { console.log(`${dir}: no ${TRANSCRIPT}, no timeline`); continue; }
     if (existsSync(join(dir, TIMELINE_FILE)) && !force) { console.log(`${dir}: ${TIMELINE_FILE} is already there, kept (use --force to replace it)`); continue; }
     // The work directory of a finished run is gone: the transcript's own init message names it.
