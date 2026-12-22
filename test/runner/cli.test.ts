@@ -169,7 +169,7 @@ describe('bench cli', () => {
     expect(validateResult(record), JSON.stringify(validateResult.errors)).toBe(true);
     expect(record.run.skills_lock).toBe('none');
     expect(record.run.skills).toEqual([]);
-    expect(record.run.protocol).toBe('ugas-benchmark/protocol@2');
+    expect(record.run.protocol).toBe('ugas-benchmark/protocol@3');
   }, 30_000);
 
   it('exits 1 when the runner fails, such as a work directory that already exists', () => {

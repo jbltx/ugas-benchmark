@@ -5,6 +5,9 @@ import { compareStrings, show } from './util.ts';
 
 export const SCHEMA_URL = /^https:\/\/ugas\.jbltx\.com\/(?<version>[^/]+)\/schemas\/(?<type>[a-z_]+)\.json$/;
 const PLACEHOLDER = '%%UGAS_VERSION%%';
+/** The `<type>` a malformed `$schema` still names in its last segment, e.g. `.../gameplay_effect.json`. */
+const TYPE_SUFFIX = /\/(?<type>[a-z_]+)\.json$/;
+const TYPES = new Set(Object.keys((bundle as { $defs: Record<string, unknown> }).$defs));
 
 let validator: ValidateFunction | undefined;
 
@@ -38,6 +41,11 @@ export function gradeSchema(documents: LoadedDocument[], version: string): strin
     const match = typeof url === 'string' ? SCHEMA_URL.exec(url) : null;
     if (!match?.groups) {
       failures.push(`${label}: $schema is not https://ugas.jbltx.com/<version>/schemas/<type>.json: ${show(url)}`);
+      // Still validate the body when the URL names a known type, against that type at the expected version.
+      const type = typeof url === 'string' ? TYPE_SUFFIX.exec(url)?.groups?.['type'] : undefined;
+      if (type === undefined || !TYPES.has(type)) continue;
+      const fixed = { ...document, $schema: `https://ugas.jbltx.com/${version}/schemas/${type}.json` };
+      if (!validate(fixed)) failures.push(...bodyFailures(label, validate.errors));
       continue;
     }
     const named = match.groups['version'];
@@ -45,10 +53,13 @@ export function gradeSchema(documents: LoadedDocument[], version: string): strin
       const what = named === PLACEHOLDER ? 'carries the placeholder' : `names version ${show(named)}`;
       failures.push(`${label}: $schema ${what}, expected ${show(version)}`);
     }
-    if (validate(document)) continue;
-    // `if` errors only say which `then` branch failed; the leaf errors say why.
-    const lines = (validate.errors ?? []).filter((error) => error.keyword !== 'if').map(describe);
-    for (const line of [...new Set(lines)].sort(compareStrings)) failures.push(`${label}: ${line}`);
+    if (!validate(document)) failures.push(...bodyFailures(label, validate.errors));
   }
   return failures;
+}
+
+function bodyFailures(label: string, errors: ErrorObject[] | null | undefined): string[] {
+  // `if` errors only say which `then` branch failed; the leaf errors say why.
+  const lines = (errors ?? []).filter((error) => error.keyword !== 'if').map(describe);
+  return [...new Set(lines)].sort(compareStrings).map((line) => `${label}: ${line}`);
 }
