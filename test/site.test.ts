@@ -16,7 +16,7 @@ import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTE
 import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_INTERVAL_RULE, PASS_RATE_RULE, taskPassStats, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
 import { chartLegend, COST_CHART, costChart, esc, scaleLinear, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
-import { bound, briefExcerpt, costFigure, passByTask, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, SCRIPT, STYLE, tokenSourceCell } from '../src/site/render.ts';
+import { bound, briefExcerpt, checksText, costFigure, passByTask, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, SCRIPT, STYLE, tokenSourceCell } from '../src/site/render.ts';
 import { MAX_TIMELINE_BYTES, TIMELINE_FILE, TIMELINE_FORMAT, timelineProblem, type Timeline, type ToolEvent } from '../src/timeline.ts';
 import { parseViewerPath, replayLink } from '../src/site/viewer.ts';
 import { listTasks, loadTask } from '../src/task.ts';
@@ -130,6 +130,26 @@ describe('no-skills runs', () => {
     const data = JSON.parse(readFileSync(join(out, 'data.json'), 'utf8'));
     expect(data.leaderboard.map((r: { config: string; runs: number }) => [r.config, r.runs]).sort((a: [string, number], b: [string, number]) => a[0].localeCompare(b[0]))).toEqual([['fake-a, claude-code 1.0.0', 1], ['fake-a, claude-code 1.0.0, no skills', 1]]);
     expect(data.leaderboard.find((r: { config: string }) => r.config === 'fake-a, claude-code 1.0.0').config_id).toBe(configId(plain));
+  });
+
+  it('says the protocol on a no-skills row as on its with-skills peer, before "no skills"', () => {
+    const old = good(); old.run.protocol = 'ugas-benchmark/protocol@2';
+    const plain = good(); plain.run.protocol = 'ugas-benchmark/protocol@3';
+    const ablation = good(); ablation.run.protocol = 'ugas-benchmark/protocol@3'; ablation.run.skills_lock = 'none';
+    const data = siteData([old, plain, ablation].map((r, i) => summarise(`r${i}`, `r${i}`, r)), false);
+    expect(data.leaderboard.map((r) => r.config).sort()).toEqual(['fake-a, claude-code 1.0.0, protocol 2', 'fake-a, claude-code 1.0.0, protocol 3', 'fake-a, claude-code 1.0.0, protocol 3, no skills']);
+  });
+});
+
+describe('behaviour checks not run', () => {
+  it('reads "not run" when the behaviour stage never ran, and the count otherwise', () => {
+    expect(checksText({ passed: 0, total: 0 }, false)).toBe('not run');
+    expect(checksText({ passed: 2, total: 3 }, true)).toBe('2 / 3');
+    const r = good(); r.grade.stages.behaviour.status = 'not_run';
+    const s = summarise('r', 'r', r);
+    expect(s.behaviour_run).toBe(false);
+    expect(siteData([s], false).leaderboard[0].behaviour_run).toBe(false);
+    expect(summarise('g', 'g', good()).behaviour_run).toBe(true);
   });
 });
 
@@ -1020,7 +1040,7 @@ describe('memory per run', () => {
     const mine = reachable(s);
     for (const o of reachable(r)) if (typeof o === 'object') expect(mine.has(o)).toBe(false);
     for (const v of [s.task, s.config, ...s.flags, ...s.provenance.flatMap((p) => p ?? [])]) expect([...v].length).toBeLessThan(MAX_SUMMARY_TEXT + 200);
-    expect(Object.keys(s).sort()).toEqual(['brief_sha256', 'checks', 'config', 'config_id', 'config_words', 'contamination_state', 'cost_usd', 'flags', 'graded', 'outcome', 'provenance', 'rel', 'scenarios', 'slug', 'task', 'token_breakdown', 'tokens', 'tokens_source', 'wall_time_s']);
+    expect(Object.keys(s).sort()).toEqual(['behaviour_run', 'brief_sha256', 'checks', 'config', 'config_id', 'config_words', 'contamination_state', 'cost_usd', 'flags', 'graded', 'outcome', 'provenance', 'rel', 'scenarios', 'slug', 'task', 'token_breakdown', 'tokens', 'tokens_source', 'wall_time_s']);
     expect(summarise('b/x/1', 'x', { ...r, task: `${r.task}2` }).task).not.toBe(s.task);
   });
 

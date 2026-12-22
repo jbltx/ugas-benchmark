@@ -191,6 +191,8 @@ export interface RunSummary {
   contamination_state: ContaminationState;
   scenarios: number;
   checks: { passed: number; total: number };
+  /** False when the grader never reached the behaviour stage (`not_run`): the checks read `not run`, not `0 / 0`. */
+  behaviour_run: boolean;
   tokens: number | null;
   token_breakdown: TokenBreakdown;
   cost_usd: number | null;
@@ -203,7 +205,7 @@ export interface RunSummary {
 export function summarise(rel: string, slug: string, r: ResultRecord): RunSummary {
   return {
     rel, slug, task: capText(r.task), config: capText(configKey(r)), config_id: configId(r), config_words: configWords(r).map(capText), tokens_source: r.run.tokens_source === undefined || r.run.tokens_source === null ? null : capText(r.run.tokens_source), outcome: outcomeOf(r), graded: gradedOf(r), flags: flagsOf(r).map(capText), contamination_state: contaminationState(r.run),
-    scenarios: r.grade.scenarios.length, checks: behaviourChecks(r), tokens: totalTokens(r), token_breakdown: tokenBreakdown(r),
+    scenarios: r.grade.scenarios.length, checks: behaviourChecks(r), behaviour_run: r.grade.stages.behaviour.status !== 'not_run', tokens: totalTokens(r), token_breakdown: tokenBreakdown(r),
     cost_usd: r.run.cost_usd, wall_time_s: r.run.wall_time_s,
     brief_sha256: r.run.brief_sha256 ? capText(r.run.brief_sha256) : null,
     provenance: PROVENANCE.map(([, get]) => get(r)?.map(capText) ?? null),
@@ -332,8 +334,11 @@ export function fmtCap(n: number): string {
 export function configKey(r: ResultRecord): string {
   const d = r.run.driver;
   const driver = d === null ? 'no driver' : `${d.name} ${d.version ?? '(version unknown)'}`;
-  return `${r.run.model ?? '(no model)'}${r.run.effort === null ? '' : ` (effort ${r.run.effort})`}, ${driver}${r.run.max_cost_usd === null ? '' : `, cost cap ${fmtCap(r.run.max_cost_usd)}`}${r.run.skills_lock === NO_SKILLS ? ', no skills' : ''}`;
+  return `${r.run.model ?? '(no model)'}${r.run.effort === null ? '' : ` (effort ${r.run.effort})`}, ${driver}${r.run.max_cost_usd === null ? '' : `, cost cap ${fmtCap(r.run.max_cost_usd)}`}${r.run.skills_lock === NO_SKILLS ? NO_SKILLS_SUFFIX : ''}`;
 }
+
+/** The end of the label of a run made with no skills. */
+export const NO_SKILLS_SUFFIX = ', no skills';
 
 /** Each flag the run page shows, in a fixed order; empty when none applies. */
 export function flagsOf(r: ResultRecord): string[] {
@@ -434,6 +439,8 @@ export interface LeaderRow extends Counts {
   /** Tasks with at least one passed or failed run. */
   tasks_with_runs: number;
   behaviour_checks: { passed: number; total: number };
+  /** False when no run of the row reached the behaviour stage. */
+  behaviour_run: boolean;
   median_tokens: number | null;
   /** The median of each kind over the runs that recorded it; null when none did. */
   median_token_breakdown: TokenBreakdown;
@@ -463,7 +470,7 @@ export interface SiteData {
   matrix: MatrixCell[];
   provenance: ProvenanceField[];
   not_counted_rule: string;
-  runs: Array<{ slug: string; path: string; task: string; config: string; config_id: string; outcome: Outcome; graded: Graded; flags: string[]; scenarios: number; behaviour_checks: { passed: number; total: number }; tokens: number | null; token_breakdown: TokenBreakdown; cost_usd: number | null; wall_time_s: number | null }>;
+  runs: Array<{ slug: string; path: string; task: string; config: string; config_id: string; outcome: Outcome; graded: Graded; flags: string[]; scenarios: number; behaviour_checks: { passed: number; total: number }; behaviour_run: boolean; tokens: number | null; token_breakdown: TokenBreakdown; cost_usd: number | null; wall_time_s: number | null }>;
 }
 
 const byString = <T>(key: (t: T) => string) => (a: T, b: T) => compareStrings(key(a), key(b));
@@ -543,12 +550,15 @@ export function siteData(input: RunSummary[], preview: boolean): SiteData {
   const costOf = new Map([...byConfig].map(([id, rs]) => [id, medianCost(rs)]));
   const ids = [...byConfig.keys()].sort((a, b) => compareCost(costOf.get(a)!, costOf.get(b)!) || compareStrings(byConfig.get(a)![0].config, byConfig.get(b)![0].config) || compareStrings(a, b));
   // Configurations that share a label get, in words, each part of `config_words` that differs among them.
-  const byLabel = groupBy(ids, (id) => byConfig.get(id)![0].config);
+  // A no-skills row is compared with the rows of its label without `, no skills`, and keeps that part last.
+  const baseOf = (config: string): string => config.endsWith(NO_SKILLS_SUFFIX) ? config.slice(0, -NO_SKILLS_SUFFIX.length) : config;
+  const byLabel = groupBy(ids, (id) => baseOf(byConfig.get(id)![0].config));
   const worded = new Map(ids.map((id) => {
     const first = byConfig.get(id)![0];
-    const peers = byLabel.get(first.config)!;
+    const base = baseOf(first.config);
+    const peers = byLabel.get(base)!;
     const words = peers.length < 2 ? [] : first.config_words.filter((w, i) => new Set(peers.map((p) => byConfig.get(p)![0].config_words[i])).size > 1);
-    return [id, words.length === 0 ? first.config : `${first.config}, ${words.join(', ')}`];
+    return [id, words.length === 0 ? first.config : `${base}, ${words.join(', ')}${base === first.config ? '' : NO_SKILLS_SUFFIX}`];
   }));
   const label = distinctLabels(worded, (id) => `config ${id}`, 'config', (id) => id);
   const configs = ids.map((id) => label.get(id)!);
@@ -569,6 +579,7 @@ export function siteData(input: RunSummary[], preview: boolean): SiteData {
       config, config_id, ...c, runner_failure_graded: held, pass_rate: passRate(c),
       task_pass_rate: tp.rate, pass_interval: tp.interval, tasks_all_repeats_passed: tp.all_repeats, tasks_with_runs: tp.tasks,
       behaviour_checks: { passed: checks.reduce((n, x) => n + x.passed, 0), total: checks.reduce((n, x) => n + x.total, 0) },
+      behaviour_run: rs.some((r) => r.behaviour_run),
       median_tokens: median(nums((r) => r.tokens)),
       median_token_breakdown: Object.fromEntries(TOKEN_KINDS.map((k) => [k, median(nums((r) => r.token_breakdown[k]))])) as TokenBreakdown,
       median_cost_usd: costOf.get(config_id)!,
@@ -584,7 +595,7 @@ export function siteData(input: RunSummary[], preview: boolean): SiteData {
     format: 'ugas-benchmark/site@1', preview, pass_rate_rule: PASS_RATE_RULE, config_order_rule: CONFIG_ORDER_RULE, pass_interval_rule: PASS_INTERVAL_RULE, not_counted_rule: NOT_COUNTED_RULE, token_total_rule: TOKEN_TOTAL_RULE, leaderboard, tasks, configs, matrix, provenance: provenance(runs),
     runs: [...runs].sort(byString((r) => r.slug)).map((r) => ({
       slug: r.slug, path: r.rel, task: r.task, config: label.get(r.config_id)!, config_id: r.config_id, outcome: r.outcome, graded: r.graded, flags: r.flags, scenarios: r.scenarios,
-      behaviour_checks: r.checks, tokens: r.tokens, token_breakdown: r.token_breakdown, cost_usd: r.cost_usd, wall_time_s: r.wall_time_s,
+      behaviour_checks: r.checks, behaviour_run: r.behaviour_run, tokens: r.tokens, token_breakdown: r.token_breakdown, cost_usd: r.cost_usd, wall_time_s: r.wall_time_s,
     })),
   };
 }
