@@ -3,9 +3,9 @@
 // A run whose record names a driver that does not derive a timeline (codex) is skipped, as the runner
 // skips it. Records are read for that alone and never changed. Exit status: 0 when every run named was handled (written, kept or
 // without a transcript), 2 on a usage error, 1 when a timeline could not be derived or written.
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { TIMELINE_FILE } from '../timeline.ts';
+import { readRegular, TIMELINE_FILE } from '../timeline.ts';
 import { TRANSCRIPT } from './claude-code.ts';
 import { CODEX_DERIVES_TIMELINE } from './codex.ts';
 import { isRunNumber, RECORD_FILE } from './layout.ts';
@@ -35,10 +35,17 @@ function runsUnder(root: string): string[] {
 /** Each driver's `derivesTimeline`, by the name its records carry; a driver not named here derives one. */
 const DERIVES_TIMELINE: Readonly<Record<string, boolean>> = { codex: CODEX_DERIVES_TIMELINE };
 
-/** The driver named by the run's record, or null when there is no readable record or it names none. */
+/** The most bytes read from a record, as the site build allows. */
+const MAX_RECORD_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The driver named by the run's record, or null when there is no readable record or it names none.
+ * A record that is a link, a FIFO or other special file, or too large, is not read: the driver is then
+ * unknown and the run is handled as before records were consulted.
+ */
 function recordDriver(dir: string): string | null {
   try {
-    const name = (JSON.parse(readFileSync(join(dir, RECORD_FILE), 'utf8')) as { run?: { driver?: { name?: unknown } | null } }).run?.driver?.name;
+    const name = (JSON.parse(readRegular(join(dir, RECORD_FILE), MAX_RECORD_BYTES).toString('utf8')) as { run?: { driver?: { name?: unknown } | null } }).run?.driver?.name;
     return typeof name === 'string' ? name : null;
   } catch { return null; }
 }

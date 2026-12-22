@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -7,7 +7,7 @@ import { TIMELINE_FILE } from '../../src/timeline.ts';
 import { tmp } from './helpers.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const timeline = (...args: string[]) => spawnSync(process.execPath, ['src/runner/timeline-cli.ts', ...args], { cwd: root, encoding: 'utf8' });
+const timeline = (...args: string[]) => spawnSync(process.execPath, ['src/runner/timeline-cli.ts', ...args], { cwd: root, encoding: 'utf8', timeout: 20_000 });
 
 const at = (ms: number) => new Date(Date.UTC(2030, 0, 1, 0, 0, 0, ms)).toISOString();
 const transcript = [
@@ -43,5 +43,17 @@ describe('bench:timeline', () => {
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain('derives no timeline, skipped');
     expect(existsSync(join(codex, TIMELINE_FILE))).toBe(false);
+  }, 30_000);
+
+  it('does not block on a FIFO in place of record.json: the driver is unknown and the timeline is written', () => {
+    const dir = run(tmp(), 1, 'codex');
+    rmSync(join(dir, 'record.json'));
+    execFileSync('mkfifo', [join(dir, 'record.json')]);
+    const started = Date.now();
+    const r = timeline(dir);
+    expect(r.error, 'the command blocked on the FIFO and was killed').toBeUndefined();
+    expect(r.status, r.stderr).toBe(0);
+    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(existsSync(join(dir, TIMELINE_FILE))).toBe(true);
   }, 30_000);
 });
