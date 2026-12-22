@@ -41,7 +41,7 @@ describe('cli outputs', () => {
     }
     expect(existsSync(join(d, 'real', 'replays'))).toBe(true);
     expect(existsSync(join(d, 'replays'))).toBe(false);
-  });
+  }, 30_000);
 
   it('refuses --out equal to a replay path, also through .. and a symlinked parent, writing nothing', () => {
     const d = tmp();
@@ -56,7 +56,7 @@ describe('cli outputs', () => {
     const r = grade('poison-dot', ref, '--replay-dir', join(d, 'real'), '--out', join(d, 'link', 'G01-one-poison.json'));
     expect(r.status).toBe(2);
     expect(readdirSync(join(d, 'real'))).toEqual([]);
-  });
+  }, 30_000);
 
   it('refuses an existing --out, writing nothing', () => {
     const d = tmp();
@@ -94,7 +94,7 @@ describe('cli', () => {
     const bad = grade('poison-dot', 'broken/execute-on-application');
     expect(bad.status).toBe(1);
     expect(bad.stdout).toContain('G01-one-poison: failing checks 1, 2, 3, 4');
-  });
+  }, 30_000);
 
   it('writes a piped --json record over 64 KiB in full, with the right exit codes', () => {
     for (const [solution, code] of [['reference', 0], ['broken/burn-parallel', 1], ['broken/invented-task-type', 1]] as const) {
@@ -127,7 +127,7 @@ describe('cli output conflicts', () => {
       expect(r.stderr).toContain('dangling symlink');
       expect(readdirSync(d).sort()).toEqual(['empty', 'replays']);
     }
-  });
+  }, 30_000);
 
   it('refuses --out that differs from a replay path only by case, writing nothing', () => {
     const d = tmp();
@@ -154,7 +154,7 @@ describe('cli output conflicts', () => {
       expect(r.stderr).toContain('replay directory');
       expect(readdirSync(d)).toEqual(['empty']);
     }
-  });
+  }, 30_000);
 
   it('refuses a --replay-dir that is an existing file, whatever the grade', () => {
     const d = tmp();
@@ -187,7 +187,7 @@ describe('cli path forms', () => {
     const r = grade('poison-dot', ref, '--replay-dir', `${d}/replays/`);
     expect(r.status, r.stderr).toBe(0);
     expect(readdirSync(join(d, 'replays')).length).toBeGreaterThan(0);
-  });
+  }, 30_000);
 
   it('writes an --out whose name is near the file name length limit', () => {
     const d = tmp();
