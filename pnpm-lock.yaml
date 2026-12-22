@@ -13,11 +13,11 @@ catalogs:
       specifier: 24.4.0
       version: 24.4.0
     '@ugas/runtime':
-      specifier: 0.10.0
-      version: 0.10.0
+      specifier: 0.11.0
+      version: 0.11.0
     '@ugas/spec':
-      specifier: 1.0.0-draft.31
-      version: 1.0.0-draft.31
+      specifier: 1.0.0-draft.32
+      version: 1.0.0-draft.32
     ajv:
       specifier: 8.20.0
       version: 8.20.0
@@ -37,10 +37,10 @@ importers:
     dependencies:
       '@ugas/runtime':
         specifier: 'catalog:'
-        version: 0.10.0
+        version: 0.11.0
       '@ugas/spec':
         specifier: 'catalog:'
-        version: 1.0.0-draft.31
+        version: 1.0.0-draft.32
       ajv:
         specifier: 'catalog:'
         version: 8.20.0
@@ -401,14 +401,15 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@ugas/runtime@0.10.0':
-    resolution: {integrity: sha512-bvCG9jOZBTXrfp1GI0B+tdQUnxBByNYR/uSntIbcHn2+wLXsyRx7myo4XUg2ipRBycbDWtmMpAjDSTifJXFaUw==}
+  '@ugas/runtime@0.11.0':
+    resolution: {integrity: sha512-uLqZ3/Th0zFDunYYvfcwNziE3+yIeBLZz6qMZID+3bVbI0n65iBhYK/KPVnWXmgdpiXMBLAdpSCotgsYdkT14w==}
     engines: {node: '>=24'}
     hasBin: true
 
-  '@ugas/spec@1.0.0-draft.31':
-    resolution: {integrity: sha512-lVMFF1nFLIVP/0/RxZZNnjiXknoqhWw2dXCW/NQvR7bV2jE/PvMjzuQgO1fyaBT7AxNCK+9bs0hY/6CbcqE7yg==}
+  '@ugas/spec@1.0.0-draft.32':
+    resolution: {integrity: sha512-Q+LS3PSwki5SZMLz6c18qdeKuLVSwUGWSGThX2/t6Y0Vg08EZ5kuHENjCXF0ylPQekYImkC902Zl4AHUNTtx8Q==}
     engines: {node: '>=20.10'}
+    hasBin: true
 
   '@vitest/mocker@5.1.2':
     resolution: {integrity: sha512-UGc97wUIy0Ji2+9GxzHEJiOhiwkaukgE7VYcUNnjpX3sWnwQ8XogmNXX4WyOukxYgKb8Nh2XFa7KId0ZjpmVhQ==}
@@ -1304,13 +1305,15 @@ snapshots:
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
 
-  '@ugas/runtime@0.10.0':
+  '@ugas/runtime@0.11.0':
     dependencies:
-      '@ugas/spec': 1.0.0-draft.31
+      '@ugas/spec': 1.0.0-draft.32
       ajv: 8.20.0
       yaml: 2.9.1
 
-  '@ugas/spec@1.0.0-draft.31': {}
+  '@ugas/spec@1.0.0-draft.32':
+    dependencies:
+      yaml: 2.9.1
 
   '@vitest/mocker@5.1.2(vite@8.4.4(@types/node@24.4.0)(yaml@2.9.1))':
     dependencies:
