@@ -379,6 +379,7 @@ export function gateReasons(r: ResultRecord): string[] {
   const s = r.run.sandbox;
   if (r.run.driver === null) out.push('no agent driver');
   else if (r.run.driver.name === 'fake') out.push('fake driver');
+  if (r.run.calibration === true) out.push('calibration run');
   if (s === null) out.push('no sandbox record');
   else {
     if (s.unsandboxed) out.push('unsandboxed');

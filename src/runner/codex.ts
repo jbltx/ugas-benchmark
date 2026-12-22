@@ -32,6 +32,8 @@ import type { ChildProcess } from 'node:child_process';
 export const CODEX_CALIBRATED = false;
 export const CALIBRATION_FLAG = '--calibration-run';
 export const CODEX_TRANSCRIPT = 'transcript.jsonl';
+/** Whether the runner derives a timeline from a codex transcript: see `CodexDriver.derivesTimeline`. */
+export const CODEX_DERIVES_TIMELINE = false;
 /** Where a calibration run keeps Codex's own session (rollout) files, in its run directory. */
 export const SESSIONS_DIR = 'codex-sessions';
 
@@ -371,7 +373,7 @@ export class CodexDriver implements AgentDriver {
   readonly folders = CODEX_FOLDERS;
   readonly usesPrivateDir = true;
   /** The timeline reader knows only Claude Code's messages: a codex transcript would give an empty, misleading timeline. */
-  readonly derivesTimeline = false;
+  readonly derivesTimeline = CODEX_DERIVES_TIMELINE;
   readonly python: PythonEnvInfo | null;
   readonly sandboxSetup: SandboxSetup | null;
   readonly sandbox: SandboxRecord | null;
