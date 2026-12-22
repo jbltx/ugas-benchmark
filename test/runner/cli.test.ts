@@ -140,6 +140,38 @@ describe('bench cli', () => {
     expect(readdirSync(out).sort()).toEqual(['side-a', 'side-b']);
   }, 60_000);
 
+  it('refuses --no-skills with --skills-dir or --unlocked-skills, and a claude-code run with neither, starting and writing nothing', () => {
+    const out = tmp();
+    const base = ['run', '--driver', 'claude-code', '--max-cost-usd', '1', '--model', 'm', '--protect', tmp(), '--task', 'fireball', '--runs-dir', tmp(), '--out', out, '--dry-run'];
+    const cases: Array<[string[], string]> = [
+      [[...base, '--no-skills', '--skills-dir', fakeSkills()], '--no-skills cannot be combined with --skills-dir'],
+      [[...base, '--no-skills', '--unlocked-skills'], '--no-skills cannot be combined with --unlocked-skills'],
+      [base, '--driver claude-code needs --skills-dir, or --no-skills'],
+      [['preflight', '--no-skills', '--skills-dir', fakeSkills()], '--no-skills cannot be combined with --skills-dir'],
+    ];
+    for (const [args, message] of cases) {
+      const r = bench(args);
+      expect(r.status, args.join(' ')).toBe(2);
+      expect(r.stderr).toContain(message);
+    }
+    expect(readdirSync(out)).toEqual([]);
+  }, 30_000);
+
+  it('accepts --no-skills on a claude-code dry run, and records the no-skills marker on a fake batch', () => {
+    const dry = bench(['run', '--driver', 'claude-code', '--max-cost-usd', '1', '--model', 'm', '--protect', tmp(), '--task', 'fireball', '--no-skills', '--dry-run']);
+    expect(dry.status, dry.stderr).toBe(0);
+    expect(dry.stdout).toContain('skills: none (--no-skills)');
+    expect(dry.stdout).toContain('dry run: nothing started');
+    const out = tmp();
+    const r = bench(['run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--no-skills', '--run-id', 'ablation', '--runs-dir', tmp(), '--out', out]);
+    expect(r.status, r.stderr).toBe(0);
+    const record = JSON.parse(readFileSync(join(out, 'ablation', 'fireball', '1', 'record.json'), 'utf8'));
+    expect(validateResult(record), JSON.stringify(validateResult.errors)).toBe(true);
+    expect(record.run.skills_lock).toBe('none');
+    expect(record.run.skills).toEqual([]);
+    expect(record.run.protocol).toBe('ugas-benchmark/protocol@2');
+  }, 30_000);
+
   it('exits 1 when the runner fails, such as a work directory that already exists', () => {
     const runs = tmp();
     const args = () => ['run', '--driver', 'fake', '--solution', 'reference', '--task', 'fireball', '--run-id', 'same', '--runs-dir', runs, '--out', tmp()];
@@ -383,6 +415,14 @@ describe('preflight', () => {
     expect(other.find((i) => i.name === 'skills match lock')).toMatchObject({ ok: false, detail: expect.stringContaining('ugas-author: not in the lock') });
     expect(items[0]!.detail).toBe('2.0.0 (Claude Code)');
     expect(items.find((i) => i.name === 'spec latest')!.detail).toBe('latest v1.0.0-draft.29 equals pinned v1.0.0-draft.29');
+  });
+
+  it('skips the skills checks with --no-skills and still says whether it is ready', async () => {
+    const claude = stubExecutable("console.log(process.argv.includes('--help') ? '  --max-budget-usd <amount>  Maximum dollar amount' : '2.0.0 (Claude Code)');");
+    const python = stubExecutable("console.log('Python 3.12.0');");
+    const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: claude, python, noSkills: true, fetchImpl: okFetch, builtinsFile: builtinsFile('2.0.0') });
+    expect(items.find((i) => i.name === 'skills dir')).toEqual({ name: 'skills dir', ok: true, detail: '--no-skills, skipped' });
+    expect(items.find((i) => i.name === 'skills match lock')).toBeUndefined();
   });
 
   it('passes the driver built-ins item only for a version with an exact entry, and fails a skill name collision', async () => {

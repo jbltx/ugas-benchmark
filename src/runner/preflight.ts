@@ -46,7 +46,7 @@ const stopped = (name: string, reason: string): PreflightItem => ({ name, ok: fa
  * environment passed, must be the environment's own, and is started by its path. `python` overrides
  * the interpreter and `checkEnv` the lock check (tests).
  */
-export async function preflight(options: { claudeBin?: string; python?: string; pythonEnv?: string; checkEnv?: () => EnvCheck; skillsDir?: string | null; skillsLock?: string; builtinsFile?: string; runsDir?: string; fetchImpl?: typeof fetch; protect?: string[]; platform?: NodeJS.Platform; network?: NetworkMode } = {}): Promise<PreflightItem[]> {
+export async function preflight(options: { claudeBin?: string; python?: string; pythonEnv?: string; checkEnv?: () => EnvCheck; skillsDir?: string | null; noSkills?: boolean; skillsLock?: string; builtinsFile?: string; runsDir?: string; fetchImpl?: typeof fetch; protect?: string[]; platform?: NodeJS.Platform; network?: NetworkMode } = {}): Promise<PreflightItem[]> {
   const items: PreflightItem[] = [];
   const envDir = options.pythonEnv ?? pythonEnvDir();
 
@@ -180,7 +180,7 @@ export async function preflight(options: { claudeBin?: string; python?: string; 
       items.push({ name: 'skills match lock', ok: false, detail: `cannot read the skills lock: ${(e as Error).message}` });
     }
   } else {
-    items.push({ name: 'skills dir', ok: true, detail: 'not given, skipped' });
+    items.push({ name: 'skills dir', ok: true, detail: options.noSkills ? '--no-skills, skipped' : 'not given, skipped' });
   }
   if (options.runsDir) {
     const found = ancestorContext(options.runsDir);

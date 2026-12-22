@@ -66,6 +66,13 @@ export interface SkillsSource { repository: string; tag: string; commit: string;
  * `run.skills_lock`: the lock's source, the sha256 of `skills/skills.lock.json` (LF-normalised), whether
  * the installed skills matched it, and whether the run was started with `--unlocked-skills`. No path.
  */
+/** `run.skills_lock` of a run started with `--no-skills`: no skill was installed, on purpose. */
+export const NO_SKILLS = 'none';
+
+/** The run's skills lock record, or null for a `--no-skills` run or a run without one. */
+export const lockOf = (r: { run: { skills_lock: SkillsLockRecord | typeof NO_SKILLS | null } }): SkillsLockRecord | null =>
+  r.run.skills_lock === NO_SKILLS ? null : r.run.skills_lock;
+
 export interface SkillsLockRecord { source: SkillsSource; lock_sha256: string; matches: boolean; unlocked: boolean }
 
 /** The agent's Python: interpreter version, installed locked packages (normalised name to version) and the lock file's sha256. No path. */
@@ -201,8 +208,8 @@ export interface RunInfo {
   archive: { status: 'complete' | 'failed'; files: number | null; bytes: number | null; snapshot: string | null } | null;
   /** The Python environment the agent ran with; null when the driver gives none (the fake driver, `pnpm grade`). */
   python: PythonRecord | null;
-  /** The skills lock the installed skills were compared with; null when no skills were installed. */
-  skills_lock: SkillsLockRecord | null;
+  /** The skills lock the installed skills were compared with; null when no skills were installed; `NO_SKILLS` for a `--no-skills` run. */
+  skills_lock: SkillsLockRecord | typeof NO_SKILLS | null;
   /** The sandbox the agent ran in; null when the driver gives none (the fake driver, `pnpm grade`). */
   sandbox: SandboxRecord | null;
   context: { requested: Record<string, unknown>; env: string[]; installed_skills: string[]; loaded: Record<string, unknown> | null; unexpected: string[]; driver_builtins?: { file_sha256: string; skills: string[]; plugins: string[] } | null } | null;
