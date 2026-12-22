@@ -1,4 +1,5 @@
 import type { NetworkContact, PythonInfo, RunExit, SandboxRecord, TokenUsage, TokensByModel, TokensSource } from '../result.ts';
+import type { AgentFolders } from './folders.ts';
 import type { CoverableAccess } from './leak.ts';
 import type { RunRoots } from './roots.ts';
 import type { SandboxSetup } from './sandbox.ts';
@@ -85,6 +86,8 @@ export interface AgentDriver {
   readonly sandbox?: SandboxRecord | null;
   /** The sandbox's resolved roots, which the runner folds into each run's `RunRoots`; absent or null when unsandboxed. */
   readonly sandboxSetup?: SandboxSetup | null;
+  /** Where the agent finds its configuration and skills in the work directory; absent means Claude Code's (`driverFolders`). */
+  readonly folders?: AgentFolders;
   version(): Promise<string>;
   run(request: AgentRunRequest): Promise<AgentRunInfo>;
 }

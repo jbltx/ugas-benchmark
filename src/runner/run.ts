@@ -15,6 +15,7 @@ import { copyOutput } from './output.ts';
 import { writeAtomic } from './files.ts';
 import { ARCHIVE_DIR, RECORD_FILE, SNAPSHOT_PREFIX } from './layout.ts';
 import { hashTree, installSkills } from './skills.ts';
+import { driverFolders } from './folders.ts';
 import { compareSkills, lockRecord, type LoadedSkillsLock } from './skills-lock.ts';
 import { anchorWorkdir, isTooMany, packRefusals, removeAnchored, takeSnapshot, type Snapshot } from './snapshot.ts';
 import type { AgentDriver, AgentRunInfo } from './types.ts';
@@ -166,16 +167,17 @@ function failedInfo(wall: number, error: string | null = null): AgentRunInfo {
  */
 export async function runOne(input: RunOneInput): Promise<ResultRecord> {
   const { task, driver } = input;
+  const folders = driverFolders(driver);
   reserveRunDir(input.runDir);
   const workdir = prepareWorkdir(input.workdir);
   // A repair task's seed pack, before anything else is put in the work directory or anchored.
   seedWorkdir(task, workdir);
   const anchor = anchorWorkdir(workdir);
-  const skills = input.skillsDir ? installSkills(input.skillsDir, workdir) : [];
+  const skills = input.skillsDir ? installSkills(input.skillsDir, workdir, folders.skillsDir) : [];
   // Compared on the hashes of the installed copy, so the record says what the agent got.
   const lockDiff = input.skillsDir && input.skillsLock ? compareSkills(skills, input.skillsLock.loaded.lock) : null;
-  // The skill scripts are trusted only if they are exactly what was installed: hash all of `.claude` now and after.
-  const installed = hashTree(join(workdir, '.claude'));
+  // The skill scripts are trusted only if they are exactly what was installed: hash the whole configuration folder now and after.
+  const installed = hashTree(join(workdir, folders.configDir));
   const startedAt = new Date().toISOString();
   const notes: string[] = [];
   // Every input check comes before the driver: a failed one means the agent never starts.
@@ -189,7 +191,7 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
   let privateAnchor: ReturnType<typeof anchorWorkdir> | null = null;
   if (driver.usesPrivateDir && !refused) privateAnchor = anchorWorkdir(makePrivateDir());
   // The run's one roots value: the sandbox's parameters and the leak check below both take it.
-  const roots = runRoots({ work: workdir, private: privateAnchor?.path ?? null, setup: driver.sandboxSetup ?? null, protectedRoots: [REPO_ROOT, ...(input.protectedRoots ?? [])] });
+  const roots = runRoots({ work: workdir, private: privateAnchor?.path ?? null, setup: driver.sandboxSetup ?? null, protectedRoots: [REPO_ROOT, ...(input.protectedRoots ?? [])], configDir: folders.configDir });
   // Each hidden root's identity, before the agent starts: one it moves or replaces is recorded below.
   const hiddenAnchors = anchorHiddenRoots(roots);
   let version: string | null = null;
@@ -229,7 +231,7 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
   if (!unsandboxed) notes.push(...movedHidden);
 
   // From here on the work directory is read once, into a snapshot only the runner writes to.
-  // Grading, schema versions, the `.claude` hash and the archive read the snapshot.
+  // Grading, schema versions, the configuration folder's hash and the archive read the snapshot.
   const unverified = [...info.unverifiedAccess, ...checked.problems, ...(unsandboxed ? [] : movedHidden)];
   // The fixed kind of each `unverified` entry, pushed with it: never read back from the entry's text.
   const unverifiedKinds = [
@@ -250,7 +252,7 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
   const staging = stagingDir.path;
   let early: Awaited<ReturnType<typeof checkpoint>> = null;
   try {
-    const snap: Snapshot | null = step('snapshot', () => takeSnapshot(anchor, staging), null);
+    const snap: Snapshot | null = step('snapshot', () => takeSnapshot(anchor, staging, { configDir: folders.configDir }), null);
     // The boundary of an interrupted run: a signal seen here came while the agent ran, during the Python
     // recheck or during the snapshot, so the files graded may not be what the agent left on its own.
     early = await checkpoint();
@@ -280,8 +282,8 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
       record = step('grading', () => gradeSolution({ task, solutionRoot, solution: input.solution, player: input.player }), runnerFailed(task, input.solution, 'grader error'));
       const refused = countedRefusals(packRefusals(snap, task.task.pack), task.task.pack);
       if (refused.length > 0) record.grade = refusedGrade(refused, solutionRoot, task.task.pack);
-      const after = snap.claudeIncomplete ? null : step('.claude hash', () => hashTree(join(snap.root, '.claude')), null);
-      if (after !== installed) { const why = after === null ? '.claude could not be read whole after the run' : '.claude changed during the run'; miss(why, why); }
+      const after = snap.claudeIncomplete ? null : step(`${folders.configDir} hash`, () => hashTree(join(snap.root, folders.configDir)), null);
+      if (after !== installed) { const why = after === null ? `${folders.configDir} could not be read whole after the run` : `${folders.configDir} changed during the run`; miss(why, why); }
       versions = schemaVersions(solutionRoot, notes);
       const copy = copyOutput(solutionRoot, join(input.runDir, ARCHIVE_DIR));
       notes.push(...copy.notes, ...copy.failed);

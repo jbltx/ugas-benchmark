@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { CLAUDE_CODE_FOLDERS } from './folders.ts';
 import { closeSync, constants, copyFileSync, fstatSync, lstatSync, openSync, readSync, mkdirSync, readdirSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SkillInfo } from '../result.ts';
@@ -106,16 +107,16 @@ export function hashSkill(dir: string): string {
 }
 
 /**
- * Copy every skill to `<workdir>/.claude/skills/<name>/`, leaving out tests, evals, caches and dot
+ * Copy every skill to `<workdir>/<into>/<name>/` (`into`: the driver's `skillsDir`), leaving out tests, evals, caches and dot
  * files. Exact or refused: the source is validated first, and the installed tree is checked after
  * the copy to hold the same file list and hash as the source, and its `SKILL.md`.
  */
-export function installSkills(skillsDir: string, workdir: string): SkillInfo[] {
+export function installSkills(skillsDir: string, workdir: string, into: string = CLAUDE_CODE_FOLDERS.skillsDir): SkillInfo[] {
   const names = listSkills(skillsDir);
   if (names.length === 0) throw new SkillError(`${skillsDir}: holds no skill folder with a SKILL.md`);
   return names.map((name) => {
     const src = join(skillsDir, name);
-    const dest = join(workdir, '.claude', 'skills', name);
+    const dest = join(workdir, into, name);
     const list = files(src);
     for (const rel of list) {
       mkdirSync(join(dest, rel, '..'), { recursive: true });
@@ -131,7 +132,7 @@ export function installSkills(skillsDir: string, workdir: string): SkillInfo[] {
 /**
  * sha256 over everything under `dir`, nothing left out: dot files, tests, caches, empty folders,
  * and symlinks by their target. `absent` when `dir` does not exist. Used to prove the installed
- * `.claude` directory is unchanged after a run; after the run it hashes the runner's snapshot
+ * configuration directory (`.claude` for Claude Code) is unchanged after a run; after the run it hashes the runner's snapshot
  * (see `snapshot.ts`), never the work directory.
  */
 export function hashTree(dir: string): string {
