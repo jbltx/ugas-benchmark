@@ -105,7 +105,7 @@ export interface NetworkContact { host: string; port: number | null; verdict: 'a
 export interface NetworkRecord { mode: 'proxied' | 'open'; allow_list_sha256: string | null; contacted: NetworkContact[] | null }
 
 /** Where `run.tokens` came from: the sum over models of the result's `modelUsage`, or its `usage`. */
-export type TokensSource = 'modelUsage' | 'usage';
+export type TokensSource = 'modelUsage' | 'usage' | 'turn.completed';
 /** Per-model token counts when more than one model ran: at most 16, sorted by model id, the rest counted in `more`. */
 export interface TokensByModel { models: Array<{ model: string; input: number; output: number; cache_read: number; cache_write: number }>; more: number }
 /**
@@ -176,6 +176,8 @@ export interface RunInfo {
   verdict_inputs?: VerdictInputs;
   /** A repair run: the parent task and the broken variant the agent started from. Absent for an authoring run and in older records. */
   repair?: { of: string; broken: string };
+  /** True for a run started with `--calibration-run`: a study of an uncalibrated driver, not a result to publish. Absent otherwise and in older records. */
+  calibration?: true;
   /** See `TokensSource`; null when no tokens were reported. Absent in older records. */
   tokens_source?: TokensSource | null;
   /** See `TokensByModel`; null with one model or none. Absent in older records. */

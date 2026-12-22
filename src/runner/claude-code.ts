@@ -35,7 +35,7 @@ import { isInside, realish } from './workdir.ts';
 import { ambiguousDotDot } from './user-paths.ts';
 import type { SandboxRecord, TokenUsage, TokensByModel, TokensSource } from '../result.ts';
 import { runRoots } from './roots.ts';
-import { CLAUDE_CODE_FOLDERS } from './folders.ts';
+import { CLAUDE_CODE_FOLDERS, type AgentFolders } from './folders.ts';
 import { WRITES_OUTSIDE, WRITES_UNDER_CLAUDE, sandboxProven, type CoverableAccess } from './leak.ts';
 import { sandboxCommand, type SandboxSetup } from './sandbox.ts';
 import { startProxy, type ProxyOptions, type RunProxy } from './proxy.ts';
@@ -169,6 +169,15 @@ export function privateDirVars(privateDir: string): Record<string, string> {
 /** Variables the runner sets. No bytecode caches: a `__pycache__` written into the installed skills would change their hash. */
 export const ENV_SET: Readonly<Record<string, string>> = { PYTHONDONTWRITEBYTECODE: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
 
+/** The variables one driver's agent gets: passed through when set, set by the runner, and those of its private directory. */
+export interface AgentVars {
+  readonly pass: readonly string[];
+  readonly set: Readonly<Record<string, string>>;
+  readonly privateDir: (privateDir: string) => Record<string, string>;
+}
+
+export const CLAUDE_CODE_VARS: AgentVars = { pass: ENV_PASS, set: ENV_SET, privateDir: privateDirVars };
+
 /**
  * The proxied network mode: every proxy variable Claude Code, Node, Python's urllib and curl read, in both
  * cases (curl reads only lower-case `http_proxy`; urllib prefers lower case), points at the run's proxy by
@@ -191,11 +200,11 @@ export function proxyVars(url: string): Record<string, string> {
  * itself; with one (only once that environment passed its check) its `bin` comes first on PATH,
  * `VIRTUAL_ENV` names it and the user site is off.
  */
-export function agentEnv(from: NodeJS.ProcessEnv, pythonEnvDir: string | null = null, forbidden: string[] = [], privateDir: string | null = null, proxyUrl: string | null = null, keepPath: string[] = []): { env: Record<string, string>; names: string[] } {
+export function agentEnv(from: NodeJS.ProcessEnv, pythonEnvDir: string | null = null, forbidden: string[] = [], privateDir: string | null = null, proxyUrl: string | null = null, keepPath: string[] = [], vars: AgentVars = CLAUDE_CODE_VARS): { env: Record<string, string>; names: string[] } {
   const env: Record<string, string> = {};
-  for (const k of ENV_PASS) if (typeof from[k] === 'string') env[k] = from[k];
-  Object.assign(env, ENV_SET);
-  if (privateDir !== null) Object.assign(env, privateDirVars(privateDir));
+  for (const k of vars.pass) if (typeof from[k] === 'string') env[k] = from[k];
+  Object.assign(env, vars.set);
+  if (privateDir !== null) Object.assign(env, vars.privateDir(privateDir));
   if (typeof from.PATH === 'string') env.PATH = runnerPath(from.PATH, forbidden);
   // An agent run (one with a private directory) gets no host PATH entry under the host home (user wrappers
   // and tools) except `keepPath`: the agent binary's and node's directories.
@@ -330,18 +339,18 @@ function expandHomeOf(p: string, home: string): string {
  * The paths a shell command reaches, and whether that list is complete. A command is checkable
  * only when the whole string is exactly `python3 <script> <args...>`, words separated by single
  * spaces, every word a plain path word or option (see `PATH_WORD`, `OPTION`), the script inside the installed skills
- * (`<workdir>/.claude/skills/`), and no argument pointing into `<workdir>/.claude`. Each argument
+ * (`<workdir>/.claude/skills/`, or the driver's `folders.skillsDir`), and no argument pointing into its config folder. Each argument
  * (and each `--name=value` value) is then a path to check. Anything else is not checkable: its
  * paths are a best-effort guess, kept so a visible leak is still reported.
  */
-export function commandAccess(command: string, workdir: string | null, home: string = homedir()): { paths: string[]; verifiable: boolean } {
+export function commandAccess(command: string, workdir: string | null, home: string = homedir(), folders: AgentFolders = CLAUDE_CODE_FOLDERS): { paths: string[]; verifiable: boolean } {
   const unknown = { paths: mentionedPaths(command, home), verifiable: false };
   if (workdir === null) return unknown;
   const words = command.split(' ');
   const [cmd, script, ...args] = words;
   if (cmd !== 'python3' || !script || script.startsWith('-') || !PATH_WORD.test(script)) return unknown;
-  const claudeDir = join(workdir, CLAUDE_CODE_FOLDERS.configDir);
-  if (!strictlyContains(join(workdir, CLAUDE_CODE_FOLDERS.skillsDir), resolve(workdir, script))) return unknown;
+  const claudeDir = join(workdir, folders.configDir);
+  if (!strictlyContains(join(workdir, folders.skillsDir), resolve(workdir, script))) return unknown;
   const paths = [script];
   for (const arg of args) {
     if (arg.startsWith('-')) {
