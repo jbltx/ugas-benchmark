@@ -8,6 +8,7 @@ import { contains } from '../paths.ts';
 import { verifyAnchor, type WorkdirAnchor } from './snapshot.ts';
 import { realish, REPO_ROOT } from './workdir.ts';
 import type { SandboxSetup } from './sandbox.ts';
+import { CLAUDE_CODE_FOLDERS } from './folders.ts';
 
 /** What a read root is: the agent binary's directory, the Python environment, its base interpreter, a library of it. */
 export type ReadKind = 'claude' | 'env' | 'base' | 'extra';
@@ -41,6 +42,8 @@ export interface RunRoots {
   read: Array<Root<ReadKind>>;
   /** Denied by name. */
   hidden: Array<Root<HiddenKind>>;
+  /** The agent's configuration folder's name in the work directory (the driver's `configDir`), kept read only; absent means Claude Code's. */
+  configDir?: string;
 }
 
 /**
@@ -55,11 +58,11 @@ export function ownRoots(r: RunRoots): string[] {
 }
 
 /**
- * The work directory's `.claude` as captured, which the profile keeps read only (`WORK_CLAUDE`): the installed
- * skills. Derived from the captured work directory alone, never resolved again. Null without a work directory.
+ * The work directory's configuration folder (`configDir`) as captured, which the profile keeps read only (`WORK_CLAUDE`):
+ * the installed skills. Derived from the captured work directory alone, never resolved again. Null without a work directory.
  */
-export function workClaude(r: RunRoots): string | null {
-  return r.work === null ? null : join(r.work, '.claude');
+export function workConfig(r: RunRoots): string | null {
+  return r.work === null ? null : join(r.work, r.configDir ?? CLAUDE_CODE_FOLDERS.configDir);
 }
 
 /** The run's directories `checkOwnRoots` found replaced or removed: neither the run's own nor evidence by themselves. */
@@ -72,7 +75,7 @@ export function untrustedRoots(r: RunRoots): string[] {
  * `protectedRoots`: what the batch protects (runs and results directories, `--protect` roots, earlier work
  * directories); this checkout is always added. A path already named by the setup keeps the setup's kind.
  */
-export function runRoots(o: { work: string | null; private: string | null; setup: Pick<SandboxSetup, 'claudeBin' | 'envDir' | 'pythonBase' | 'pythonExtra' | 'hidden'> | null; protectedRoots?: string[] }): RunRoots {
+export function runRoots(o: { work: string | null; private: string | null; setup: Pick<SandboxSetup, 'claudeBin' | 'envDir' | 'pythonBase' | 'pythonExtra' | 'hidden'> | null; protectedRoots?: string[]; configDir?: string }): RunRoots {
   const s = o.setup;
   const read: Array<Root<ReadKind>> = s === null ? [] : [
     { kind: 'claude', path: dirname(s.claudeBin) }, { kind: 'env', path: s.envDir }, { kind: 'base', path: s.pythonBase },
@@ -86,7 +89,7 @@ export function runRoots(o: { work: string | null; private: string | null; setup
     const path = realish(p);
     if (!hidden.some((h) => h.path === path)) hidden.push({ kind: 'other', path });
   }
-  return { work: o.work === null ? null : realish(o.work), private: o.private === null ? null : realish(o.private), trusted: { work: true, private: true }, read, hidden };
+  return { work: o.work === null ? null : realish(o.work), private: o.private === null ? null : realish(o.private), trusted: { work: true, private: true }, read, hidden, configDir: o.configDir ?? CLAUDE_CODE_FOLDERS.configDir };
 }
 
 /**
@@ -163,11 +166,11 @@ export function roleName(r: RunRoots, h: Root<HiddenKind>): string {
 
 /**
  * What the profile answers for one path, from the value alone, in the profile's order: a write under the work
- * directory's `.claude` is read only (`workClaude`); the run's own roots win (read and write), then the read roots (read only), then the hidden roots deny; anything else is `other`
+ * directory's configuration folder is read only (`workConfig`); the run's own roots win (read and write), then the read roots (read only), then the hidden roots deny; anything else is `other`
  * (a system path the profile reads, or a path its default denies). Lexical, on real paths.
  */
 export function decide(r: RunRoots, path: string, mode: 'read' | 'write'): 'own' | 'read' | 'hidden' | 'other' {
-  const sealed = workClaude(r);
+  const sealed = workConfig(r);
   if (mode === 'write' && sealed !== null && within(path, sealed)) return 'read';
   if (ownRoots(r).some((o) => within(path, o))) return 'own';
   if (mode === 'read' && r.read.some((x) => within(path, x.path))) return 'read';
