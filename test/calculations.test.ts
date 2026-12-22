@@ -43,8 +43,8 @@ describe('ExecCalc_ShieldAbsorb', () => {
     [-10, 20, 0, 0],
   ])('Power %d on Shield %d absorbs %d and takes %d Health', (power, shield, absorbed, health) => {
     expect(absorb(power, shield)).toEqual([
-      { Attribute: 'Shield', Operation: 'Add', Magnitude: -absorbed },
-      { Attribute: 'Health', Operation: 'Add', Magnitude: -health },
+      { attribute: 'Shield', operation: 'Add', magnitude: -absorbed },
+      { attribute: 'Health', operation: 'Add', magnitude: -health },
     ]);
   });
 });

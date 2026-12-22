@@ -9,7 +9,7 @@ export interface StageResult {
 
 export interface EntityRequirement {
   kind: string;
-  Name: string;
+  name: string;
   /** Exact match on a top-level field (a missing field reads as null). */
   fields?: Record<string, unknown>;
   /**
@@ -24,7 +24,7 @@ export interface StaticTarget {
   entities: EntityRequirement[];
   /**
    * The calculation classes the task provides (`task.json` `calculations`). When set, the
-   * `references` stage fails on any other `CalculatorClass` a gameplay effect names.
+   * `references` stage fails on any other `calculatorClass` a gameplay effect names.
    */
   calculations?: readonly string[];
 }

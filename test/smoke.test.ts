@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { VERSION, bundle, checkReferences } from '@ugas/spec';
 
 describe('@ugas/spec', () => {
-  it('is pinned to 1.0.0-draft.31', () => {
-    expect(VERSION).toBe('1.0.0-draft.31');
+  it('is pinned to 1.0.0-draft.32', () => {
+    expect(VERSION).toBe('1.0.0-draft.32');
   });
 
   it('exports bundle and checkReferences', () => {

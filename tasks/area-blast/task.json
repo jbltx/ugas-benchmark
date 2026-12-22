@@ -12,31 +12,31 @@
   "entities": [
     {
       "kind": "attribute_set",
-      "Name": "HeroAttributes"
+      "name": "HeroAttributes"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Blast",
+      "name": "GA_Blast",
       "fields": {
-        "Cost": "GE_BlastCost",
-        "Cooldown": "GE_BlastCooldown"
+        "cost": "GE_BlastCost",
+        "cooldown": "GE_BlastCooldown"
       }
     },
     {
       "kind": "gameplay_effect",
-      "Name": "GE_BlastCost"
+      "name": "GE_BlastCost"
     },
     {
       "kind": "gameplay_effect",
-      "Name": "GE_BlastCooldown"
+      "name": "GE_BlastCooldown"
     },
     {
       "kind": "gameplay_effect",
-      "Name": "GE_BlastHit"
+      "name": "GE_BlastHit"
     },
     {
       "kind": "gameplay_controller",
-      "Name": "GC_Hero"
+      "name": "GC_Hero"
     }
   ]
 }

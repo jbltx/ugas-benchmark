@@ -14,31 +14,31 @@
   "entities": [
     {
       "kind": "attribute_set",
-      "Name": "BoardAttributes"
+      "name": "BoardAttributes"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Spawn"
+      "name": "GA_Spawn"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Merge1"
+      "name": "GA_Merge1"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Merge2"
+      "name": "GA_Merge2"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Merge3"
+      "name": "GA_Merge3"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Clear"
+      "name": "GA_Clear"
     },
     {
       "kind": "gameplay_controller",
-      "Name": "GC_Board"
+      "name": "GC_Board"
     }
   ]
 }

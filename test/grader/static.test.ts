@@ -10,9 +10,9 @@ afterEach(cleanup);
 const target: StaticTarget = {
   pack: 'poison',
   entities: [
-    { kind: 'attribute_set', Name: 'HeroAttributes' },
-    { kind: 'gameplay_effect', Name: 'GE_Poison', fields: { ExecutionPolicy: 'RunInParallel' }, contains: { GrantedTags: 'State.Debuff.Poisoned', Modifiers: { Attribute: 'Health', Operation: 'Add' } } },
-    { kind: 'gameplay_controller', Name: 'GC_Hero' },
+    { kind: 'attribute_set', name: 'HeroAttributes' },
+    { kind: 'gameplay_effect', name: 'GE_Poison', fields: { executionPolicy: 'RunInParallel' }, contains: { grantedTags: 'State.Debuff.Poisoned', modifiers: { attribute: 'Health', operation: 'Add' } } },
+    { kind: 'gameplay_controller', name: 'GC_Hero' },
   ],
 };
 
@@ -74,7 +74,7 @@ describe('gradeStatic', () => {
     });
 
     it('fails on unparsable YAML', () => {
-      const failures = expectFailedAt(gradeStatic(target, makeSolution({ ...poisonFiles(), 'effect_poison.yaml': 'Name: [unclosed\n' })), 'files');
+      const failures = expectFailedAt(gradeStatic(target, makeSolution({ ...poisonFiles(), 'effect_poison.yaml': 'name: [unclosed\n' })), 'files');
       expect(failures).toHaveLength(1);
       expect(failures[0]).toMatch(/^poison\/entities\/effect_poison\.yaml: cannot parse: /);
     });
@@ -107,7 +107,7 @@ describe('gradeStatic', () => {
 
   describe('schema', () => {
     it('fails on a missing $schema', () => {
-      const failures = expectFailedAt(gradeStatic(target, makeSolution({ ...poisonFiles(), 'effect_poison.yaml': 'Name: GE_Poison\nDurationPolicy: Instant\n' })), 'schema');
+      const failures = expectFailedAt(gradeStatic(target, makeSolution({ ...poisonFiles(), 'effect_poison.yaml': 'name: GE_Poison\ndurationPolicy: Instant\n' })), 'schema');
       expect(failures).toEqual(['poison/entities/effect_poison.yaml: $schema is not https://ugas.jbltx.com/<version>/schemas/<type>.json: null']);
     });
 
@@ -124,10 +124,10 @@ describe('gradeStatic', () => {
 
     it('still validates the body when a wrong $schema names a type', () => {
       const url = 'https://example.com/schemas/gameplay_effect.json';
-      const files = { ...poisonFiles(), 'effect_poison.yaml': `$schema: ${url}\nName: GE_Poison\nDurationPolicy: Instant\nBogus: 1\n` };
+      const files = { ...poisonFiles(), 'effect_poison.yaml': `$schema: ${url}\nname: GE_Poison\ndurationPolicy: Instant\nbogus: 1\n` };
       expect(expectFailedAt(gradeStatic(target, makeSolution(files)), 'schema')).toEqual([
         `poison/entities/effect_poison.yaml: $schema is not https://ugas.jbltx.com/<version>/schemas/<type>.json: "${url}"`,
-        'poison/entities/effect_poison.yaml: <root>: must NOT have additional properties: "Bogus"',
+        'poison/entities/effect_poison.yaml: <root>: must NOT have additional properties: "bogus"',
       ]);
     });
 
@@ -153,10 +153,10 @@ describe('gradeStatic', () => {
     });
 
     it('fails on a schema violation', () => {
-      const unknown = expectFailedAt(gradeStatic(target, makeSolution(edit('effect_poison.yaml', 'GrantedTags:', 'Stacks: 3\nGrantedTags:'))), 'schema');
-      expect(unknown).toEqual(['poison/entities/effect_poison.yaml: <root>: must NOT have additional properties: "Stacks"']);
-      const shapes = expectFailedAt(gradeStatic(target, makeSolution(edit('gameplay_controller.yaml', 'OwnerActor:\n  ActorID: Hero_01\n  ActorType: Hero\n', 'OwnerActor: 3\n'))), 'schema');
-      expect(shapes).toContain('poison/entities/gameplay_controller.yaml: OwnerActor: must be object');
+      const unknown = expectFailedAt(gradeStatic(target, makeSolution(edit('effect_poison.yaml', 'grantedTags:', 'stacks: 3\ngrantedTags:'))), 'schema');
+      expect(unknown).toEqual(['poison/entities/effect_poison.yaml: <root>: must NOT have additional properties: "stacks"']);
+      const shapes = expectFailedAt(gradeStatic(target, makeSolution(edit('gameplay_controller.yaml', 'ownerActor:\n  actorId: Hero_01\n  actorType: Hero\n', 'ownerActor: 3\n'))), 'schema');
+      expect(shapes).toContain('poison/entities/gameplay_controller.yaml: ownerActor: must be object');
     });
 
     it('fails on an unknown entity type', () => {
@@ -166,13 +166,13 @@ describe('gradeStatic', () => {
   });
 
   it('references: fails on a dangling reference', () => {
-    const failures = expectFailedAt(gradeStatic(target, makeSolution(edit('effect_poison.yaml', 'Attribute: Health', 'Attribute: Mana'))), 'references');
+    const failures = expectFailedAt(gradeStatic(target, makeSolution(edit('effect_poison.yaml', 'attribute: Health', 'attribute: Mana'))), 'references');
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatch(/^poison\/entities\/effect_poison\.yaml: .*Mana/);
   });
 
   describe('references: calculation classes', () => {
-    const custom = (cls: string) => edit('effect_poison.yaml', '      Type: ScalableFloat\n      Value: -8.0', `      Type: CustomCalculation\n      CalculatorClass: ${cls}`);
+    const custom = (cls: string) => edit('effect_poison.yaml', '      type: ScalableFloat\n      value: -8.0', `      type: CustomCalculation\n      calculatorClass: ${cls}`);
 
     it('fails on a class the task does not provide, naming it', () => {
       const failures = expectFailedAt(gradeStatic({ ...target, calculations: ['ExecCalc_ShieldAbsorb'] }, makeSolution(custom('Calc_BurnTick'))), 'references');
@@ -183,8 +183,8 @@ describe('gradeStatic', () => {
       expect(gradeStatic({ ...target, calculations: ['Calc_BurnTick'] }, makeSolution(custom('Calc_BurnTick'))).stages.references.status).toBe('pass');
     });
 
-    it('flags any class, in Executions too, when the task lists none', () => {
-      const files = edit('effect_poison.yaml', 'GrantedTags:', 'Executions:\n  - CalculatorClass: ExecCalc_Mine\nGrantedTags:');
+    it('flags any class, in executions too, when the task lists none', () => {
+      const files = edit('effect_poison.yaml', 'grantedTags:', 'executions:\n  - calculatorClass: ExecCalc_Mine\ngrantedTags:');
       const failures = expectFailedAt(gradeStatic({ ...target, calculations: [] }, makeSolution(files)), 'references');
       expect(failures).toEqual(['poison/entities/effect_poison.yaml: calculation class "ExecCalc_Mine" is not provided by the task']);
     });
@@ -192,36 +192,36 @@ describe('gradeStatic', () => {
 
   describe('entities', () => {
     it('fails on a missing required entity', () => {
-      const grade = gradeStatic({ ...target, entities: [...target.entities, { kind: 'gameplay_ability', Name: 'GA_Missing' }] }, makeSolution(poisonFiles()));
+      const grade = gradeStatic({ ...target, entities: [...target.entities, { kind: 'gameplay_ability', name: 'GA_Missing' }] }, makeSolution(poisonFiles()));
       expect(expectFailedAt(grade, 'entities')).toEqual(['no gameplay_ability named "GA_Missing"']);
     });
 
     it('fails on a fields mismatch', () => {
       const grade = gradeStatic(target, makeSolution(edit('effect_poison.yaml', 'RunInParallel', 'RunInMerge')));
-      expect(expectFailedAt(grade, 'entities')).toEqual(['GE_Poison: ExecutionPolicy is "RunInMerge", expected "RunInParallel"']);
-      const missing = gradeStatic({ pack: 'poison', entities: [{ kind: 'gameplay_effect', Name: 'GE_Poison', fields: { Cost: 'GE_X' } }] }, makeSolution(poisonFiles()));
-      expect(expectFailedAt(missing, 'entities')).toEqual(['GE_Poison: Cost is null, expected "GE_X"']);
+      expect(expectFailedAt(grade, 'entities')).toEqual(['GE_Poison: executionPolicy is "RunInMerge", expected "RunInParallel"']);
+      const missing = gradeStatic({ pack: 'poison', entities: [{ kind: 'gameplay_effect', name: 'GE_Poison', fields: { cost: 'GE_X' } }] }, makeSolution(poisonFiles()));
+      expect(expectFailedAt(missing, 'entities')).toEqual(['GE_Poison: cost is null, expected "GE_X"']);
     });
 
     it('fails on a contains miss for a string', () => {
       const grade = gradeStatic(target, makeSolution(edit('effect_poison.yaml', '  - State.Debuff.Poisoned', '  - State.Debuff')));
-      expect(expectFailedAt(grade, 'entities')).toEqual(['GE_Poison: GrantedTags has no entry matching "State.Debuff.Poisoned"']);
+      expect(expectFailedAt(grade, 'entities')).toEqual(['GE_Poison: grantedTags has no entry matching "State.Debuff.Poisoned"']);
     });
 
     it('fails on a contains miss for a dict subset', () => {
-      const grade = gradeStatic(target, makeSolution(edit('effect_poison.yaml', 'Operation: Add', 'Operation: Multiply')));
-      expect(expectFailedAt(grade, 'entities')).toEqual(['GE_Poison: Modifiers has no entry matching {"Attribute":"Health","Operation":"Add"}']);
+      const grade = gradeStatic(target, makeSolution(edit('effect_poison.yaml', 'operation: Add', 'operation: Multiply')));
+      expect(expectFailedAt(grade, 'entities')).toEqual(['GE_Poison: modifiers has no entry matching {"attribute":"Health","operation":"Add"}']);
     });
 
     it('fails a contains on a field that is not a list', () => {
-      const grade = gradeStatic({ pack: 'poison', entities: [{ kind: 'gameplay_effect', Name: 'GE_Poison', contains: { Name: 'GE_Poison' } }] }, makeSolution(poisonFiles()));
-      expect(expectFailedAt(grade, 'entities')).toEqual(['GE_Poison: Name has no entry matching "GE_Poison"']);
+      const grade = gradeStatic({ pack: 'poison', entities: [{ kind: 'gameplay_effect', name: 'GE_Poison', contains: { name: 'GE_Poison' } }] }, makeSolution(poisonFiles()));
+      expect(expectFailedAt(grade, 'entities')).toEqual(['GE_Poison: name has no entry matching "GE_Poison"']);
     });
   });
 
   describe('determinism', () => {
     it('gives the same bytes twice, and no absolute path', () => {
-      for (const files of [poisonFiles(), { ...poisonFiles(V), 'effect_poison.yml': 'x: 1\n', 'zz.yaml': 'Name: [\n' }, poisonFiles('latest')]) {
+      for (const files of [poisonFiles(), { ...poisonFiles(V), 'effect_poison.yml': 'x: 1\n', 'zz.yaml': 'name: [\n' }, poisonFiles('latest')]) {
         const root = makeSolution(files);
         const first = gradeStatic(target, root);
         const second = gradeStatic(target, root);

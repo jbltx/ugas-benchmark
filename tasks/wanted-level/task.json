@@ -15,23 +15,23 @@
   "entities": [
     {
       "kind": "attribute_set",
-      "Name": "FugitiveAttributes"
+      "name": "FugitiveAttributes"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Crime"
+      "name": "GA_Crime"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Hide"
+      "name": "GA_Hide"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Bribe"
+      "name": "GA_Bribe"
     },
     {
       "kind": "gameplay_controller",
-      "Name": "GC_Fugitive"
+      "name": "GC_Fugitive"
     }
   ]
 }

@@ -15,31 +15,31 @@
   "entities": [
     {
       "kind": "attribute_set",
-      "Name": "HeroAttributes"
+      "name": "HeroAttributes"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_LifeFlask"
+      "name": "GA_LifeFlask"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_ManaFlask"
+      "name": "GA_ManaFlask"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_RemedyFlask"
+      "name": "GA_RemedyFlask"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Hit"
+      "name": "GA_Hit"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Kill"
+      "name": "GA_Kill"
     },
     {
       "kind": "gameplay_controller",
-      "Name": "GC_Hero"
+      "name": "GC_Hero"
     }
   ]
 }

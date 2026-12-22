@@ -16,12 +16,12 @@ export function gradeReferences(documents: LoadedDocument[]): string[] {
   }
 }
 
-/** Every `CalculatorClass` string inside a value (Executions items and CustomCalculation magnitudes). */
+/** Every `calculatorClass` string inside a value (`executions` items and CustomCalculation magnitudes). */
 function calculatorClasses(value: unknown, found: string[]): string[] {
   if (Array.isArray(value)) for (const item of value) calculatorClasses(item, found);
   else if (value && typeof value === 'object') {
     for (const [key, item] of Object.entries(value)) {
-      if (key === 'CalculatorClass' && typeof item === 'string') found.push(item);
+      if (key === 'calculatorClass' && typeof item === 'string') found.push(item);
       else calculatorClasses(item, found);
     }
   }
