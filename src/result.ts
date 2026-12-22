@@ -174,6 +174,8 @@ export interface RunInfo {
   contamination_state?: ContaminationState;
   /** See `VerdictInputs`: what the verdict was computed from, so a later rule can recompute it. Absent in older records. */
   verdict_inputs?: VerdictInputs;
+  /** A repair run: the parent task and the broken variant the agent started from. Absent for an authoring run and in older records. */
+  repair?: { of: string; broken: string };
   /** See `TokensSource`; null when no tokens were reported. Absent in older records. */
   tokens_source?: TokensSource | null;
   /** See `TokensByModel`; null with one model or none. Absent in older records. */
