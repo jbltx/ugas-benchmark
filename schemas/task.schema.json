@@ -133,8 +133,21 @@
               "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
             },
             "broken": {
-              "type": "string",
-              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+              "description": "One broken variant of the parent, or a list of two or more whose faults are laid together over the parent's reference.",
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                },
+                {
+                  "type": "array",
+                  "minItems": 2,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                  }
+                }
+              ]
             }
           }
         }
