@@ -183,7 +183,7 @@ export interface RunInfo {
   run_id: string | null;
   /** Transcript path relative to the run directory. */
   transcript: string | null;
-  /** The protocol the prompt was built under, e.g. `ugas-benchmark/protocol@2`. */
+  /** The protocol the prompt was built under, e.g. `ugas-benchmark/protocol@3`. */
   protocol: string | null;
   /** sha256 of the task's `brief.md` as read. */
   brief_sha256: string | null;
