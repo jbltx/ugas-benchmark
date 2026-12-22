@@ -49,7 +49,7 @@ const stopped = (name: string, reason: string): PreflightItem => ({ name, ok: fa
  * environment passed, must be the environment's own, and is started by its path. `python` overrides
  * the interpreter and `checkEnv` the lock check (tests).
  */
-export async function preflight(options: { driver?: 'claude-code' | 'codex'; codexBin?: string; adminDir?: string; claudeBin?: string; python?: string; pythonEnv?: string; checkEnv?: () => EnvCheck; skillsDir?: string | null; noSkills?: boolean; skillsLock?: string; builtinsFile?: string; runsDir?: string; fetchImpl?: typeof fetch; protect?: string[]; platform?: NodeJS.Platform; network?: NetworkMode } = {}): Promise<PreflightItem[]> {
+export async function preflight(options: { driver?: 'claude-code' | 'codex'; codexBin?: string; adminDir?: string; claudeBin?: string; python?: string; pythonEnv?: string; checkEnv?: () => EnvCheck; skillsDir?: string | null; noSkills?: boolean; closedBook?: boolean; skillsLock?: string; builtinsFile?: string; runsDir?: string; fetchImpl?: typeof fetch; protect?: string[]; platform?: NodeJS.Platform; network?: NetworkMode } = {}): Promise<PreflightItem[]> {
   const items: PreflightItem[] = [];
   const envDir = options.pythonEnv ?? pythonEnvDir();
 
@@ -145,7 +145,7 @@ export async function preflight(options: { driver?: 'claude-code' | 'codex'; cod
   else if (!env.ok || agentBin === null) items.push({ name: 'sandbox', ok: false, detail: `not probed: needs the Python environment and the ${codex ? 'codex' : 'claude'} binary above` });
   else {
     const protect = options.protect ?? [];
-    const prepared = await prepareSandbox({ claudeBin: agentBin, envDir: realish(envDir), protect, runsRoot: realish(options.runsDir ?? defaultRunsRoot()), outRoot: realish(join(REPO_ROOT, 'results')), network: options.network ?? 'proxied', ...(codex ? { allowList: CODEX_NETWORK_FILE } : {}) });
+    const prepared = await prepareSandbox({ claudeBin: agentBin, envDir: realish(envDir), protect, runsRoot: realish(options.runsDir ?? defaultRunsRoot()), outRoot: realish(join(REPO_ROOT, 'results')), network: options.network ?? 'proxied', closedBook: options.closedBook === true, ...(codex ? { allowList: CODEX_NETWORK_FILE } : {}) });
     if (prepared.setup === null) items.push({ name: 'sandbox', ok: false, detail: prepared.problems.join('; ') });
     else {
       items.push({ name: 'sandbox', ok: true, detail: `${BACKEND}, profile sha256 ${prepared.setup.profileSha256}, ${osVersion(platform)}, network ${prepared.setup.network.mode}${prepared.setup.network.allow === null ? '' : `, allow list sha256 ${prepared.setup.network.allow.sha256} (${prepared.setup.network.allow.entries.map((e) => `${e.host}:${e.port}`).join(', ')})`}` });
@@ -187,7 +187,9 @@ export async function preflight(options: { driver?: 'claude-code' | 'codex'; cod
       items.push({ name: 'skills match lock', ok: false, detail: `cannot read the skills lock: ${(e as Error).message}` });
     }
   } else {
-    items.push({ name: 'skills dir', ok: true, detail: options.noSkills ? '--no-skills, skipped' : 'not given, skipped' });
+    items.push({ name: 'skills dir', ok: true, detail: options.closedBook ? '--closed-book, skipped' : options.noSkills ? '--no-skills, skipped' : 'not given, skipped' });
+    // Information only: a closed-book run's allow list holds the model API and nothing else.
+    if (options.closedBook) items.push({ name: 'closed book', ok: true, detail: 'no skills, and the spec site is not reachable (the allow list holds only the model API)' });
   }
   if (options.runsDir) {
     const found = ancestorContext(options.runsDir);

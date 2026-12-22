@@ -423,6 +423,16 @@ describe('preflight', () => {
     const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: claude, python, noSkills: true, fetchImpl: okFetch, builtinsFile: builtinsFile('2.0.0') });
     expect(items.find((i) => i.name === 'skills dir')).toEqual({ name: 'skills dir', ok: true, detail: '--no-skills, skipped' });
     expect(items.find((i) => i.name === 'skills match lock')).toBeUndefined();
+    expect(items.find((i) => i.name === 'closed book')).toBeUndefined();
+  });
+
+  it('says a closed-book preflight is closed book and skips the skills checks', async () => {
+    const claude = stubExecutable("console.log(process.argv.includes('--help') ? '  --max-budget-usd <amount>  Maximum dollar amount' : '2.0.0 (Claude Code)');");
+    const python = stubExecutable("console.log('Python 3.12.0');");
+    const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: claude, python, noSkills: true, closedBook: true, fetchImpl: okFetch, builtinsFile: builtinsFile('2.0.0') });
+    expect(items.find((i) => i.name === 'skills dir')).toEqual({ name: 'skills dir', ok: true, detail: '--closed-book, skipped' });
+    expect(items.find((i) => i.name === 'closed book')).toEqual({ name: 'closed book', ok: true, detail: 'no skills, and the spec site is not reachable (the allow list holds only the model API)' });
+    expect(items.find((i) => i.name === 'skills match lock')).toBeUndefined();
   });
 
   it('passes the driver built-ins item only for a version with an exact entry, and fails a skill name collision', async () => {
