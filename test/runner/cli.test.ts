@@ -397,7 +397,7 @@ describe('bench cli refusals before any run', () => {
 
 describe('preflight', () => {
   const goodEnv = () => ({ ok: true, python: '/venv/bin/python3', problems: [], info: { version: '3.13.1', packages: { jsonschema: '4.26.0', pyyaml: '6.0.5' }, lock_sha256: 'a'.repeat(64), env_sha256: 'b'.repeat(64) }, digest: { sha256: 'b'.repeat(64), pth: [] } });
-  const okFetch = (async () => new Response(JSON.stringify({ latest: 'v1.0.0-draft.30', versions: [{ version: 'v1.0.0-draft.30' }] }))) as unknown as typeof fetch;
+  const okFetch = (async () => new Response(JSON.stringify({ latest: 'v1.0.0-draft.31', versions: [{ version: 'v1.0.0-draft.31' }] }))) as unknown as typeof fetch;
 
   it('passes every item with working tools, the spec site and a skills dir', async () => {
     const claude = stubExecutable("console.log(process.argv.includes('--help') ? '  --max-budget-usd <amount>  Maximum dollar amount' : '2.0.0 (Claude Code)');");
@@ -414,7 +414,7 @@ describe('preflight', () => {
     const other = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: claude, python, skillsDir: skills, fetchImpl: okFetch });
     expect(other.find((i) => i.name === 'skills match lock')).toMatchObject({ ok: false, detail: expect.stringContaining('ugas-author: not in the lock') });
     expect(items[0]!.detail).toBe('2.0.0 (Claude Code)');
-    expect(items.find((i) => i.name === 'spec latest')!.detail).toBe('latest v1.0.0-draft.30 equals pinned v1.0.0-draft.30');
+    expect(items.find((i) => i.name === 'spec latest')!.detail).toBe('latest v1.0.0-draft.31 equals pinned v1.0.0-draft.31');
   });
 
   it('skips the skills checks with --no-skills and still says whether it is ready', async () => {
@@ -561,8 +561,8 @@ describe('preflight', () => {
   });
 
   it('shows a newer latest on the spec site as information, not a failure', async () => {
-    const newer = (async () => new Response(JSON.stringify({ latest: 'v1.0.0-draft.99', versions: [{ version: 'v1.0.0-draft.30' }, { version: 'v1.0.0-draft.99' }] }))) as unknown as typeof fetch;
+    const newer = (async () => new Response(JSON.stringify({ latest: 'v1.0.0-draft.99', versions: [{ version: 'v1.0.0-draft.31' }, { version: 'v1.0.0-draft.99' }] }))) as unknown as typeof fetch;
     const items = await preflight({ platform: 'linux', checkEnv: goodEnv, claudeBin: join(tmp(), 'none'), python: join(tmp(), 'none'), fetchImpl: newer });
-    expect(items.find((i) => i.name === 'spec latest')).toEqual({ name: 'spec latest', ok: true, detail: 'latest v1.0.0-draft.99 differs from pinned v1.0.0-draft.30' });
+    expect(items.find((i) => i.name === 'spec latest')).toEqual({ name: 'spec latest', ok: true, detail: 'latest v1.0.0-draft.99 differs from pinned v1.0.0-draft.31' });
   });
 });
