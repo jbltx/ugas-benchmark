@@ -455,7 +455,7 @@ export function listArchive(root: string, rel: string, lim: SiteLimits): { entri
  * `files` as its record is read, so that only a RunSummary of each stays in memory. Without `preview`,
  * a record the publishing gate refuses is named and not rendered. Throws a SiteError naming each bad run.
  */
-export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: SkipReport; allowEmpty?: boolean; example?: ExamplePick }): Loaded[] {
+export function loadRuns(root: string, opts: { preview: boolean; viewer: string | null; files: SiteFiles; limits?: Partial<SiteLimits>; skipped?: SkipReport; allowEmpty?: boolean; example?: ExamplePick; calibration?: { count: number } }): Loaded[] {
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   const bad: string[] = [];
   const refused: string[] = [];
@@ -481,6 +481,8 @@ export function loadRuns(root: string, opts: { preview: boolean; viewer: string 
       continue;
     }
     const r = record as ResultRecord;
+    // A calibration run studies an uncalibrated driver: it is never a result, not even in a preview.
+    if (r.run.calibration === true) { if (opts.calibration !== undefined) opts.calibration.count += 1; continue; }
     const why = gateReasons(r);
     if (why.length > 0 && !opts.preview) { refused.push(`${recordRel}: ${why.join(', ')}`); continue; }
     const runSlug = runSlugs.get(rel)!;
@@ -870,9 +872,10 @@ function build(opts: BuildOptions): string[] {
   const lim: SiteLimits = { ...LIMITS, ...opts.limits };
   let runs = 0;
   const skipped = new SkipReport(lim.skippedShown);
+  const calibration = { count: 0 };
   const staged = stage(out, (files) => {
     const example: ExamplePick = { best: null };
-    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped, allowEmpty: opts.allowEmpty, example });
+    const loaded = loadRuns(results, { preview: opts.preview, viewer, files, limits: opts.limits, skipped, allowEmpty: opts.allowEmpty, example, calibration });
     // The runtime's replay page is copied only when a run page links to it: not with --viewer, not when no scenario is replayable.
     const replayPage = viewer === null && loaded.some((l) => l.record.replays > 0) ? runtimeReplayPage() : null;
     renderSite(loaded, { preview: opts.preview, tasksDir, files, matrixCells: lim.matrixCells, example: example.best, replayPage });
@@ -882,5 +885,6 @@ function build(opts: BuildOptions): string[] {
   const warnings = publish(out, state, staged, opts.seams);
   const shown = skipped.shown.map((x) => `skipped ${x.rel.slice(0, MAX_SKIPPED_REL)}: ${x.why}`);
   if (skipped.total > skipped.shown.length) shown.push(`skipped ${skipped.total - skipped.shown.length} more entries (limit MAX_SKIPPED_SHOWN)`);
+  if (calibration.count > 0) shown.push(`skipped ${calibration.count} calibration record${calibration.count === 1 ? '' : 's'} (never a result)`);
   return [`published the site: ${staged.count} files for ${runs} runs read, ${skipped.total} entries skipped${opts.preview ? ' (preview)' : ''}`, ...shown, ...warnings];
 }

@@ -13,7 +13,7 @@ import { runnerFailureReasons, runOne } from '../src/runner/run.ts';
 import type { AgentDriver } from '../src/runner/types.ts';
 import { REPO_ROOT } from '../src/runner/workdir.ts';
 import { boundedName, buildSite, loadRuns, MARKER, MAX_EMBED_FILE, MAX_NAME_BYTES, MAX_RECORD_BYTES, nameFits, SiteError, SiteFiles, SkipReport, slug, slugs, stage, taskSlug, type SiteIo, type SiteLimits } from '../src/site/build.ts';
-import { capText, configId, configKey, cutPoint, distinctLabels, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_INTERVAL_RULE, PASS_RATE_RULE, taskPassStats, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
+import { capText, configId, configKey, cutPoint, distinctLabels, gateReasons, identity, MAX_SUMMARY_TEXT, outcomeOf, passRate, PASS_INTERVAL_RULE, PASS_RATE_RULE, taskPassStats, RUNNER_FAILURE_MEANS, siteData, UNSUPPORTED_MEANS, summarise, tokenSources, tokenSourcesNote, type RunSummary } from '../src/site/model.ts';
 import { MAX_CHART_ATTRIBUTES, MAX_CHART_FRAMES, MAX_CHART_POINTS, MAX_CHART_STEPS, MAX_FRAME_ROWS, MAX_LANE_MARKS, scenarioView } from '../src/site/behaviour.ts';
 import { chartLegend, COST_CHART, costChart, esc, scaleLinear, placementLegend, placementMap, placementWords, scenarioChart, timelineStrip, yamlHtml } from '../src/site/charts.ts';
 import { bound, briefExcerpt, checksText, costFigure, passByTask, builtinsCell, CONTENT_POLICY, fmtCap, indexPage, leakCell, MAX_EXAMPLE_HEAD_CHARS, MAX_MATRIX_CELLS, permissionsCell, PREVIEW_BANNER, SCRIPT, STYLE, tokenSourceCell } from '../src/site/render.ts';
@@ -208,6 +208,32 @@ describe('publishing gate', () => {
       expect(html).toContain(`<strong>${PREVIEW_BANNER}</strong>`);
       for (const cap of html.match(/<caption>.*?<\/caption>/g) ?? []) expect(cap).toContain(PREVIEW_BANNER);
     }
+  });
+});
+
+describe('calibration records', () => {
+  const calibration = (model: string) => { const r = good(model); r.run.driver = { name: 'codex', version: '1.0.0' }; r.run.calibration = true; return r; };
+
+  it('are never publishable', () => {
+    expect(gateReasons(calibration('fake-c'))).toContain('calibration run');
+    expect(gateReasons(good())).toEqual([]);
+  });
+
+  for (const preview of [false, true]) {
+    it(`are left out of every row, page and count${preview ? ' of a preview' : ''}, and counted on the console`, () => {
+      const res = results([good(), calibration('calibration-only-model'), calibration('calibration-only-model')]);
+      const out = join(tmp('ugas-site-out-'), 'site');
+      const said = buildSite({ results: res, out, preview, viewer: null });
+      expect(said[0]).toMatch(/ for 1 runs read, 0 entries skipped/);
+      expect(said).toContain('skipped 2 calibration records (never a result)');
+      expect(allText(out)).not.toContain('calibration-only-model');
+      expect(files(out).filter((f) => f.startsWith('runs/') && f.endsWith('.html'))).toHaveLength(1);
+    });
+  }
+
+  it('says nothing of calibration when there is none', () => {
+    const said = buildSite({ results: results([good()]), out: join(tmp('ugas-site-out-'), 'site'), preview: false, viewer: null });
+    expect(said.some((l) => l.includes('calibration'))).toBe(false);
   });
 });
 
