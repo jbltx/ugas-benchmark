@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyRunInfo, stableStringify, validateResult } from '../src/result.ts';
+import { emptyRunInfo, stableStringify, validateResult, type SkillsLockRecord } from '../src/result.ts';
 
 const example = {
   format: 'ugas-benchmark/result@1',
@@ -54,8 +54,12 @@ describe('result record', () => {
     expect(validateResult(record), JSON.stringify(validateResult.errors)).toBe(true);
     expect(validateResult({ ...record, run: { ...record.run, python: { ...record.run.python!, path: '/x/bin/python3' } } })).toBe(false);
     expect(validateResult({ ...record, run: { ...record.run, python: { ...record.run.python!, lock_sha256: 'x' } } })).toBe(false);
-    expect(validateResult({ ...record, run: { ...record.run, skills_lock: { ...record.run.skills_lock!, dir: '/x/skills' } } })).toBe(false);
-    expect(validateResult({ ...record, run: { ...record.run, skills_lock: { ...record.run.skills_lock!, source: { ...record.run.skills_lock!.source, commit: 'abc' } } } })).toBe(false);
+    expect(validateResult({ ...record, run: { ...record.run, skills_lock: { ...(record.run.skills_lock as SkillsLockRecord), dir: '/x/skills' } } })).toBe(false);
+    // A --no-skills run says so with the one marker; old records (an object or null) stay valid.
+    expect(validateResult({ ...record, run: { ...record.run, skills_lock: 'none' } })).toBe(true);
+    expect(validateResult({ ...record, run: { ...record.run, skills_lock: null } })).toBe(true);
+    expect(validateResult({ ...record, run: { ...record.run, skills_lock: 'nothing' } })).toBe(false);
+    expect(validateResult({ ...record, run: { ...record.run, skills_lock: { ...(record.run.skills_lock as SkillsLockRecord), source: { ...(record.run.skills_lock as SkillsLockRecord).source, commit: 'abc' } } } })).toBe(false);
     expect(validateResult({ ...record, run: { ...record.run, transcript: '/abs/t.jsonl' } })).toBe(false);
     expect(validateResult({ ...record, run: { ...record.run, exit: 'crashed' } })).toBe(false);
     expect(validateResult({ ...record, run: { ...record.run, exit: 'budget' } })).toBe(true);

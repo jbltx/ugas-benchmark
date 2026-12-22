@@ -1,6 +1,6 @@
 // The numbers the results site shows, computed once from validated records. Pure: no file access.
 import { createHash } from 'node:crypto';
-import { contaminationState, type ContaminationState, type ResultRecord, type ScenarioResult, type StageName } from '../result.ts';
+import { contaminationState, lockOf, NO_SKILLS, type ContaminationState, type ResultRecord, type ScenarioResult, type StageName } from '../result.ts';
 import { compareStrings } from '../grader/util.ts';
 import { isRunnerFailure, notGraded, runnerFailureReasons } from '../runner/run.ts';
 
@@ -153,7 +153,7 @@ const one = (v: string | null): [string] | null => (v === null ? null : [v]);
 const PROVENANCE: Array<[string, (r: ResultRecord) => string[] | null]> = [
   ['spec version', (r) => [r.spec]],
   ['runtime version', (r) => (r.runtime === null ? null : [r.runtime.name, r.runtime.version])],
-  ['skills lock sha256', (r) => one(r.run.skills_lock?.lock_sha256 ?? null)],
+  ['skills lock sha256', (r) => one(lockOf(r)?.lock_sha256 ?? null)],
   ['sandbox profile sha256', (r) => one(r.run.sandbox?.profile_sha256 ?? null)],
   ['OS version', (r) => one(r.run.sandbox?.os_version ?? null)],
   ['allow list sha256', (r) => one(r.run.sandbox?.network.allow_list_sha256 ?? null)],
@@ -221,11 +221,12 @@ export function summarise(rel: string, slug: string, r: ResultRecord): RunSummar
  * `@ugas/spec` version graded against (`spec`) and the runtime that played the scenarios (`runtime` name
  * and version) are part of it too: a change to any of them changes what a pass means, so runs from before
  * and after are never pooled. A record without one (older records, the fake driver) has null for it.
+ * A `--no-skills` run adds one more part, so it is its own configuration while every other id stays as it was.
  */
 export function configId(r: ResultRecord): string {
   const d = r.run.driver;
   const rt = r.runtime;
-  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version]));
+  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version, ...(r.run.skills_lock === NO_SKILLS ? [NO_SKILLS] : [])]));
 }
 
 /**
@@ -331,7 +332,7 @@ export function fmtCap(n: number): string {
 export function configKey(r: ResultRecord): string {
   const d = r.run.driver;
   const driver = d === null ? 'no driver' : `${d.name} ${d.version ?? '(version unknown)'}`;
-  return `${r.run.model ?? '(no model)'}${r.run.effort === null ? '' : ` (effort ${r.run.effort})`}, ${driver}${r.run.max_cost_usd === null ? '' : `, cost cap ${fmtCap(r.run.max_cost_usd)}`}`;
+  return `${r.run.model ?? '(no model)'}${r.run.effort === null ? '' : ` (effort ${r.run.effort})`}, ${driver}${r.run.max_cost_usd === null ? '' : `, cost cap ${fmtCap(r.run.max_cost_usd)}`}${r.run.skills_lock === NO_SKILLS ? ', no skills' : ''}`;
 }
 
 /** Each flag the run page shows, in a fixed order; empty when none applies. */
@@ -351,7 +352,8 @@ export function flagsOf(r: ResultRecord): string[] {
     out.push(`network: ${s.network.mode}`);
   }
   const lock = r.run.skills_lock;
-  if (lock === null) out.push('no skills lock');
+  if (lock === NO_SKILLS) out.push('no skills');
+  else if (lock === null) out.push('no skills lock');
   else {
     if (!lock.matches) out.push('skills off the lock');
     if (lock.unlocked) out.push('started with --unlocked-skills');
@@ -373,7 +375,8 @@ export function gateReasons(r: ResultRecord): string[] {
     if (s.backend === null) out.push('sandbox back end is none');
     if (s.network.mode === 'open') out.push('open network mode');
   }
-  if (r.run.skills_lock === null) out.push('no skills lock');
+  if (r.run.skills_lock === NO_SKILLS) { /* an ablation run: no skill on purpose */ }
+  else if (r.run.skills_lock === null) out.push('no skills lock');
   else if (!r.run.skills_lock.matches || r.run.skills_lock.unlocked) out.push('skills off the lock');
   return out;
 }
