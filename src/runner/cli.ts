@@ -1,6 +1,7 @@
 // pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...]
 // pnpm bench run --driver claude-code --model <id>... [--effort <level>] [--repeat <n>] [--task <id>...] --skills-dir <dir> | --no-skills --max-cost-usd <amount> --allow-model-runs
-// pnpm bench preflight [--skills-dir <dir> | --no-skills] [--runs-dir <dir>]
+// pnpm bench run --driver codex ... as claude-code, with --codex-bin <path>; refused until calibrated, except one --calibration-run
+// pnpm bench preflight [--driver claude-code|codex] [--skills-dir <dir> | --no-skills] [--runs-dir <dir>]
 // Exit status: see isRunnerFailure in run.ts and the README. 0 when every run started and was recorded
 // (whatever the grades), 1 when a run failed to run or threw, 2 on usage or guard refusal.
 import { randomBytes } from 'node:crypto';
@@ -10,11 +11,12 @@ import { loadUgasJsPlayer } from '../players/ugas-js.ts';
 import { stableStringify } from '../result.ts';
 import { listTasks, repairLine, type LoadedTask } from '../task.ts';
 import { ClaudeCodeDriver, resolveAgentBin } from './claude-code.ts';
+import { CALIBRATION_FLAG, CODEX_CALIBRATED, CodexDriver, EFFORT, loadPrices, priceRefusal, type PriceTable } from './codex.ts';
 import { prepareSandbox, runSandboxProbes, sandboxRecord, sandboxRefusal, UNSANDBOXED_FLAG, type SandboxSetup } from './sandbox.ts';
 import type { SandboxRecord } from '../result.ts';
 import { FakeDriver } from './fake.ts';
 import { BatchExistsError, reserveBatchDir, writeAll, writeAtomic } from './files.ts';
-import { ALLOW_FLAG, authVarsPresent, AUTH_VARS, COST_FLAG, formatCents, parseCostCap, spendGuard, type CostCap } from './guard.ts';
+import { ALLOW_FLAG, authVarsPresent, AUTH_VARS, CODEX_AUTH_VAR, COST_FLAG, formatCents, parseCostCap, spendGuard, type CostCap } from './guard.ts';
 import { preflight } from './preflight.ts';
 import { checkPythonEnv, pythonEnvDir, type EnvDigest, type PythonEnvInfo } from './python-env.ts';
 import { isRunnerFailure, runBatch, type MatrixEnd } from './run.ts';
@@ -26,15 +28,16 @@ import type { AgentDriver } from './types.ts';
 import { ancestorContext, defaultRunsRoot, realish, REPO_ROOT } from './workdir.ts';
 import { checkpoint, exitStatus, installInterruptHandlers, releaseAll } from './interrupt.ts';
 import { platformRefusal } from './platform.ts';
-import { NETWORK_FLAG, NETWORK_MODES, type NetworkMode } from './network.ts';
+import { CODEX_NETWORK_FILE, NETWORK_FLAG, NETWORK_MODES, type NetworkMode } from './network.ts';
 import { layoutNameProblem } from './layout.ts';
 import { envPathProblems, userPathProblem } from './user-paths.ts';
 
 const USAGE = `usage:
   pnpm bench run --driver fake --solution reference|broken/<id> [--task <id>...] [options]
   pnpm bench run --driver claude-code --model <id>... [--effort <level>] [--repeat <n>] [--task <id>...] --skills-dir <dir> [--unlocked-skills] | --no-skills [${UNSANDBOXED_FLAG} | ${NETWORK_FLAG} proxied|open] --protect <spec-checkout> ${COST_FLAG} <amount> ${ALLOW_FLAG} [options]
-  pnpm bench preflight [--skills-dir <dir> | --no-skills] [--runs-dir <dir>] [--protect <dir>...] [--claude-bin <path>] [${BUILTINS_FLAG} <file>] [${NETWORK_FLAG} proxied|open]
-options: --dry-run --keep-workdirs --runs-dir <dir> --out <dir> --run-id <id> --timeout-min <n> --protect <dir>... --claude-bin <path>`;
+  pnpm bench run --driver codex --model <id> [--effort <level>] --task <id> --skills-dir <dir> | --no-skills [${NETWORK_FLAG} proxied] --protect <spec-checkout> ${COST_FLAG} <amount> ${ALLOW_FLAG} ${CALIBRATION_FLAG} [--codex-bin <path>] [options]
+  pnpm bench preflight [--driver claude-code|codex] [--skills-dir <dir> | --no-skills] [--runs-dir <dir>] [--protect <dir>...] [--claude-bin <path>] [--codex-bin <path>] [${BUILTINS_FLAG} <file>] [${NETWORK_FLAG} proxied|open]
+options: --dry-run --keep-workdirs --runs-dir <dir> --out <dir> --run-id <id> --timeout-min <n> --protect <dir>... --claude-bin <path> --codex-bin <path>`;
 
 function say(fd: 1 | 2, text: string): void {
   writeAll(fd, Buffer.from(`${text}\n`, 'utf8'));
@@ -51,11 +54,11 @@ function usage(message: string): never {
   throw new Exit(2);
 }
 
-const VALUE = new Set([NETWORK_FLAG, '--driver', '--solution', '--task', '--model', '--effort', '--repeat', '--skills-dir', '--runs-dir', '--out', '--run-id', '--timeout-min', '--protect', '--claude-bin', COST_FLAG, BUILTINS_FLAG]);
+const VALUE = new Set([NETWORK_FLAG, '--driver', '--solution', '--task', '--model', '--effort', '--repeat', '--skills-dir', '--runs-dir', '--out', '--run-id', '--timeout-min', '--protect', '--claude-bin', '--codex-bin', COST_FLAG, BUILTINS_FLAG]);
 const MULTI = new Set(['--task', '--model', '--protect']);
 const UNLOCKED_FLAG = '--unlocked-skills';
 const NO_SKILLS_FLAG = '--no-skills';
-const BOOL = new Set(['--dry-run', '--keep-workdirs', ALLOW_FLAG, UNLOCKED_FLAG, UNSANDBOXED_FLAG, NO_SKILLS_FLAG]);
+const BOOL = new Set(['--dry-run', '--keep-workdirs', ALLOW_FLAG, UNLOCKED_FLAG, UNSANDBOXED_FLAG, NO_SKILLS_FLAG, CALIBRATION_FLAG]);
 
 // All the work is in `main`, which returns its exit status or throws `Exit`. Usage errors and --dry-run
 // start no child and install no signal handler: a signal there has Node's default effect. The first
@@ -92,14 +95,18 @@ async function main(): Promise<number> {
   if (command === 'preflight' || command === 'run') {
     const given: Array<[string, string]> = [];
     for (const f of ['--runs-dir', '--out', '--skills-dir', BUILTINS_FLAG] as const) if (single[f] !== undefined) given.push([f, single[f]]);
-    const bin = single['--claude-bin'];
-    if (bin !== undefined && bin.includes(sep)) given.push(['--claude-bin', bin]);
+    for (const f of ['--claude-bin', '--codex-bin'] as const) {
+      const bin = single[f];
+      if (bin !== undefined && bin.includes(sep)) given.push([f, bin]);
+    }
     for (const p of multi['--protect'] ?? []) given.push(['--protect', p]);
     const problems = [...given.map(([f, v]) => userPathProblem(f, v)), ...envPathProblems()].filter((p) => p !== null);
     if (problems.length > 0) usage(problems.join('\n'));
   }
   if (command === 'preflight') {
-    const items = await preflight({ network, builtinsFile: single[BUILTINS_FLAG], claudeBin: single['--claude-bin'], skillsDir: single['--skills-dir'] ?? null, noSkills, runsDir: resolve(single['--runs-dir'] ?? defaultRunsRoot()), protect: (multi['--protect'] ?? []).map((p) => realish(p)) });
+    const pfDriver = single['--driver'] ?? 'claude-code';
+    if (pfDriver !== 'claude-code' && pfDriver !== 'codex') usage('preflight --driver must be claude-code or codex');
+    const items = await preflight({ driver: pfDriver, codexBin: single['--codex-bin'], network, builtinsFile: single[BUILTINS_FLAG], claudeBin: single['--claude-bin'], skillsDir: single['--skills-dir'] ?? null, noSkills, runsDir: resolve(single['--runs-dir'] ?? defaultRunsRoot()), protect: (multi['--protect'] ?? []).map((p) => realish(p)) });
     for (const it of items) say(1, `${it.ok ? 'PASS' : 'FAIL'} ${it.name}: ${it.detail}`);
     // Not a check: which tasks start from a seeded pack, by name only.
     for (const line of listTasks(join(REPO_ROOT, 'tasks')).map(repairLine)) if (line !== null) say(1, `repair task ${line}`);
@@ -112,7 +119,13 @@ async function main(): Promise<number> {
   if (single[BUILTINS_FLAG] !== undefined) usage(`${BUILTINS_FLAG} is for preflight only; a run uses the tracked built-ins file`);
 
   const driverName = single['--driver'];
-  if (driverName !== 'fake' && driverName !== 'claude-code') usage('--driver must be fake or claude-code');
+  if (driverName !== 'fake' && driverName !== 'claude-code' && driverName !== 'codex') usage('--driver must be fake, claude-code or codex');
+  // Every driver but the fake one calls a model and is held to the same guards below.
+  const modelDriver = driverName !== 'fake';
+  const calibration = flags.has(CALIBRATION_FLAG);
+  if (calibration && driverName !== 'codex') usage(`${CALIBRATION_FLAG} is for --driver codex only`);
+  if (single['--codex-bin'] !== undefined && driverName !== 'codex') usage('--codex-bin is for --driver codex');
+  if (single['--claude-bin'] !== undefined && driverName === 'codex') usage('--claude-bin is for --driver claude-code; use --codex-bin');
   const repeat = Number(single['--repeat'] ?? '1');
   if (!Number.isInteger(repeat) || repeat < 1) usage('--repeat must be a positive integer');
   const timeoutMin = Number(single['--timeout-min'] ?? '30');
@@ -137,6 +150,7 @@ async function main(): Promise<number> {
   let sandbox: SandboxSetup | null = null;
   let sandboxRec: SandboxRecord | null = null;
   let builtins: DriverBuiltins | null = null;
+  let prices: PriceTable | null = null;
   const skillsDir = single['--skills-dir'] ? resolve(single['--skills-dir']) : null;
   if (skillsDir && !existsSync(skillsDir)) usage(`no such skills dir ${skillsDir}`);
   // Skills are installed exactly or not at all: refuse before any run starts.
@@ -159,27 +173,38 @@ async function main(): Promise<number> {
     makeDriver = (t) => new FakeDriver(roots.get(t.task.id)!);
   } else {
     // Before anything is started or written: an agent runs only on the supported platforms.
-    const refused = platformRefusal('pnpm bench run --driver claude-code');
+    const refused = platformRefusal(`pnpm bench run --driver ${driverName}`);
     if (refused !== null) usage(refused);
     if (single['--solution']) usage('--solution is for the fake driver');
-    models = multi['--model'] ?? usage('--driver claude-code needs --model');
+    models = multi['--model'] ?? usage(`--driver ${driverName} needs --model`);
     // Never without skills by accident: no skills is asked for by name.
-    if (!skillsDir && !noSkills) usage(`--driver claude-code needs --skills-dir, or ${NO_SKILLS_FLAG} for an ablation run`);
+    if (!skillsDir && !noSkills) usage(`--driver ${driverName} needs --skills-dir, or ${NO_SKILLS_FLAG} for an ablation run`);
     // The leak check needs the spec checkout to protect; without it a read of hidden references would look clean.
-    if (!multi['--protect']) usage('--driver claude-code needs --protect <spec repository checkout> for the leak check');
+    if (!multi['--protect']) usage(`--driver ${driverName} needs --protect <spec repository checkout> for the leak check`);
     // No default: what one agent run may spend is always stated, on the dry run too.
-    if (costCap === null) usage(`--driver claude-code needs ${COST_FLAG} <amount>, the spend at which one agent run is stopped`);
-    // Read and checked once, before anything is started or written; every run looks its version up in this value.
-    try { builtins = loadBuiltins(); } catch (e) { usage(`refusing to start: cannot read the driver built-ins: ${(e as Error).message}`); }
-    // A runner-installed skill must never share a name with a driver built-in: the record could not tell them apart.
-    let names: string[] = [];
-    try { if (skillsDir) names = listSkills(skillsDir); } catch { /* refused below, by the skills checks */ }
-    const clash = collisions(names, builtins);
-    if (clash.length > 0) usage(`refusing to start: installed skill names also built into claude-code: ${clash.join(', ')}`);
+    if (costCap === null) usage(`--driver ${driverName} needs ${COST_FLAG} <amount>, the spend at which one agent run is stopped`);
+    if (driverName === 'claude-code') {
+      // Read and checked once, before anything is started or written; every run looks its version up in this value.
+      try { builtins = loadBuiltins(); } catch (e) { usage(`refusing to start: cannot read the driver built-ins: ${(e as Error).message}`); }
+      // A runner-installed skill must never share a name with a driver built-in: the record could not tell them apart.
+      let names: string[] = [];
+      try { if (skillsDir) names = listSkills(skillsDir); } catch { /* refused below, by the skills checks */ }
+      const clash = collisions(names, builtins);
+      if (clash.length > 0) usage(`refusing to start: installed skill names also built into claude-code: ${clash.join(', ')}`);
+    } else {
+      // Codex's own sandbox is off (it runs inside this runner's), so it never runs without ours.
+      if (flags.has(UNSANDBOXED_FLAG)) usage(`--driver codex cannot run ${UNSANDBOXED_FLAG}: its own sandbox is switched off for ours`);
+      if (effort !== null && !EFFORT.test(effort)) usage('--effort for --driver codex must be plain lower-case letters');
+      try { prices = loadPrices(); } catch (e) { usage(`refusing to start: cannot read the codex price table: ${(e as Error).message}`); }
+      // A calibration run is one run, kept whole for study.
+      if (calibration && (tasks.length !== 1 || models.length !== 1 || repeat !== 1)) usage(`${CALIBRATION_FLAG} takes exactly one --task, one --model and --repeat 1`);
+    }
     // Nothing enforces a network mode without the sandbox: such a record says open, and asking for a mode there is a mistake.
     if (flags.has(UNSANDBOXED_FLAG) && networkArg !== undefined) usage(`${NETWORK_FLAG} needs the sandbox; ${UNSANDBOXED_FLAG} runs are recorded as network open`);
     solution = 'agent';
-    makeDriver = (_t, python) => new ClaudeCodeDriver({ bin: agentBin ?? single['--claude-bin'], forbidden: [runsRoot], pythonEnv: python === null ? null : { dir: envDir, info: python }, sandbox, sandboxRecord: sandboxRec, maxCost: costCap, builtins });
+    makeDriver = driverName === 'codex'
+      ? (_t, python) => new CodexDriver({ bin: agentBin ?? single['--codex-bin'], forbidden: [runsRoot], pythonEnv: python === null ? null : { dir: envDir, info: python }, sandbox, sandboxRecord: sandboxRec, maxCost: costCap, prices, keepSessions: calibration })
+      : (_t, python) => new ClaudeCodeDriver({ bin: agentBin ?? single['--claude-bin'], forbidden: [runsRoot], pythonEnv: python === null ? null : { dir: envDir, info: python }, sandbox, sandboxRecord: sandboxRec, maxCost: costCap, builtins });
   }
 
   // A default id has a random suffix, so runners started in the same second do not collide; the
@@ -204,13 +229,21 @@ async function main(): Promise<number> {
     say(1, `models: ${models.join(', ')}`);
     say(1, `repeats: ${repeat}`);
     if (noSkills) say(1, 'skills: none (--no-skills)');
+    if (driverName === 'codex') say(1, CODEX_CALIBRATED ? 'codex driver: calibrated' : `codex driver: not calibrated; a real run needs ${CALIBRATION_FLAG}${calibration ? ' (given)' : ''}`);
     say(1, `${tasks.length} tasks x ${models.length} models x ${repeat} repeats = ${plan.length} agent runs`);
     if (costCap !== null) say(1, `cost cap: ${costCap.text} USD per agent run; budget ${formatCents(costCap.cents * plan.length)} USD in total (cap × runs); a run can pass its cap by its last request`);
     say(1, 'dry run: nothing started');
     return 0;
   }
 
-  const refusal = spendGuard(driverName === 'claude-code', flags.has(ALLOW_FLAG), process.env);
+  // Before every other guard: an uncalibrated driver makes one calibration run at most, asked for by name.
+  if (driverName === 'codex' && !CODEX_CALIBRATED && !calibration) {
+    say(2, `refusing to start: the codex driver is not calibrated yet. One real run to calibrate it needs ${CALIBRATION_FLAG} (one task, one model, one repeat); see the README.`);
+    throw new Exit(2);
+  }
+  // A model the price table does not hold cannot be priced, so its cap cannot be enforced.
+  if (driverName === 'codex') for (const m of models) { const why = priceRefusal(prices!, m ?? ''); if (why !== null) { say(2, `refusing to start: ${why}`); throw new Exit(2); } }
+  const refusal = spendGuard(modelDriver, flags.has(ALLOW_FLAG), process.env);
   if (refusal) {
     say(2, refusal);
     throw new Exit(2);
@@ -220,9 +253,14 @@ async function main(): Promise<number> {
     say(2, `refusing to start: neither ${AUTH_VARS.join(' nor ')} is set to a non-empty value in the environment`);
     throw new Exit(2);
   }
+  // The codex driver authenticates with an API key from this one variable, and nothing else.
+  if (driverName === 'codex' && (process.env[CODEX_AUTH_VAR] ?? '') === '') {
+    say(2, `refusing to start: ${CODEX_AUTH_VAR} is not set to a non-empty value in the environment`);
+    throw new Exit(2);
+  }
   // Beside the spend guard, not instead of it: a model run needs the agent's Python environment to match the lock.
   let pythonBaseline: EnvDigest | null = null;
-  if (driverName === 'claude-code') {
+  if (modelDriver) {
     const env = checkPythonEnv({ envDir });
     pythonBaseline = env.digest;
     if (!env.ok || env.info === null || env.digest === null) {
@@ -237,9 +275,9 @@ async function main(): Promise<number> {
   let skillsLock: LoadedSkillsLock | null = null;
   if (skillsDir) {
     try { skillsLock = loadSkillsLock(); } catch (e) {
-      if (driverName === 'claude-code') usage(`refusing to start: cannot read the skills lock ${SKILLS_LOCK_FILE}: ${(e as Error).message}`);
+      if (modelDriver) usage(`refusing to start: cannot read the skills lock ${SKILLS_LOCK_FILE}: ${(e as Error).message}`);
     }
-    if (skillsLock !== null && driverName === 'claude-code' && !flags.has(UNLOCKED_FLAG)) {
+    if (skillsLock !== null && modelDriver && !flags.has(UNLOCKED_FLAG)) {
       const { problems } = checkSkillsDir(skillsDir, skillsLock.lock);
       if (problems.length > 0) usage(`refusing to start: ${skillsDir} does not match the skills lock ${SKILLS_LOCK_FILE}: ${problems.join('; ')}. Check it with pnpm bench:skills --check, or pass ${UNLOCKED_FLAG} for an experiment.`);
     }
@@ -247,20 +285,21 @@ async function main(): Promise<number> {
 
   // Claude Code reads instruction, settings and MCP files from every directory above its start directory: refuse such a runs root.
   const inherited = ancestorContext(runsRoot);
-  if (inherited !== null) usage(`refusing to start: the runs directory ${runsRoot} is below ${inherited}, which Claude Code would load as context the record does not declare`);
+  if (inherited !== null) usage(`refusing to start: the runs directory ${runsRoot} is below ${inherited}, which the agent would load as context the record does not declare`);
 
   // Beside every guard above, not instead of one: a model run starts only inside the operating system
   // sandbox, proven by probes in this very invocation, unless --unsandboxed asks for an experiment. A refusal writes nothing.
-  if (driverName === 'claude-code') {
+  if (modelDriver) {
     const unsandboxed = flags.has(UNSANDBOXED_FLAG);
     const refusedHere = sandboxRefusal(process.platform, unsandboxed);
     if (refusedHere !== null) { say(2, refusedHere); throw new Exit(2); }
-    try { agentBin = resolveAgentBin(single['--claude-bin'] ?? 'claude', process.env.PATH, [runsRoot, envDir]); } catch (e) {
+    const binName = driverName === 'codex' ? single['--codex-bin'] ?? 'codex' : single['--claude-bin'] ?? 'claude';
+    try { agentBin = resolveAgentBin(binName, process.env.PATH, [runsRoot, envDir]); } catch (e) {
       if (!unsandboxed) { say(2, `refusing to start: ${(e as Error).message}`); throw new Exit(2); }
     }
     if (unsandboxed) sandboxRec = sandboxRecord(null, []);
     else {
-      const prepared = await prepareSandbox({ claudeBin: agentBin!, envDir, protect, runsRoot, outRoot, network });
+      const prepared = await prepareSandbox({ claudeBin: agentBin!, envDir, protect, runsRoot, outRoot, network, ...(driverName === 'codex' ? { allowList: CODEX_NETWORK_FILE } : {}) });
       if (prepared.setup === null) { say(2, `refusing to start: the sandbox cannot be set up safely: ${prepared.problems.join('; ')}`); throw new Exit(2); }
       const probes = await runSandboxProbes(prepared.setup);
       for (const p of probes) say(2, `${p.ok ? 'PASS' : 'FAIL'} ${p.name}: ${p.detail}`);
@@ -296,11 +335,12 @@ async function main(): Promise<number> {
     let end: MatrixEnd = { planned: items.length, started: items.length, stopped: null };
     // One run that throws (for example its result directory cannot be created) is reported and skipped: the rest and the summary still run.
     const records = await runBatch(items, {
-      runId, runsRoot, outRoot, protect, keepWorkdirs: flags.has('--keep-workdirs'),
+      // A calibration run keeps its work directory for study.
+      runId, runsRoot, outRoot, protect, keepWorkdirs: flags.has('--keep-workdirs') || calibration, calibration,
       solution, effort, maxCostUsd: costCap?.usd ?? null, skillsDir, player, timeoutMs: timeoutMin * 60_000, makeDriver: ({ task }, python) => makeDriver(task, python),
       // Checked again just before and just after every agent: the environment is shared and the agent can write to it.
       // Always against the digest measured above and kept in memory, never the stored file the agent could rewrite.
-      checkPython: driverName === 'claude-code' ? () => checkPythonEnv({ envDir, baseline: pythonBaseline! }) : undefined,
+      checkPython: modelDriver ? () => checkPythonEnv({ envDir, baseline: pythonBaseline! }) : undefined,
       // The fake driver measures no agent, so its skills are not held to the lock; unlocked means only that the flag was passed.
       skillsLock: skillsLock === null ? null : { loaded: skillsLock, unlocked: flags.has(UNLOCKED_FLAG), enforced: driverName !== 'fake' },
       noSkills,

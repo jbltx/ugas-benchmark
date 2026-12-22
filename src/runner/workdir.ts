@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contains } from '../paths.ts';
-import { CLAUDE_CODE_FOLDERS } from './folders.ts';
+import { CLAUDE_CODE_FOLDERS, CODEX_FOLDERS } from './folders.ts';
 
 export const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -48,8 +48,9 @@ export function gitWorkTree(path: string): string | null {
  * - `.claude/` (project skills "in every parent directory up to the repository root", settings,
  *   rules, hooks, agents, output styles): https://code.claude.com/docs/en/skills.md, https://code.claude.com/docs/en/settings.md
  * - `.mcp.json` (project MCP servers; also ignored through `--strict-mcp-config`).
+ * - Codex: `AGENTS.md`, `.agents/` (project skills in every parent: https://learn.chatgpt.com/docs/build-skills) and `.codex/`.
  */
-export const ANCESTOR_CONTEXT = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', CLAUDE_CODE_FOLDERS.configDir, '.mcp.json'];
+export const ANCESTOR_CONTEXT = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', CLAUDE_CODE_FOLDERS.configDir, '.mcp.json', CODEX_FOLDERS.configDir, '.codex'];
 
 /**
  * The first such entry found in `dir` (which need not exist yet) or any directory above it up to

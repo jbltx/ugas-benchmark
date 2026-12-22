@@ -41,6 +41,9 @@ export function parseCostCap(text: string): CostCap | string {
 /** The variables a model run can authenticate with, checked by name only. */
 export const AUTH_VARS = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'] as const;
 
+/** The one variable a codex run authenticates with: an OpenAI API key, passed to the Codex process only. */
+export const CODEX_AUTH_VAR = 'CODEX_API_KEY';
+
 /** The names of the authentication variables set to a non-empty value. Never a value or its length. */
 export function authVarsPresent(env: NodeJS.ProcessEnv): string[] {
   return AUTH_VARS.filter((k) => typeof env[k] === 'string' && env[k] !== '');
