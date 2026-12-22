@@ -16,28 +16,28 @@
   "entities": [
     {
       "kind": "attribute_set",
-      "Name": "FighterAttributes"
+      "name": "FighterAttributes"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Bolt"
+      "name": "GA_Bolt"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Ward"
+      "name": "GA_Ward"
     },
     {
       "kind": "gameplay_effect",
-      "Name": "GE_BoltHit",
+      "name": "GE_BoltHit",
       "contains": {
-        "Executions": {
-          "CalculatorClass": "ExecCalc_ShieldAbsorb"
+        "executions": {
+          "calculatorClass": "ExecCalc_ShieldAbsorb"
         }
       }
     },
     {
       "kind": "gameplay_controller",
-      "Name": "GC_Fighter"
+      "name": "GC_Fighter"
     }
   ]
 }

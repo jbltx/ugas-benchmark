@@ -15,35 +15,35 @@
   "entities": [
     {
       "kind": "attribute_set",
-      "Name": "CabAttributes"
+      "name": "CabAttributes"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_PickUp"
+      "name": "GA_PickUp"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_DropOff"
+      "name": "GA_DropOff"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_NearMiss"
+      "name": "GA_NearMiss"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Crash"
+      "name": "GA_Crash"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Boost"
+      "name": "GA_Boost"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Refuel"
+      "name": "GA_Refuel"
     },
     {
       "kind": "gameplay_controller",
-      "Name": "GC_Cab"
+      "name": "GC_Cab"
     }
   ]
 }

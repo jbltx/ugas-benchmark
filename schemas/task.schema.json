@@ -51,14 +51,14 @@
             "additionalProperties": false,
             "required": [
               "kind",
-              "Name"
+              "name"
             ],
             "properties": {
               "kind": {
                 "type": "string",
                 "minLength": 1
               },
-              "Name": {
+              "name": {
                 "type": "string",
                 "minLength": 1
               },

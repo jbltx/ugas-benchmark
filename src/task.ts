@@ -12,7 +12,7 @@ export type Difficulty = 'easy' | 'medium' | 'hard';
  * `contains` maps a list field to a string it must hold, or to a subset one of its
  * mapping entries must match.
  */
-export interface EntityRequirement { kind: string; Name: string; fields?: Record<string, unknown>; contains?: Record<string, unknown> }
+export interface EntityRequirement { kind: string; name: string; fields?: Record<string, unknown>; contains?: Record<string, unknown> }
 
 export interface TaskJson {
   id: string;

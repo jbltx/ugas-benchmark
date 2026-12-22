@@ -12,31 +12,31 @@
   "entities": [
     {
       "kind": "attribute_set",
-      "Name": "HeroAttributes"
+      "name": "HeroAttributes"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_PickupGrowth"
+      "name": "GA_PickupGrowth"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_PickupBlaster"
+      "name": "GA_PickupBlaster"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_PickupStar"
+      "name": "GA_PickupStar"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_HazardHit"
+      "name": "GA_HazardHit"
     },
     {
       "kind": "gameplay_ability",
-      "Name": "GA_Shot"
+      "name": "GA_Shot"
     },
     {
       "kind": "gameplay_controller",
-      "Name": "GC_Hero"
+      "name": "GC_Hero"
     }
   ]
 }
