@@ -82,6 +82,8 @@ export interface AgentDriver {
   readonly python?: PythonInfo | null;
   /** True when each run needs a private directory from the runner (see `AgentRunRequest.privateDir`). */
   readonly usesPrivateDir?: boolean;
+  /** False when the transcript is not one the timeline reader understands: the runner then writes no timeline. Absent means true. */
+  readonly derivesTimeline?: boolean;
   /** The sandbox the agent ran in, recorded with every result; absent or null when the driver gives none (the fake driver). */
   readonly sandbox?: SandboxRecord | null;
   /** The sandbox's resolved roots, which the runner folds into each run's `RunRoots`; absent or null when unsandboxed. */

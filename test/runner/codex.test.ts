@@ -1,18 +1,19 @@
 // The codex driver, with no model call: a stub executable prints hand-written, uncalibrated event lines.
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadUgasJsPlayer } from '../../src/players/ugas-js.ts';
 import { validateResult } from '../../src/result.ts';
 import { claudeArgs, claudePermissions, commandAccess, ENV_PASS } from '../../src/runner/claude-code.ts';
-import { codexArgs, codexCost, CodexDriver, codexEnv, codexTokens, CODEX_OVERRIDES, keepSessionFiles, loadPrices, parseCodexStream, parseCodexVersion, priceRefusal, rolloutUsage, unwrapShell, type PriceTable } from '../../src/runner/codex.ts';
+import { adminConfigRefusal, codexArgs, codexCost, CodexDriver, codexEnv, codexTokens, CODEX_OVERRIDES, keepSessionFiles, loadPrices, sessionsUsage, parseCodexStream, parseCodexVersion, priceRefusal, rolloutUsage, unwrapShell, type PriceTable } from '../../src/runner/codex.ts';
 import { CODEX_FOLDERS } from '../../src/runner/folders.ts';
 import { parseCostCap } from '../../src/runner/guard.ts';
 import { CODEX_NETWORK_FILE, loadAllowList } from '../../src/runner/network.ts';
 import { runOne } from '../../src/runner/run.ts';
 import { ancestorContext } from '../../src/runner/workdir.ts';
 import { listTasks } from '../../src/task.ts';
+import { TIMELINE_FILE } from '../../src/timeline.ts';
 import { fakeSkills, stubExecutable, tmp } from './helpers.ts';
 
 const fixture = (name: string): string => readFileSync(fileURLToPath(new URL(`./fixtures/codex/${name}`, import.meta.url)), 'utf8').split('\n').filter((l) => !l.startsWith('//')).join('\n');
@@ -225,6 +226,65 @@ describe('codex driver runs (stub binary)', () => {
     expect(info.error).toContain('cost cap could not be enforced');
   }, 20_000);
 
+  it('stops a run whose usage was read once and then can no longer be read', async () => {
+    // One valid sample, then the rollout file is removed: the old total must not keep the cap looking alive.
+    const bin = stubExecutable(`
+const fs = require('node:fs'); const path = require('node:path');
+if (process.argv[2] === '--version') { console.log('codex-cli 9.9.9'); process.exit(0); }
+const dir = path.join(process.env.CODEX_HOME, 'sessions', '2026'); fs.mkdirSync(dir, { recursive: true });
+fs.writeFileSync(path.join(dir, 'rollout-x.jsonl'), ${JSON.stringify(tokenLine(10, 1))} + '\\n');
+process.stdout.write('{"type":"thread.started","thread_id":"t"}\\n');
+setTimeout(() => fs.rmSync(path.join(dir, 'rollout-x.jsonl')), 200);
+setTimeout(() => process.exit(0), 15000);`);
+    const info = await new CodexDriver({ bin, maxCost: cap('2'), prices: PRICES, pollMs: 20, graceMs: 200, usageGraceMs: 400 }).run(req(dirs()));
+    expect(info.exit).toBe('error');
+    expect(info.error).toContain('cost cap could not be enforced');
+    expect(info.wall_time_s).toBeLessThan(10);
+  }, 20_000);
+
+  it('lets a run go on while its rollout file is readable but idle', async () => {
+    const info = await new CodexDriver({ bin: stub(STREAM, { rollout: [tokenLine(10, 1)], sleepMs: 1500 }), maxCost: cap('2'), prices: PRICES, pollMs: 20, graceMs: 200, usageGraceMs: 400 }).run(req(dirs()));
+    expect(info).toMatchObject({ exit: 'ok', error: null });
+  }, 20_000);
+
+  it('refuses to start while the administrative config folder exists', async () => {
+    const d = dirs();
+    const admin = tmp();
+    expect(adminConfigRefusal(admin)).toContain('exists');
+    expect(adminConfigRefusal(join(admin, 'absent'))).toBeNull();
+    const info = await new CodexDriver({ bin: stub(STREAM), maxCost: cap('1'), prices: PRICES, adminDir: admin }).run(req(d));
+    expect(info.exit).toBe('error');
+    expect(info.error).toContain(`${admin} exists`);
+    expect(existsSync(join(d.workdir, 'stub-call.json'))).toBe(false);
+  });
+
+  it('reads and keeps no session file through a link out of the private directory', () => {
+    // The links point at a harmless temp folder holding a session-like file.
+    const outside = tmp();
+    mkdirSync(join(outside, 'sessions', '2026'), { recursive: true });
+    writeFileSync(join(outside, 'sessions', '2026', 'other.jsonl'), tokenLine(5, 5) + '\n');
+    writeFileSync(join(outside, 'loose.jsonl'), tokenLine(7, 7) + '\n');
+    // `sessions` itself a link.
+    const a = tmp();
+    mkdirSync(join(a, 'codex'));
+    symlinkSync(join(outside, 'sessions'), join(a, 'codex', 'sessions'));
+    // A parent (`codex`) a link.
+    const b = tmp();
+    symlinkSync(outside, join(b, 'codex'));
+    // A folder and a file inside the real `sessions` that are links.
+    const c = tmp();
+    mkdirSync(join(c, 'codex', 'sessions'), { recursive: true });
+    symlinkSync(join(outside, 'sessions', '2026'), join(c, 'codex', 'sessions', '2026'));
+    symlinkSync(join(outside, 'loose.jsonl'), join(c, 'codex', 'sessions', 'loose.jsonl'));
+    for (const root of [a, b, c]) {
+      const sessions = join(root, 'codex', 'sessions');
+      expect(sessionsUsage(sessions, root)).toBeNull();
+      const dest = join(tmp(), 'kept');
+      expect(keepSessionFiles(sessions, dest, [KEY], root)).toBe('calibration: no Codex session file was found');
+      expect(existsSync(dest)).toBe(false);
+    }
+  });
+
   it('keeps session files for a calibration run, never one holding a secret value', () => {
     const from = tmp();
     mkdirSync(join(from, 'a'));
@@ -259,6 +319,13 @@ describe('codex through runOne', () => {
     expect(record.run.calibration).toBeUndefined();
     expect(allText(runDir)).not.toContain(KEY);
     expect(JSON.stringify(record)).not.toContain(KEY);
+  });
+
+  it('writes no timeline: the timeline reader does not understand a codex transcript', async () => {
+    const { record, runDir } = await run(fakeSkills());
+    expect(validateResult(record)).toBe(true);
+    expect(existsSync(join(runDir, TIMELINE_FILE))).toBe(false);
+    expect(record.run.error ?? '').not.toContain('no timeline');
   });
 
   it('installs nothing with --no-skills', async () => {

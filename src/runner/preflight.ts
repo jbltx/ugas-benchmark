@@ -4,7 +4,7 @@
 // directory on PATH) for the agent binary, the agent's (the verified Python environment's bin first)
 // for its python3, so a dependency reachable only through a variable the agent does not get (such as
 // PYTHONPATH) fails here.
-import { accessSync, constants, lstatSync } from 'node:fs';
+import { accessSync, constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { agentEnv, resolveAgentBin, runTracked } from './claude-code.ts';
@@ -13,7 +13,7 @@ import { VERSION } from '@ugas/spec';
 import { PINNED_VERSION } from './protocol.ts';
 import { checkPythonEnv, envBin, envPython, pythonEnvDir, type EnvCheck } from './python-env.ts';
 import { authVarsPresent, AUTH_VARS, CODEX_AUTH_VAR } from './guard.ts';
-import { CODEX_CALIBRATED, CALIBRATION_FLAG, loadPrices, parseCodexVersion, PRICES_FILE } from './codex.ts';
+import { adminConfigRefusal, CODEX_ADMIN_DIR, CODEX_CALIBRATED, CALIBRATION_FLAG, loadPrices, parseCodexVersion, PRICES_FILE } from './codex.ts';
 import { CODEX_NETWORK_FILE } from './network.ts';
 import { listSkills } from './skills.ts';
 import { BUILTINS_FILE, builtinsFor, collisions, loadBuiltins, noEntryMessage } from './builtins.ts';
@@ -66,7 +66,7 @@ export async function preflight(options: { driver?: 'claude-code' | 'codex'; cod
   const forbidden = [envDir, ...(options.runsDir ? [options.runsDir] : [])];
   const codex = options.driver === 'codex';
   let agentBin: string | null = null;
-  if (codex) agentBin = await codexItems(items, options.codexBin ?? 'codex', forbidden, options.adminDir ?? '/etc/codex');
+  if (codex) agentBin = await codexItems(items, options.codexBin ?? 'codex', forbidden, options.adminDir ?? CODEX_ADMIN_DIR);
   else {
     let claude: { ok: boolean; out: string };
     try { agentBin = resolveAgentBin(options.claudeBin ?? 'claude', process.env.PATH, forbidden); claude = await runIn(agentBin, ['--version'], null, forbidden); } catch (e) { claude = { ok: false, out: (e as Error).message }; }
@@ -213,9 +213,8 @@ async function codexItems(items: PreflightItem[], bin: string, forbidden: string
   } catch (e) {
     items.push({ name: 'codex cost cap', ok: false, detail: `cannot read the price table: ${(e as Error).message}` });
   }
-  let admin = false;
-  try { lstatSync(adminDir); admin = true; } catch { /* absent */ }
-  items.push({ name: 'codex admin config', ok: !admin, detail: admin ? `${adminDir} exists: Codex would load its skills and requirements, which no flag excludes` : `${adminDir} absent` });
+  const admin = adminConfigRefusal(adminDir);
+  items.push({ name: 'codex admin config', ok: admin === null, detail: admin ?? `${adminDir} absent` });
   const set = (process.env[CODEX_AUTH_VAR] ?? '') !== '';
   items.push({ name: 'authentication variable', ok: true, detail: set ? `set: ${CODEX_AUTH_VAR}` : `${CODEX_AUTH_VAR} is not set; a real run refuses without it` });
   items.push({ name: 'codex calibration', ok: true, detail: CODEX_CALIBRATED ? 'calibrated' : `not calibrated: a real run needs ${CALIBRATION_FLAG}` });
