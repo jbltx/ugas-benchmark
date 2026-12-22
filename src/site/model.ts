@@ -223,12 +223,13 @@ export function summarise(rel: string, slug: string, r: ResultRecord): RunSummar
  * `@ugas/spec` version graded against (`spec`) and the runtime that played the scenarios (`runtime` name
  * and version) are part of it too: a change to any of them changes what a pass means, so runs from before
  * and after are never pooled. A record without one (older records, the fake driver) has null for it.
- * A `--no-skills` run adds one more part, so it is its own configuration while every other id stays as it was.
+ * A `--no-skills` run adds one more part, so it is its own configuration while every other id stays as it was;
+ * a `--closed-book` run adds another, so it is apart from both.
  */
 export function configId(r: ResultRecord): string {
   const d = r.run.driver;
   const rt = r.runtime;
-  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version, ...(r.run.skills_lock === NO_SKILLS ? [NO_SKILLS] : [])]));
+  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version, ...(r.run.skills_lock === NO_SKILLS ? [NO_SKILLS] : []), ...(r.run.closed_book === true ? ['closed-book'] : [])]));
 }
 
 /**
@@ -334,11 +335,14 @@ export function fmtCap(n: number): string {
 export function configKey(r: ResultRecord): string {
   const d = r.run.driver;
   const driver = d === null ? 'no driver' : `${d.name} ${d.version ?? '(version unknown)'}`;
-  return `${r.run.model ?? '(no model)'}${r.run.effort === null ? '' : ` (effort ${r.run.effort})`}, ${driver}${r.run.max_cost_usd === null ? '' : `, cost cap ${fmtCap(r.run.max_cost_usd)}`}${r.run.skills_lock === NO_SKILLS ? NO_SKILLS_SUFFIX : ''}`;
+  return `${r.run.model ?? '(no model)'}${r.run.effort === null ? '' : ` (effort ${r.run.effort})`}, ${driver}${r.run.max_cost_usd === null ? '' : `, cost cap ${fmtCap(r.run.max_cost_usd)}`}${ablationSuffix(r)}`;
 }
 
 /** The end of the label of a run made with no skills. */
 export const NO_SKILLS_SUFFIX = ', no skills';
+/** The end of the label of a `--closed-book` run (which has no skills too). */
+export const CLOSED_BOOK_SUFFIX = ', closed book';
+const ablationSuffix = (r: ResultRecord): string => r.run.closed_book === true ? CLOSED_BOOK_SUFFIX : r.run.skills_lock === NO_SKILLS ? NO_SKILLS_SUFFIX : '';
 
 /** Each flag the run page shows, in a fixed order; empty when none applies. */
 export function flagsOf(r: ResultRecord): string[] {
@@ -357,7 +361,8 @@ export function flagsOf(r: ResultRecord): string[] {
     out.push(`network: ${s.network.mode}`);
   }
   const lock = r.run.skills_lock;
-  if (lock === NO_SKILLS) out.push('no skills');
+  if (r.run.closed_book === true) out.push('closed book');
+  else if (lock === NO_SKILLS) out.push('no skills');
   else if (lock === null) out.push('no skills lock');
   else {
     if (!lock.matches) out.push('skills off the lock');
@@ -550,15 +555,16 @@ export function siteData(input: RunSummary[], preview: boolean): SiteData {
   const costOf = new Map([...byConfig].map(([id, rs]) => [id, medianCost(rs)]));
   const ids = [...byConfig.keys()].sort((a, b) => compareCost(costOf.get(a)!, costOf.get(b)!) || compareStrings(byConfig.get(a)![0].config, byConfig.get(b)![0].config) || compareStrings(a, b));
   // Configurations that share a label get, in words, each part of `config_words` that differs among them.
-  // A no-skills row is compared with the rows of its label without `, no skills`, and keeps that part last.
-  const baseOf = (config: string): string => config.endsWith(NO_SKILLS_SUFFIX) ? config.slice(0, -NO_SKILLS_SUFFIX.length) : config;
+  // A no-skills or closed-book row is compared with the rows of its label without that part, and keeps it last.
+  const suffixOf = (config: string): string => [NO_SKILLS_SUFFIX, CLOSED_BOOK_SUFFIX].find((x) => config.endsWith(x)) ?? '';
+  const baseOf = (config: string): string => config.slice(0, config.length - suffixOf(config).length);
   const byLabel = groupBy(ids, (id) => baseOf(byConfig.get(id)![0].config));
   const worded = new Map(ids.map((id) => {
     const first = byConfig.get(id)![0];
     const base = baseOf(first.config);
     const peers = byLabel.get(base)!;
     const words = peers.length < 2 ? [] : first.config_words.filter((w, i) => new Set(peers.map((p) => byConfig.get(p)![0].config_words[i])).size > 1);
-    return [id, words.length === 0 ? first.config : `${base}, ${words.join(', ')}${base === first.config ? '' : NO_SKILLS_SUFFIX}`];
+    return [id, words.length === 0 ? first.config : `${base}, ${words.join(', ')}${suffixOf(first.config)}`];
   }));
   const label = distinctLabels(worded, (id) => `config ${id}`, 'config', (id) => id);
   const configs = ids.map((id) => label.get(id)!);

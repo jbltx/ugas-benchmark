@@ -13,7 +13,7 @@ import { envPython, runnerPath, scanEnv, sha256Hex } from './python-env.ts';
 import { isInside, makeOwnedDir, realish, removeOwnedDir, REPO_ROOT, type OwnedDir } from './workdir.ts';
 import type { NetworkContact, SandboxRecord } from '../result.ts';
 import { decide, deniedTarget, ownRoots, rootName, runRoots, workConfig, type RunRoots } from './roots.ts';
-import { loadAllowList, SPEC_HOST, type AllowEntry, type AllowList, type NetworkMode, type ProxyLogEntry } from './network.ts';
+import { closedBookList, loadAllowList, SPEC_HOST, type AllowEntry, type AllowList, type NetworkMode, type ProxyLogEntry } from './network.ts';
 import { startProxy, type ProxyOptions, type RunProxy } from './proxy.ts';
 
 export const BACKEND = 'macos-sandbox-exec';
@@ -65,7 +65,7 @@ export interface SandboxSetup {
 }
 
 /** `proxied`: the profile allows only the run's own proxy, which enforces `allow`. `open`: any host, `allow` null. */
-export interface SandboxNetwork { mode: NetworkMode; allow: AllowList | null }
+export interface SandboxNetwork { mode: NetworkMode; allow: AllowList | null; /** A `--closed-book` batch: `allow` holds no spec site entry. */ closedBook?: boolean }
 
 /** The network part of one run's command line: the mode, and in the proxied mode the port of that run's proxy. */
 export interface RunNetwork { mode: NetworkMode; port: number | null }
@@ -191,12 +191,14 @@ export function setupProblems(r: RunRoots, tmp: string): string[] {
  * path), the Python environment and what its base interpreter reads. Refuses, starting nothing in the
  * sandbox, when a read root would expose a denied place. `protect`: the `--protect` roots.
  */
-export async function prepareSandbox(o: { claudeBin: string; envDir: string; protect: string[]; runsRoot: string; outRoot: string; profile?: string; network?: NetworkMode; allowList?: string }): Promise<{ setup: SandboxSetup | null; problems: string[] }> {
+export async function prepareSandbox(o: { claudeBin: string; envDir: string; protect: string[]; runsRoot: string; outRoot: string; profile?: string; network?: NetworkMode; allowList?: string; closedBook?: boolean }): Promise<{ setup: SandboxSetup | null; problems: string[] }> {
   const problems: string[] = [];
   const mode = o.network ?? 'proxied';
+  if (o.closedBook === true && mode !== 'proxied') return { setup: null, problems: ['a closed-book run needs the proxied network mode: any other mode leaves the spec site reachable'] };
   let network: SandboxNetwork = { mode, allow: null };
   if (mode === 'proxied') {
     try { network = { mode, allow: loadAllowList(o.allowList) }; } catch (e) { return { setup: null, problems: [`cannot read the network allow list: ${(e as Error).message}`] }; }
+    if (o.closedBook === true) network = { mode, allow: closedBookList(network.allow!), closedBook: true };
   }
   const profile = realish(o.profile ?? PROFILE_FILE);
   const envDir = realish(o.envDir);
@@ -700,7 +702,8 @@ export interface NetworkProbeSetup {
 
 /** A real preflight's network probes: a TLS handshake to the spec site through a proxy that allows only it. */
 export function defaultNetworkProbe(n: SandboxNetwork): NetworkProbeSetup {
-  const entry = n.allow?.entries.find((e) => e.host === SPEC_HOST && e.port === 443) ?? null;
+  // A closed-book run's list has no spec site; the probes keep it as their target on their own proxy, which no agent uses.
+  const entry = n.closedBook === true ? { host: SPEC_HOST, port: 443, reason: 'the network probes\' target' } : n.allow?.entries.find((e) => e.host === SPEC_HOST && e.port === 443) ?? null;
   return { allow: entry === null ? [] : [entry], target: entry === null ? null : { host: SPEC_HOST, port: 443, tls: true }, direct: { address: '192.0.2.1', port: 443 }, resolver: '/private/var/run/mDNSResponder' };
 }
 
