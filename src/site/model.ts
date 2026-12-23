@@ -300,11 +300,16 @@ export function protocolWords(r: ResultRecord): string {
   return `protocol ${m === null ? p : m[1]}`;
 }
 
-/** A tarball build's integrity, so a run on a local build never shares a key with a registry run of the same version label; empty for registry builds, so their keys stay as before. */
+/**
+ * A tarball build's integrity, or its recorded commit when it has none (a local directory records no
+ * integrity), so a run on a local build never shares a key with a registry run of the same version label;
+ * empty for registry builds, so their keys stay as before. A tarball build with neither still keys apart
+ * from registry runs, but such builds share one `no-integrity` key with each other: nothing tells them apart.
+ */
 function tarballIdentity(r: ResultRecord): string[] {
   const b = r.run.builds;
   if (b === undefined) return [];
-  const part = (k: string, p: PackageBuild | null | undefined): string[] => (p != null && p.tarball ? [`${k}-tarball`, p.integrity ?? 'no-integrity'] : []);
+  const part = (k: string, p: PackageBuild | null | undefined): string[] => (p != null && p.tarball ? [`${k}-tarball`, p.integrity ?? (p.commit !== undefined ? `commit-${p.commit}` : 'no-integrity')] : []);
   return [...part('spec', b.spec), ...part('runtime', b.runtime)];
 }
 

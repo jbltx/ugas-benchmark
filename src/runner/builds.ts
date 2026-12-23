@@ -14,8 +14,9 @@ type Lock = { importers?: Record<string, { dependencies?: Record<string, { versi
 export function lockedBuild(lock: Lock, name: string): PackageBuild | null {
   const version = lock.importers?.['.']?.dependencies?.[name]?.version;
   if (typeof version !== 'string') return null;
-  // A version such as `1.0.0(peer@1)` carries peer suffixes the `packages` key leaves out.
-  const entry = lock.packages?.[`${name}@${version.replace(/\(.*$/, '')}`];
+  // The exact key first, so a local path such as `file:../spec(1).tgz` stays whole; then without the
+  // peer suffixes a version such as `1.0.0(peer@1)` carries and the `packages` key leaves out.
+  const entry = lock.packages?.[`${name}@${version}`] ?? lock.packages?.[`${name}@${version.replace(/\(.*$/, '')}`];
   const resolution = entry?.resolution ?? {};
   const integrity = typeof resolution.integrity === 'string' ? resolution.integrity : null;
   // A registry package has only an integrity; a local tarball or folder has a `tarball` or `directory` field, or a `file:` version.

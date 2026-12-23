@@ -71,6 +71,11 @@ describe('run builds', () => {
     expect(warnings).toEqual([]);
   });
 
+  it('finds a local key that holds parentheses', () => {
+    const lock = tarballLock.replaceAll('file:../spec.tgz', 'file:../spec(1).tgz');
+    expect(readBuilds(lock, {}).builds.spec).toEqual({ integrity: SPEC_SHA, tarball: true });
+  });
+
   it('refuses a commit that is not 40 lowercase hex characters', () => {
     for (const bad of ['abc', 'A'.repeat(40), `${'a'.repeat(39)}g`, 'a'.repeat(41)]) {
       expect(() => envCommit({ [SPEC_COMMIT_ENV]: bad }, SPEC_COMMIT_ENV)).toThrow(SPEC_COMMIT_ENV);
@@ -102,5 +107,11 @@ describe('run builds in the record and the site', () => {
     expect(tarball).not.toBe(old);
     const otherBuild = readBuilds(tarballLock.replace(`${SPEC_SHA}, tarball`, 'sha512-other==, tarball'), {}).builds;
     expect(configId(record(otherBuild))).not.toBe(tarball);
+  });
+
+  it('keys local directory builds apart by commit when they record no integrity', () => {
+    const dir = (commit?: string) => configId(record({ spec: { integrity: null, tarball: true, ...(commit ? { commit } : {}) }, runtime: null }));
+    expect(dir(COMMIT)).not.toBe(dir('b'.repeat(40)));
+    expect(dir()).not.toBe(configId(record()));
   });
 });
