@@ -1,6 +1,6 @@
 // The numbers the results site shows, computed once from validated records. Pure: no file access.
 import { createHash } from 'node:crypto';
-import { contaminationState, lockOf, NO_SKILLS, type ContaminationState, type ResultRecord, type ScenarioResult, type StageName } from '../result.ts';
+import { contaminationState, lockOf, NO_SKILLS, type ContaminationState, type PackageBuild, type ResultRecord, type ScenarioResult, type StageName } from '../result.ts';
 import { compareStrings } from '../grader/util.ts';
 import { isRunnerFailure, notGraded, runnerFailureReasons } from '../runner/run.ts';
 
@@ -229,7 +229,7 @@ export function summarise(rel: string, slug: string, r: ResultRecord): RunSummar
 export function configId(r: ResultRecord): string {
   const d = r.run.driver;
   const rt = r.runtime;
-  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version, ...(r.run.skills_lock === NO_SKILLS ? [NO_SKILLS] : []), ...(r.run.closed_book === true ? ['closed-book'] : [])]));
+  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version, ...tarballIdentity(r), ...(r.run.skills_lock === NO_SKILLS ? [NO_SKILLS] : []), ...(r.run.closed_book === true ? ['closed-book'] : [])]));
 }
 
 /**
@@ -298,6 +298,19 @@ export function protocolWords(r: ResultRecord): string {
   if (p === null) return 'protocol: not recorded';
   const m = /^ugas-benchmark\/protocol@(.+)$/s.exec(p);
   return `protocol ${m === null ? p : m[1]}`;
+}
+
+/**
+ * A tarball build's integrity, or its recorded commit when it has none (a local directory records no
+ * integrity), so a run on a local build never shares a key with a registry run of the same version label;
+ * empty for registry builds, so their keys stay as before. A tarball build with neither still keys apart
+ * from registry runs, but such builds share one `no-integrity` key with each other: nothing tells them apart.
+ */
+function tarballIdentity(r: ResultRecord): string[] {
+  const b = r.run.builds;
+  if (b === undefined) return [];
+  const part = (k: string, p: PackageBuild | null | undefined): string[] => (p != null && p.tarball ? [`${k}-tarball`, p.integrity ?? (p.commit !== undefined ? `commit-${p.commit}` : 'no-integrity')] : []);
+  return [...part('spec', b.spec), ...part('runtime', b.runtime)];
 }
 
 /** The runtime in words: `runtime 0.5.0` for `@ugas/runtime`, another name in front of its version. */

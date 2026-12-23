@@ -4,7 +4,7 @@ import { dirname, join, relative, sep } from 'node:path';
 import { gradeSolution } from '../grade.ts';
 import { filesFailures, loadDocuments } from '../grader/files.ts';
 import type { ScenarioPlayer } from '../player.ts';
-import { emptyRunInfo, lockOf, NO_SKILLS, type NetworkContact, RESULT_FORMAT, stableStringify, validateResult, type PythonInfo, type ResultRecord, type RunInfo, type TokenUsage } from '../result.ts';
+import { emptyRunInfo, lockOf, NO_SKILLS, type NetworkContact, RESULT_FORMAT, stableStringify, validateResult, type PythonInfo, type ResultRecord, type RunBuilds, type RunInfo, type TokenUsage } from '../result.ts';
 import { VERSION } from '@ugas/spec';
 import type { LoadedTask } from '../task.ts';
 import { checkpoint } from './interrupt.ts';
@@ -65,6 +65,8 @@ export interface RunOneInput {
   calibration?: boolean;
   /** Started with `--closed-book`: recorded as `run.closed_book: true`; `noSkills` is set too. */
   closedBook?: boolean;
+  /** The spec and runtime builds, recorded as `run.builds`; see `runner/builds.ts`. */
+  builds?: RunBuilds;
 }
 
 export interface SkillsLockInput { loaded: LoadedSkillsLock; unlocked: boolean; enforced: boolean }
@@ -352,6 +354,7 @@ export async function runOne(input: RunOneInput): Promise<ResultRecord> {
     ...(task.repair ? { repair: { of: task.repair.of, broken: Array.isArray(task.repair.broken) ? [...task.repair.broken] : task.repair.broken } } : {}),
     ...(input.calibration === true ? { calibration: true as const } : {}),
     ...(input.closedBook === true ? { closed_book: true as const } : {}),
+    ...(input.builds ? { builds: input.builds } : {}),
     protocol: PROTOCOL,
     brief_sha256: sha256(task.brief),
     prompt_suffix: promptSuffix(),
@@ -410,7 +413,7 @@ const NULLABLE: ReadonlySet<keyof RunInfo> = new Set<keyof RunInfo>([
 ]);
 
 /** `run` fields the schema allows to be absent but not null, so a value that does not fit is removed and the grade kept. */
-const OPTIONAL: ReadonlySet<keyof RunInfo> = new Set<keyof RunInfo>(['verdict_inputs', 'repair', 'calibration', 'closed_book']);
+const OPTIONAL: ReadonlySet<keyof RunInfo> = new Set<keyof RunInfo>(['verdict_inputs', 'repair', 'calibration', 'closed_book', 'builds']);
 
 /** Each `run` field that fails the schema and may be null becomes null (or, if only optional, is removed), with a note. */
 function dropInvalidRunFields(record: ResultRecord, notes: string[]): void {
@@ -585,6 +588,8 @@ export interface BatchConfig {
   calibration?: boolean;
   /** See `RunOneInput.closedBook`. */
   closedBook?: boolean;
+  /** See `RunOneInput.builds`. */
+  builds?: RunBuilds;
 }
 
 /**
@@ -622,6 +627,7 @@ export async function runBatch(items: BatchItem[], cfg: BatchConfig, onRecord: (
       workdir, runDir: join(cfg.outRoot, rel), runId: cfg.runId, player: cfg.player, timeoutMs: cfg.timeoutMs,
       protectedRoots: [...baseRoots, ...earlier], named: { runsRoot: cfg.runsRoot, results: cfg.outRoot, protect: cfg.protect }, keepWorkdir: cfg.keepWorkdirs,
       recheckPython: cfg.checkPython, skillsLock: cfg.skillsLock ?? null, noSkills: cfg.noSkills ?? false, calibration: cfg.calibration ?? false, closedBook: cfg.closedBook ?? false,
+      ...(cfg.builds ? { builds: cfg.builds } : {}),
     });
     if (record.run.python?.matches_after_run === false) stopped = `the agent of ${rel} changed its Python environment. ${REBUILD}`;
     if (cfg.skillsLock?.enforced && !cfg.skillsLock.unlocked && lockOf(record)?.matches === false) stopped = `the skills installed for ${rel} no longer match the skills lock`;

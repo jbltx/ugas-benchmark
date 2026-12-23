@@ -180,6 +180,8 @@ export interface RunInfo {
   calibration?: true;
   /** True for a run started with `--closed-book`: no skills and no spec site reachable. Absent otherwise and in older records. */
   closed_book?: true;
+  /** The spec and runtime builds the run used, from the lockfile and the commit environment variables; see `runner/builds.ts`. Absent in older records and for `pnpm grade`. */
+  builds?: RunBuilds;
   /** See `TokensSource`; null when no tokens were reported. Absent in older records. */
   tokens_source?: TokensSource | null;
   /** See `TokensByModel`; null with one model or none. Absent in older records. */
@@ -273,6 +275,11 @@ export function emptyRunInfo(): RunInfo {
     protocol: null, brief_sha256: null, prompt_suffix: null, prompt_sha256: null, schema_versions: null, workdir: null, context: null, archive: null, python: null, skills_lock: null, sandbox: null,
   };
 }
+
+/** A package build: the lockfile integrity, whether it came from a local tarball, and the git commit when given. */
+export interface PackageBuild { integrity: string | null; tarball: boolean; commit?: string }
+/** Null for a package the lockfile does not name. */
+export interface RunBuilds { spec: PackageBuild | null; runtime: PackageBuild | null }
 
 export interface ResultRecord {
   format: typeof RESULT_FORMAT;
