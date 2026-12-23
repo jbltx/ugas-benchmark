@@ -1,4 +1,4 @@
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, realpathSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { emptyRunInfo, validateResult } from '../../src/result.ts';
@@ -725,10 +725,13 @@ describe.skipIf(process.platform !== 'darwin')('the probes under a long temp dir
     expect(probes.filter((p) => !p.ok), JSON.stringify(probes)).toEqual([]);
   }, 60_000);
   it('passes every probe with a temp directory holding a space', async () => {
-    const spaced = tmp('u s-');
-    expect(join(spaced, 'ugas-bench-sandbox-sock-XXXXXX', 's').length).toBeLessThanOrEqual(103);
-    const probes = await under(spaced);
-    expect(probes.filter((p) => !p.ok), JSON.stringify(probes)).toEqual([]);
+    // The run's temp root is too deep for a short socket path, so this one sits in the real temp dir.
+    const spaced = realpathSync(mkdtempSync(join(process.env.UGAS_REAL_TMPDIR ?? tmpdir(), 'u s-')));
+    try {
+      expect(join(spaced, 'ugas-bench-sandbox-sock-XXXXXX', 's').length).toBeLessThanOrEqual(103);
+      const probes = await under(spaced);
+      expect(probes.filter((p) => !p.ok), JSON.stringify(probes)).toEqual([]);
+    } finally { rmSync(spaced, { recursive: true, force: true }); }
   }, 60_000);
 });
 
