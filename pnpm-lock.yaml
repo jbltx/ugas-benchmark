@@ -13,11 +13,11 @@ catalogs:
       specifier: 24.4.0
       version: 24.4.0
     '@ugas/runtime':
-      specifier: 0.13.0
-      version: 0.13.0
+      specifier: 0.14.0
+      version: 0.14.0
     '@ugas/spec':
-      specifier: 1.0.0-draft.34
-      version: 1.0.0-draft.34
+      specifier: 1.0.0-draft.35
+      version: 1.0.0-draft.35
     ajv:
       specifier: 8.20.0
       version: 8.20.0
@@ -37,10 +37,10 @@ importers:
     dependencies:
       '@ugas/runtime':
         specifier: 'catalog:'
-        version: 0.13.0
+        version: 0.14.0
       '@ugas/spec':
         specifier: 'catalog:'
-        version: 1.0.0-draft.34
+        version: 1.0.0-draft.35
       ajv:
         specifier: 'catalog:'
         version: 8.20.0
@@ -401,13 +401,13 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@ugas/runtime@0.13.0':
-    resolution: {integrity: sha512-VCCevmePr1+8VSxc2YjGUUm2T6tBvWZ/h9csDphRrRCmZRD+NNx0VTainx8+BYNRmfYpe8N8cMP9pyjgXX+jlw==}
+  '@ugas/runtime@0.14.0':
+    resolution: {integrity: sha512-7HkqE4bs6t6KANG+kXgoedHdiGFmPi8Org/CutFdaeGYYrJfEP4imqH+Uk4/47KoftdC60eUNE5ZloN3OtxCIw==}
     engines: {node: '>=24'}
     hasBin: true
 
-  '@ugas/spec@1.0.0-draft.34':
-    resolution: {integrity: sha512-PHNTIGM8mDCQvglqjaY/R1kWPm3/TZpFN8pyuuiOMpfwA1gWRNVaTfIkBYUQzbC0epT+ZFAx9CnyRDMXarogoA==}
+  '@ugas/spec@1.0.0-draft.35':
+    resolution: {integrity: sha512-2HQZbpucPYdYT4Y4eR93bYJ4N3j2q4mC4KdvIiEiPIntq2cvinsaxX/Lu2QPanULD36gbq6p35Jc55l9wQValg==}
     engines: {node: '>=20.10'}
     hasBin: true
 
@@ -1305,13 +1305,13 @@ snapshots:
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
 
-  '@ugas/runtime@0.13.0':
+  '@ugas/runtime@0.14.0':
     dependencies:
-      '@ugas/spec': 1.0.0-draft.34
+      '@ugas/spec': 1.0.0-draft.35
       ajv: 8.20.0
       yaml: 2.9.1
 
-  '@ugas/spec@1.0.0-draft.34':
+  '@ugas/spec@1.0.0-draft.35':
     dependencies:
       yaml: 2.9.1
 
