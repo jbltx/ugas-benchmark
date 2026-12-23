@@ -280,3 +280,39 @@ describe('a tag registry requirement without a name', () => {
     expect(gradeEntities(need, [registry({ name: 'Tags' })])).toEqual([]);
   });
 });
+
+describe('draft.36 short forms grade as their long form, behaviour included', () => {
+  it('a root id for name', () => {
+    sameFullGrade('fireball', [{ kind: 'gameplay_effect', name: 'GE_FireballDamage', fields: { durationPolicy: 'Instant' } }],
+      [['effect_fireball_damage.yaml', 'name: GE_FireballDamage', 'id: GE_FireballDamage']]);
+  });
+
+  it('an attribute default for defaultBaseValue', () => {
+    sameFullGrade('fireball', [{ kind: 'attribute_set', name: 'MageAttributes', contains: { attributes: { name: 'Health', defaultBaseValue: 100 } } }],
+      [['attribute_set.yaml', '  - name: Health\n    defaultBaseValue: 100.0', '  - name: Health\n    default: 100.0']]);
+  });
+
+  it('attributes as a mapping', () => {
+    const list = 'attributes:\n  - name: MaxHealth\n    defaultBaseValue: 100.0\n    category: Statistic\n  - name: Health\n    defaultBaseValue: 100.0\n    category: Resource\n    min: 0\n    max: MaxHealth\n  - name: MaxMana\n    defaultBaseValue: 100.0\n    category: Statistic\n  - name: Mana\n    defaultBaseValue: 100.0\n    category: Resource\n    min: 0\n    max: MaxMana\n';
+    const mapping = 'attributes:\n  MaxHealth:\n    defaultBaseValue: 100.0\n    category: Statistic\n  Health:\n    defaultBaseValue: 100.0\n    category: Resource\n    min: 0\n    max: MaxHealth\n  MaxMana:\n    defaultBaseValue: 100.0\n    category: Statistic\n  Mana:\n    defaultBaseValue: 100.0\n    category: Resource\n    min: 0\n    max: MaxMana\n';
+    sameFullGrade('fireball', [{ kind: 'attribute_set', name: 'MageAttributes', contains: { attributes: { name: 'Health', max: 'MaxHealth' } } }],
+      [['attribute_set.yaml', list, mapping]]);
+  });
+
+  it('a controller attributeSets entry with set and initial', () => {
+    const long = '  - name: MageAttributes\n    attributes:\n      - name: MaxHealth\n        baseValue: 100.0\n      - name: Health\n        baseValue: 100.0\n      - name: MaxMana\n        baseValue: 100.0\n      - name: Mana\n        baseValue: 100.0\n';
+    const short = '  - set: MageAttributes\n    initial:\n      MaxHealth: 100.0\n      Health: 100.0\n      MaxMana: 100.0\n      Mana: 100.0\n';
+    sameFullGrade('fireball', [{ kind: 'gameplay_controller', name: 'GC_Mage', contains: { attributeSets: { name: 'MageAttributes' } } }],
+      [['gameplay_controller.yaml', long, short]]);
+  });
+
+  it('a tag entry name for tag', () => {
+    sameFullGrade('fireball', [{ kind: 'gameplay_tag', name: undefined as unknown as string, contains: { tags: { tag: 'Ability.Type.Spell' } } }],
+      [['tag_registry.yaml', '  - tag: Ability.Type.Spell', '  - name: Ability.Type.Spell']]);
+  });
+
+  it('a modifier op: add', () => {
+    sameFullGrade('fireball', [{ kind: 'gameplay_effect', name: 'GE_FireballDamage', contains: { modifiers: { attribute: 'Health', operation: 'Add' } } }],
+      [['effect_fireball_damage.yaml', 'operation: Add', 'op: add']]);
+  });
+});
