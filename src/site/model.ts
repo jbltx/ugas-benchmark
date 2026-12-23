@@ -229,7 +229,27 @@ export function summarise(rel: string, slug: string, r: ResultRecord): RunSummar
 export function configId(r: ResultRecord): string {
   const d = r.run.driver;
   const rt = r.runtime;
-  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version, ...tarballIdentity(r), ...(r.run.skills_lock === NO_SKILLS ? [NO_SKILLS] : []), ...(r.run.closed_book === true ? ['closed-book'] : [])]));
+  return sha256hex(identity([r.run.model, r.run.effort, d === null ? null : d.name, d === null ? null : d.version, costCapText(r), permissionsText(r), r.run.protocol ?? null, r.spec ?? null, rt === null || rt === undefined ? null : rt.name, rt === null || rt === undefined ? null : rt.version, ...tarballIdentity(r), ...(r.run.skills_lock === NO_SKILLS ? [NO_SKILLS] : []), ...(r.run.closed_book === true ? ['closed-book'] : []), ...offLockSkillsIdentity(r)]));
+}
+
+/** Whether the run's installed skills are not the locked ones: they did not match the lock, or it was started with `--unlocked-skills`. */
+const offLock = (r: ResultRecord): boolean => { const l = lockOf(r); return l !== null && (!l.matches || l.unlocked); };
+
+/** The installed skill names, sorted: from `run.skills`, else from `run.context.installed_skills`; empty when neither is recorded. */
+function installedSkillNames(r: ResultRecord): string[] {
+  const names = r.run.skills?.map((s) => s.name) ?? r.run.context?.installed_skills ?? [];
+  return [...names].sort(compareStrings);
+}
+
+/**
+ * For a run off the lock, two more parts: `skills` and a digest over each installed skill's name and content
+ * hash (sorted by name), so two different skill folders are two configurations and the same content is one.
+ * Empty for a run that matches the lock, so its id stays as it was.
+ */
+function offLockSkillsIdentity(r: ResultRecord): string[] {
+  if (!offLock(r)) return [];
+  const skills = r.run.skills === null ? installedSkillNames(r).map((name) => [name, null]) : [...r.run.skills].sort((a, b) => compareStrings(a.name, b.name)).map((s) => [s.name, s.sha256]);
+  return ['skills', sha256hex(JSON.stringify(skills))];
 }
 
 /**
@@ -355,7 +375,12 @@ export function configKey(r: ResultRecord): string {
 export const NO_SKILLS_SUFFIX = ', no skills';
 /** The end of the label of a `--closed-book` run (which has no skills too). */
 export const CLOSED_BOOK_SUFFIX = ', closed book';
-const ablationSuffix = (r: ResultRecord): string => r.run.closed_book === true ? CLOSED_BOOK_SUFFIX : r.run.skills_lock === NO_SKILLS ? NO_SKILLS_SUFFIX : '';
+const ablationSuffix = (r: ResultRecord): string => r.run.closed_book === true ? CLOSED_BOOK_SUFFIX : r.run.skills_lock === NO_SKILLS ? NO_SKILLS_SUFFIX : offLock(r) ? skillsSuffix(r) : '';
+/** The end of the label of a run off the lock: its installed skill names and a short digest of their content, so two folders with the same names still read apart. */
+const skillsSuffix = (r: ResultRecord): string => { const names = installedSkillNames(r); return `, skills: ${names.length === 0 ? '(none recorded)' : names.join(', ')} [${offLockSkillsIdentity(r)[1].slice(0, 8)}]`; };
+
+/** The end of the label `skillsSuffix` gives: from the first ", skills: " to the digest. */
+const OFF_LOCK_SUFFIX = /, skills: .* \[[0-9a-f]{8}\]$/;
 
 /** Each flag the run page shows, in a fixed order; empty when none applies. */
 export function flagsOf(r: ResultRecord): string[] {
@@ -569,8 +594,8 @@ export function siteData(input: RunSummary[], preview: boolean): SiteData {
   const costOf = new Map([...byConfig].map(([id, rs]) => [id, medianCost(rs)]));
   const ids = [...byConfig.keys()].sort((a, b) => compareCost(costOf.get(a)!, costOf.get(b)!) || compareStrings(byConfig.get(a)![0].config, byConfig.get(b)![0].config) || compareStrings(a, b));
   // Configurations that share a label get, in words, each part of `config_words` that differs among them.
-  // A no-skills or closed-book row is compared with the rows of its label without that part, and keeps it last.
-  const suffixOf = (config: string): string => [NO_SKILLS_SUFFIX, CLOSED_BOOK_SUFFIX].find((x) => config.endsWith(x)) ?? '';
+  // A no-skills, closed-book or off-lock row is compared with the rows of its label without that part, and keeps it last.
+  const suffixOf = (config: string): string => [NO_SKILLS_SUFFIX, CLOSED_BOOK_SUFFIX].find((x) => config.endsWith(x)) ?? config.match(OFF_LOCK_SUFFIX)?.[0] ?? '';
   const baseOf = (config: string): string => config.slice(0, config.length - suffixOf(config).length);
   const byLabel = groupBy(ids, (id) => baseOf(byConfig.get(id)![0].config));
   const worded = new Map(ids.map((id) => {
