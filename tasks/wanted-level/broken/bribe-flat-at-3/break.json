@@ -1,7 +1,7 @@
 {
   "id": "bribe-flat-at-3",
   "reason": "A bribe at heat 3 costs 30 instead of 45.",
-  "change": "GE_Heat3 scales BribePrice by 1 instead of 2",
+  "change": "GE_Heat3 multiplies BribePrice by 2 instead of 3",
   "expect": {
     "stage": "behaviour",
     "failing": [
