@@ -197,3 +197,86 @@ describe('forms draft.33 newly refuses', () => {
     expect(grade.stages.schema.failures).toEqual(['poison/entities/effect_poison.yaml: <root>: must NOT be valid']);
   });
 });
+
+describe('draft.35 short forms grade as their long form, behaviour included', () => {
+  const meta = (kind: string, name: string): EntityRequirement => ({ kind, name, fields: { metadata: { description: 'About it' } } });
+  const withMeta = (file: string, name: string): [string, string, string] => [file, `name: ${name}\n`, `name: ${name}\nmetadata:\n  description: About it\n`];
+  const withDescription = (file: string, name: string): [string, string, string] => [file, `name: ${name}\n`, `name: ${name}\ndescription: About it\n`];
+
+  /** The reference with the long form edits grades the same as with the short form edits. */
+  function sameAsLong(id: string, extra: EntityRequirement[], long: [string, string, string][], short: [string, string, string][]): void {
+    const found = tasks.find((t) => t.task.id === id)!;
+    const t = { ...found, task: { ...found.task, entities: [...found.task.entities, ...extra] } };
+    const asLong = gradeSolution({ task: t, solutionRoot: reference(id, t.task.pack, long), solution: 'reference', player });
+    expect(asLong.grade.pass, JSON.stringify(asLong.grade.stages)).toBe(true);
+    expect(asLong.grade.stages.behaviour.status).toBe('pass');
+    const asShort = gradeSolution({ task: t, solutionRoot: reference(id, t.task.pack, short), solution: 'reference', player });
+    expect(withoutHashes(asShort.grade)).toEqual(withoutHashes(asLong.grade));
+  }
+
+  it('a tag registry root name and description', () => {
+    sameFullGrade('fireball', [{ kind: 'gameplay_tag', name: undefined as unknown as string, contains: { tags: { tag: 'Ability.Type.Spell' } } }],
+      [['tag_registry.yaml', 'tags:\n', 'name: MageTags\ndescription: The mage tags\ntags:\n']]);
+  });
+
+  it('a root description on an attribute set, effect, ability and controller', () => {
+    sameAsLong('fireball', [
+      meta('attribute_set', 'MageAttributes'), meta('gameplay_effect', 'GE_FireballDamage'),
+      meta('gameplay_ability', 'GA_Fireball'), meta('gameplay_controller', 'GC_Mage'),
+    ], [
+      withMeta('attribute_set.yaml', 'MageAttributes'), withMeta('effect_fireball_damage.yaml', 'GE_FireballDamage'),
+      withMeta('ability_fireball.yaml', 'GA_Fireball'), withMeta('gameplay_controller.yaml', 'GC_Mage'),
+    ], [
+      withDescription('attribute_set.yaml', 'MageAttributes'), withDescription('effect_fireball_damage.yaml', 'GE_FireballDamage'),
+      withDescription('ability_fireball.yaml', 'GA_Fireball'), withDescription('gameplay_controller.yaml', 'GC_Mage'),
+    ]);
+  });
+
+  it('an effect duration group {policy, seconds}', () => {
+    sameFullGrade('poison-dot', [{ kind: 'gameplay_effect', name: 'GE_Poison', fields: { durationPolicy: 'HasDuration', duration: { type: 'ScalableFloat', value: 10 } } }],
+      [['effect_poison.yaml', 'durationPolicy: HasDuration\nduration:\n  type: ScalableFloat\n  value: 10.0\n', 'duration:\n  policy: HasDuration\n  seconds: 10.0\n']]);
+  });
+
+  it('an effect duration group {seconds}', () => {
+    sameFullGrade('fireball', [{ kind: 'gameplay_effect', name: 'GE_FireballCooldown', fields: { durationPolicy: 'HasDuration', duration: { type: 'ScalableFloat', value: 4 } } }],
+      [['effect_fireball_cooldown.yaml', 'durationPolicy: HasDuration\nduration:\n  type: ScalableFloat\n  value: 4.0\n', 'duration:\n  seconds: 4.0\n']]);
+  });
+
+  it('an effect duration group {policy: Infinite}', () => {
+    const base = task('poison-dot');
+    const policy = 'durationPolicy: HasDuration\nduration:\n  type: ScalableFloat\n  value: 10.0\n';
+    const target = { ...base, entities: [...base.entities, { kind: 'gameplay_effect', name: 'GE_Poison', fields: { durationPolicy: 'Infinite', duration: null } }] };
+    const asLong = gradeStatic(target, reference('poison-dot', base.pack, [['effect_poison.yaml', policy, 'durationPolicy: Infinite\n']]));
+    expect(asLong.pass, JSON.stringify(asLong)).toBe(true);
+    expect(gradeStatic(target, reference('poison-dot', base.pack, [['effect_poison.yaml', policy, 'duration:\n  policy: Infinite\n']]))).toEqual(asLong);
+  });
+
+  it('a period {seconds}', () => {
+    sameFullGrade('poison-dot', [{ kind: 'gameplay_effect', name: 'GE_Poison', fields: { period: { period: 1, executeOnApplication: false } } }],
+      [['effect_poison.yaml', 'period:\n  period: 1.0\n', 'period:\n  seconds: 1.0\n']]);
+  });
+
+  it('SetName.AttributeName at a modifier attribute', () => {
+    sameFullGrade('fireball', [{ kind: 'gameplay_effect', name: 'GE_FireballDamage', contains: { modifiers: { attribute: 'Health' } } }],
+      [['effect_fireball_damage.yaml', 'attribute: Health', 'attribute: MageAttributes.Health']]);
+  });
+});
+
+describe('forms draft.35 refuses', () => {
+  it('a qualified attribute ref to an unknown set', () => {
+    const base = task('fireball');
+    const grade = gradeStatic(base, reference('fireball', base.pack, [['effect_fireball_damage.yaml', 'attribute: Health', 'attribute: NoSuchSet.Health']]));
+    expect(grade.stages.schema.status).toBe('pass');
+    expect(grade.stages.references.status).toBe('fail');
+    expect(grade.stages.references.failures.length).toBeGreaterThan(0);
+  });
+});
+
+describe('a tag registry requirement without a name', () => {
+  it('matches a registry with or without a root name', () => {
+    const registry = (extra: Record<string, unknown>) => ({ label: 't.yaml', document: { $schema: 'x/gameplay_tag.json', ...extra, tags: [{ tag: 'A.B' }] } });
+    const need: EntityRequirement[] = [{ kind: 'gameplay_tag', name: undefined as unknown as string, contains: { tags: { tag: 'A.B' } } }];
+    expect(gradeEntities(need, [registry({})])).toEqual([]);
+    expect(gradeEntities(need, [registry({ name: 'Tags' })])).toEqual([]);
+  });
+});
