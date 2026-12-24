@@ -1,7 +1,7 @@
 catalog:
   '@types/node': 24.4.0
-  '@ugas/runtime': 0.15.0
-  '@ugas/spec': 1.0.0-draft.36
+  '@ugas/runtime': 0.16.0
+  '@ugas/spec': 1.0.0-draft.37
   typescript: 7.0.2
   vitest: 5.1.2
   yaml: 2.9.1
@@ -9,5 +9,5 @@ catalog:
   '@changesets/cli': 2.31.0
 
 minimumReleaseAgeExclude:
-  - '@ugas/runtime@0.15.0'
-  - '@ugas/spec@1.0.0-draft.36'
+  - '@ugas/runtime@0.16.0'
+  - '@ugas/spec@1.0.0-draft.37'
