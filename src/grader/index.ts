@@ -16,7 +16,12 @@ export { gradeEntities, schemaKind } from './entities.ts';
 export const MAX_SPELLING_NOTES = 200;
 /** A note's path or message longer than this is cut and ends with the marker. */
 export const MAX_SPELLING_TEXT = 500;
-const clip = (text: string): string => (text.length > MAX_SPELLING_TEXT ? `${text.slice(0, MAX_SPELLING_TEXT)}... (cut)` : text);
+/** Cut by code point, so an emoji at the boundary is never split into a lone surrogate. */
+const clip = (text: string): string => {
+  if (text.length <= MAX_SPELLING_TEXT) return text;
+  const points = Array.from(text);
+  return points.length <= MAX_SPELLING_TEXT ? text : `${points.slice(0, MAX_SPELLING_TEXT).join('')}... (cut)`;
+};
 
 export interface GradeStaticOptions {
   /** The spec version every `$schema` must name, without the `v`. Defaults to `@ugas/spec`'s. */
