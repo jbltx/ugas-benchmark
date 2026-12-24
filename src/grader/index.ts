@@ -19,8 +19,15 @@ export const MAX_SPELLING_TEXT = 500;
 /** Cut by code point, so an emoji at the boundary is never split into a lone surrogate. */
 const clip = (text: string): string => {
   if (text.length <= MAX_SPELLING_TEXT) return text;
-  const points = Array.from(text);
-  return points.length <= MAX_SPELLING_TEXT ? text : `${points.slice(0, MAX_SPELLING_TEXT).join('')}... (cut)`;
+  // Walk at most MAX_SPELLING_TEXT + 1 code points instead of splitting the whole string.
+  let count = 0;
+  let end = 0;
+  for (const point of text) {
+    if (count === MAX_SPELLING_TEXT) return `${text.slice(0, end)}... (cut)`;
+    count += 1;
+    end += point.length;
+  }
+  return text;
 };
 
 export interface GradeStaticOptions {
