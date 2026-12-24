@@ -40,6 +40,8 @@ export interface Grade {
   pass: boolean;
   stages: Record<StageName, StageResult>;
   scenarios: ScenarioResult[];
+  /** Tolerated spellings the grader rewrote before the schema stage (the spec's `formatSpelling` notes); absent when there are none. */
+  spelling?: { path: string; message: string }[];
 }
 
 /** `commit` is the package's published `gitHead`, or null when absent. `dirty` is null for an installed package. */

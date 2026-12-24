@@ -9,11 +9,19 @@ export function schemaKind(document: Record<string, unknown>): string {
 
 const isEntityType = (type: string): type is EntityType => (ENTITY_TYPES as readonly string[]).includes(type);
 
-/** The documents with their short forms expanded by the spec's `longForm`; a document of no known type is kept as written. */
+/**
+ * The documents with their short forms expanded by the spec's `longForm`; a document of no known type is kept as written.
+ * A document `longForm` cannot copy (a YAML symbol in `metadata`, say) is also kept as written, so the stage never throws.
+ */
 export function longFormDocuments(documents: LoadedDocument[]): LoadedDocument[] {
   return documents.map((loaded) => {
     const type = schemaKind(loaded.document);
-    return isEntityType(type) ? { ...loaded, document: longForm(loaded.document, type) } : loaded;
+    if (!isEntityType(type)) return loaded;
+    try {
+      return { ...loaded, document: longForm(loaded.document, type) };
+    } catch {
+      return loaded;
+    }
   });
 }
 

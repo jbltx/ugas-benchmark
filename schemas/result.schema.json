@@ -241,6 +241,16 @@
             "behaviour": { "$ref": "#/definitions/stage" }
           }
         },
+        "spelling": {
+          "type": "array",
+          "description": "Tolerated spellings the grader rewrote before the schema stage, as the spec's formatSpelling notes them. Absent when there are none.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "message"],
+            "properties": { "path": { "type": "string" }, "message": { "type": "string" } }
+          }
+        },
         "scenarios": {
           "type": "array",
           "items": {
